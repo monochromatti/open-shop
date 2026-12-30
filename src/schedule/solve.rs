@@ -320,7 +320,7 @@ impl PreparedProblem<'_> {
         Some(DiscreteControls {
             unit_on,
             gate_position,
-            river_on: vec![],
+            river_on: vec![vec![]; self.case().system.rivers.len()],
         })
     }
 

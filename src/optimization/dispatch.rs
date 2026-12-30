@@ -48,8 +48,12 @@ use crate::operation::limit_equations::OperatingExpressions;
 use crate::operation::limits::{Part, State};
 use crate::operation::points::{HeldDispatch, OperatingPoints};
 use crate::{
-    Bounds, Error, PreparedProblem, StorageCurve, UnitMode, deadline::Deadline,
-    hydraulics::passage::TunnelLaw, numerics::LinearForm, river::TransferEquation,
+    Bounds, Error, PreparedProblem, StorageCurve, UnitMode,
+    deadline::Deadline,
+    hydraulics::passage::TunnelLaw,
+    numerics::LinearForm,
+    optimization::{Var, rows},
+    river::TransferEquation,
 };
 use oximo::{expr::Expr, prelude::*};
 use std::sync::Arc;
@@ -59,21 +63,7 @@ pub(crate) struct Dispatch {
     pub variables: DispatchVariables,
 }
 
-type Var<'m> = Expr<'m, Affine>;
 type Rows<'m> = Vec<Vec<Expr<'m>>>;
-
-/// Views into a batch of variables, with one contiguous interval range per object.
-fn rows<T: Copy>(lengths: &[usize], mut element: impl FnMut(usize) -> T) -> Vec<Vec<T>> {
-    let mut first = 0;
-    lengths
-        .iter()
-        .map(|&n| {
-            let row = (first..first + n).map(&mut element).collect();
-            first += n;
-            row
-        })
-        .collect()
-}
 
 /// Decision variables, each on its object's hydraulic partition.
 struct Variables<'m> {
@@ -254,7 +244,6 @@ impl<'m> Variables<'m> {
             s.units.len(),
             problem.case().intervals(),
         );
-        let routing = &problem.routing;
         let nv: Vec<_> = (0..nr).map(|r| layout.node(r).grid.len()).collect();
         variable!(m,0.0 <= vv[k in 0..nv.iter().sum::<usize>()] <= 1.0);
         let storage = rows(&nv, |k| vv[[k]]);
@@ -292,11 +281,16 @@ impl<'m> Variables<'m> {
             .collect();
         variable!(m,hj_flat[k in 0..nhj.iter().sum::<usize>()]);
         // A withdrawal is commanded, and held over each operating interval.
-        variable!(m,qr[k in 0..routing.outlets.len(),j in 0..nc]);
-        let withdrawal = (routing.outlets.iter().enumerate())
-            .map(|(k, &e)| {
-                let intervals = &layout.outlet(e).unwrap().interval;
-                intervals.iter().map(|&j| qr[[k, j]]).collect()
+        let commands: Vec<_> = (0..s.rivers.len())
+            .map(|r| layout.outlet(r).map_or(0, |_| nc))
+            .collect();
+        variable!(m,qr_flat[k in 0..commands.iter().sum::<usize>()]);
+        let withdrawal = rows(&commands, |k| qr_flat[[k]])
+            .into_iter()
+            .enumerate()
+            .map(|(r, commands)| {
+                let intervals = layout.outlet(r).map_or(&[][..], |mesh| &mesh.interval);
+                intervals.iter().map(|&j| commands[j]).collect()
             })
             .collect();
 
@@ -422,10 +416,12 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 columns.push((flow * scale.tunnel[e]).into());
             }
         }
-        for (k, &e) in problem.routing.outlets.iter().enumerate() {
+        for (e, row) in self.x.withdrawal.iter().enumerate() {
             self.deadline.check()?;
-            let mesh = problem.layout.outlet(e).unwrap();
-            for (t, &withdrawal) in self.x.withdrawal[k].iter().enumerate() {
+            let Some(mesh) = problem.layout.outlet(e) else {
+                continue;
+            };
+            for (t, &withdrawal) in row.iter().enumerate() {
                 let greatest = operating.greatest_withdrawal(e, mesh.interval[t]) / scale.river[e];
                 m.set_bounds(withdrawal, 0., greatest)?;
                 let guess = self
@@ -447,8 +443,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
         let (m, zero, flow_scale) = (self.m, self.zero, self.scale.flow);
         let routing = &self.problem.routing;
         variable!(m,rf[k in 0..routing.transfers.len()]);
-        let mut reference = self.start.map_or(vec![0.; routing.primary_columns], |p| {
-            routing.primary_column_values(&p.flow, &p.tunnel_flow, &p.river_withdrawal)
+        let mut reference = self.start.map_or(vec![0.; routing.columns.len], |p| {
+            (routing.columns).values(&p.flow, &p.tunnel_flow, &p.river_withdrawal)
         });
         for (k, equation) in routing.transfers.iter().enumerate() {
             self.deadline.check()?;
@@ -486,10 +482,6 @@ impl<'a, 'm> Formulation<'a, 'm> {
     fn river_states(&self, columns: &[Expr<'m>]) -> Expr<'m> {
         let (zero, limits) = (self.zero, &self.problem.limits);
         let operating = &self.problem.data.operating;
-        let states = |k: usize| {
-            let river = operating.river_states[limits.rivers[k].river].as_ref();
-            &river.unwrap().states
-        };
         let indicator = |on: bool| zero + if on { 1. } else { 0. };
         let river_on: Rows<'m> = self
             .controls
@@ -501,17 +493,14 @@ impl<'a, 'm> Formulation<'a, 'm> {
             .controls
             .river_on
             .iter()
-            .enumerate()
-            .map(|(k, row)| {
+            .zip(&operating.river_states)
+            .map(|(row, river)| {
+                let mut prior = river.as_ref().is_some_and(|r| r.states.initial.on);
                 row.iter()
-                    .enumerate()
-                    .map(|(t, &on)| {
-                        let prior = if t == 0 {
-                            states(k).initial.on
-                        } else {
-                            row[t - 1]
-                        };
-                        indicator(on && !prior)
+                    .map(|&on| {
+                        let started = on && !prior;
+                        prior = on;
+                        indicator(started)
                     })
                     .collect()
             })

@@ -282,12 +282,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             return Ok(self.points.iter().map(|_| None).collect());
         };
         let controls = starting_controls(p, self.held.controls, start);
-        let mut columns = p.routing.primary_column_values(
-            &start.flow,
-            &start.tunnel_flow,
-            &start.river_withdrawal,
-        );
-        p.routing.complete_columns(&mut columns);
+        let columns = start.columns(p);
         let pressure = PressureSystems::new(p);
         self.points
             .iter()
@@ -318,15 +313,18 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             rows.iter().enumerate().map(value).collect()
         };
         let storage = start.storage.iter().enumerate();
-        let withdrawal =
-            |&e: &usize| start.river_withdrawal[e][point.rate_cell(layout.outlet(e).unwrap())];
+        let withdrawal = |(e, row): (usize, &Vec<f64>)| {
+            (layout.outlet(e)).map_or(0., |mesh| row[point.rate_cell(mesh)])
+        };
         HydraulicState {
             storage: storage
                 .map(|(r, row)| point.volume(r, row, columns))
                 .collect(),
             head: at(&start.head, &|n| layout.node(n)),
             tunnel_flow: at(&start.tunnel_flow, &|e| layout.tunnel(e)),
-            river_withdrawal: p.routing.outlets.iter().map(withdrawal).collect(),
+            river_withdrawal: (start.river_withdrawal.iter().enumerate())
+                .map(withdrawal)
+                .collect(),
             unit_flow: at(&start.flow, &|g| layout.unit_flow(g)),
             iterations: 0,
         }

@@ -216,12 +216,7 @@ impl PreparedProblem<'_> {
         let initial = start.map(|s| DispatchInitial::new(self, s)).transpose()?;
         let mut points = self.operating_points.operating_boundaries(self);
         if let Some(start) = initial.as_ref() {
-            let mut columns = self.routing.primary_column_values(
-                &start.flow,
-                &start.tunnel_flow,
-                &start.river_withdrawal,
-            );
-            self.routing.complete_columns(&mut columns);
+            let columns = start.columns(self);
             if let Some(refined) = points.with_level_crossings(self, &start.storage, &columns) {
                 points = refined;
             }
@@ -295,7 +290,7 @@ impl PreparedProblem<'_> {
             let schedule = variables.replay(self, &controls, x, deadline).ok()?;
             let states = variables.states(self, &schedule);
             let feasible = schedule.validation.feasible
-                && (controls.river_on.is_empty()
+                && (self.limits.rivers.is_empty()
                     || StartingPoint::from_schedule(self, &schedule)
                         .is_ok_and(|p| p.controls == controls));
             Some(nlp::Replayed { feasible, states })

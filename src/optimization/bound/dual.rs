@@ -158,7 +158,8 @@ impl Master<'_> {
     ) -> Vec<Vec<Bounds>> {
         let (mesh, topology) = (&problem.mesh, &problem.data.topology);
         let system = &problem.case().system;
-        let (nt, nu) = (mesh.dt.len(), system.units.len());
+        let discharges = &problem.routing.columns;
+        let nt = mesh.dt.len();
         let arena = model.arena();
         let flows: Vec<_> = self
             .columns
@@ -179,10 +180,10 @@ impl Master<'_> {
                     let mut net = problem.routing.reservoir_net[r][t].clone();
                     net.constant += inflow;
                     for &(g, sign) in &topology.incidence[r] {
-                        net.add_scaled(&LinearForm::variable(g * nt + t, sign), 1.);
+                        net.add_scaled(&LinearForm::variable(discharges.unit(g, t), sign), 1.);
                     }
                     for &(e, sign) in &topology.tunnel_incidence[r] {
-                        net.add_scaled(&LinearForm::variable((nu + e) * nt + t, sign), 1.);
+                        net.add_scaled(&LinearForm::variable(discharges.tunnel(e, t), sign), 1.);
                     }
                     constant += seconds * net.constant;
                     for (&k, &a) in &net.coefficients {

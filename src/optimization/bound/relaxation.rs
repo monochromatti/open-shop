@@ -622,11 +622,10 @@ impl TunnelInflow<'_> {
     fn at(&self, level: Option<f64>) -> Bounds {
         let problem = self.problem;
         let topology = &problem.data.topology;
-        let (nt, nu) = (problem.mesh.dt.len(), problem.case().system.units.len());
         let j = problem.mesh.interval[self.t];
         let mut net = Bounds::new(0., 0.);
         for &(e, sign) in &topology.tunnel_incidence[self.r] {
-            let mut range = self.flow[(nu + e) * nt + self.t];
+            let mut range = self.flow[problem.routing.columns.tunnel(e, self.t)];
             if let Some(level) = level {
                 let (a, b) = topology.tunnel_nodes[e];
                 let end = |n: usize| {
@@ -768,7 +767,7 @@ impl StorageDomains {
                     .bounds(flow)
                     .add_scaled(1., Bounds::new(inflow, inflow));
                 topology.incidence[r].iter().fold(net, |net, &(g, sign)| {
-                    net.add_scaled(sign, flow[g * nt + t])
+                    net.add_scaled(sign, flow[routing.columns.unit(g, t)])
                 })
             };
             rest.push((0..nt).map(net).collect());

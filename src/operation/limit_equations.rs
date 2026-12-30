@@ -23,9 +23,12 @@ use super::{
 };
 use crate::numerics::accuracy::{FLOW, HEAD, PHYSICAL};
 use crate::{
-    Bounds, Error, History, RiverWave, ScheduleCase, TimeSide, model::Topology,
-    model::time_layout::HydraulicLayout, numerics::LinearForm,
-    optimization::nlp::linear_expression, river::Routing,
+    Bounds, Error, History, RiverWave, ScheduleCase, TimeSide,
+    model::Topology,
+    model::time_layout::HydraulicLayout,
+    numerics::{LinearForm, time_grid::TimeDiscretization},
+    optimization::nlp::linear_expression,
+    river::Routing,
 };
 use oximo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -267,7 +270,7 @@ impl<'a> Integrals<'a> {
         let (case, layout, start) = (self.case, self.layout, self.start());
         let (from, to) = (a.max(start), b.min(self.end()));
         let mut sum = Sum::default();
-        let held = |mesh: &crate::numerics::time_grid::TimeDiscretization, first: usize| {
+        let held = |mesh: &TimeDiscretization, columns: &std::ops::Range<usize>| {
             let mut volume = LinearForm::default();
             let k = mesh.grid.partition_point(|&t| t <= from).saturating_sub(1);
             for (k, w) in mesh.grid.windows(2).enumerate().skip(k) {
@@ -275,7 +278,7 @@ impl<'a> Integrals<'a> {
                     break;
                 }
                 let hours = w[1].min(to) - w[0].max(from);
-                volume.add_scaled(&LinearForm::variable(first + k, 1.), hours);
+                volume.add_scaled(&LinearForm::variable(columns.start + k, 1.), hours);
             }
             volume
         };
@@ -286,7 +289,7 @@ impl<'a> Integrals<'a> {
                     for &part in through {
                         match part {
                             Part::Tunnel(e) => sum.flow.add_scaled(
-                                &held(layout.tunnel(e), self.routing.columns.tunnels[e].start),
+                                &held(layout.tunnel(e), &self.routing.columns.tunnels[e]),
                                 1.,
                             ),
                             Part::River(r) => sum
@@ -294,8 +297,8 @@ impl<'a> Integrals<'a> {
                                 .add_scaled(&self.routing.releases[r].integral(from, to), 1.),
                             _ => {
                                 for g in self.members(part) {
-                                    let first = self.routing.columns.units[g].start;
-                                    sum.flow.add_scaled(&held(layout.unit_flow(g), first), 1.);
+                                    let columns = &self.routing.columns.units[g];
+                                    sum.flow.add_scaled(&held(layout.unit_flow(g), columns), 1.);
                                 }
                             }
                         }
@@ -808,14 +811,14 @@ impl LimitEquations {
         let river = match (&through[..], &arriving[..]) {
             ([Part::Tunnel(e)], _) => {
                 let mesh = integrals.layout.tunnel(*e);
-                let first = integrals.routing.columns.tunnels[*e].start;
+                let columns = &integrals.routing.columns;
                 let intervals = &integrals.operating.tunnels[*e];
                 self.rows.extend((0..mesh.dt.len()).filter_map(|k| {
                     let bounds = bounds[mesh.interval[k]];
                     let capacity = intervals[mesh.interval[k]].capacity;
                     // The capacity may already state the limit.
                     (bounds.min > -capacity || bounds.max < capacity).then(|| Row {
-                        expression: LinearForm::variable(first + k, 1.),
+                        expression: LinearForm::variable(columns.tunnel(*e, k), 1.),
                         bounds,
                     })
                 }));
@@ -1122,7 +1125,8 @@ impl LimitEquations {
     ) -> Expr<'a> {
         use oximo::prelude::*;
         let mut cost = zero;
-        for (k, river) in self.rivers.iter().enumerate() {
+        for river in &self.rivers {
+            let k = river.river;
             let data = operating.river_states[river.river].as_ref().unwrap();
             let states = &data.states;
             hold_states(model, states, &on[k], zero);

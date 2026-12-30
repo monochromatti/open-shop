@@ -51,6 +51,16 @@ impl DispatchInitial {
             reserve_capacity: projected.reserve_capacity,
         })
     }
+
+    /// Routing columns of the starting flows, m³/s.
+    pub(crate) fn columns(&self, p: &crate::PreparedProblem<'_>) -> Vec<f64> {
+        let discharges = &p.routing.columns;
+        (p.routing).with_transfers(discharges.values(
+            &self.flow,
+            &self.tunnel_flow,
+            &self.river_withdrawal,
+        ))
+    }
 }
 
 impl DispatchVariables {
@@ -91,14 +101,14 @@ impl DispatchVariables {
         {
             set(ids, row, 0., scale);
         }
-        for (k, &e) in problem.routing.outlets.iter().enumerate() {
-            let scale = self.river_flow_scale[e];
-            set(
-                &self.river_withdrawal[k],
-                &schedule.river_withdrawal[e],
-                0.,
-                scale,
-            );
+        // A river that starts at a junction has no variables.
+        for ((ids, row), &scale) in self
+            .river_withdrawal
+            .iter()
+            .zip(&schedule.river_withdrawal)
+            .zip(&self.river_flow_scale)
+        {
+            set(ids, row, 0., scale);
         }
         for (ids, row) in self
             .junction_head
@@ -138,7 +148,7 @@ impl DispatchVariables {
         deadline: Deadline,
     ) -> Result<crate::Controls, Error> {
         deadline.check()?;
-        let (case, routing) = (problem.case(), &problem.routing);
+        let case = problem.case();
         let layout = &problem.layout;
         // A control can always be chosen within its limits. What the solver may
         // still exceed is a limit on what follows from the controls.
@@ -186,9 +196,12 @@ impl DispatchVariables {
             .collect();
         let rivers = case.system.rivers.len();
         let mut river_withdrawal = vec![vec![0.; case.intervals()]; rivers];
-        for (k, &river) in routing.outlets.iter().enumerate() {
-            for (j, cells) in layout.outlet(river).unwrap().cells.iter().enumerate() {
-                let q = self.river_withdrawal[k][cells.start];
+        for (river, ids) in self.river_withdrawal.iter().enumerate() {
+            let Some(mesh) = layout.outlet(river) else {
+                continue;
+            };
+            for (j, cells) in mesh.cells.iter().enumerate() {
+                let q = ids[cells.start];
                 let greatest = problem.data.operating.greatest_withdrawal(river, j);
                 river_withdrawal[river][j] =
                     (self.river_flow_scale[river] * x[q.index()]).clamp(0., greatest);
@@ -247,9 +260,7 @@ impl DispatchVariables {
         let storage = self.storage.iter().zip(&problem.case().system.reservoirs);
         let units = self.flow.iter().zip(&self.unit_flow_scale);
         let tunnels = self.tunnel_flow.iter().zip(&self.tunnel_flow_scale);
-        let outlets = problem.routing.outlets.iter();
-        let outlets =
-            (self.river_withdrawal.iter()).zip(outlets.map(|&river| &self.river_flow_scale[river]));
+        let rivers = self.river_withdrawal.iter().zip(&self.river_flow_scale);
         let states = HydraulicTrajectory {
             storage: storage
                 .map(|(ids, r)| values(ids, r.storage.min, r.storage.max - r.storage.min))
@@ -257,7 +268,7 @@ impl DispatchVariables {
             junction_head: (self.junction_head.iter())
                 .map(|ids| values(ids, 0., 1.))
                 .collect(),
-            columns: (units.chain(tunnels).chain(outlets))
+            columns: (units.chain(tunnels).chain(rivers))
                 .flat_map(|(ids, &scale)| values(ids, 0., scale))
                 .collect(),
             iterations: 0,

@@ -1655,7 +1655,7 @@ mod tests {
         let controls = crate::optimization::start::DiscreteControls {
             unit_on: vec![vec![true; case.intervals()]; case.system.units.len()],
             gate_position: vec![vec![0; case.intervals()]; case.system.tunnels.len()],
-            river_on: vec![],
+            river_on: vec![vec![]; case.system.rivers.len()],
         };
         let mut problem = crate::optimization::dispatch::build_dispatch(
             &prepared,

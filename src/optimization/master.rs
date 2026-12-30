@@ -40,17 +40,20 @@ use crate::numerics::accuracy::LINEAR;
 use crate::{
     Bounds, Error, PreparedProblem,
     operation::limit_equations::{OperatingExpressions, constrain},
-    optimization::{bound::StorageDomains, commitment, nlp::linear_expression},
+    optimization::{Var, bound::StorageDomains, commitment, nlp::linear_expression, rows},
     reserves::ReserveVariables,
+    river::DischargeColumns,
 };
 use oximo::prelude::*;
+use std::ops::Range;
 
 type Matrix<'m> = IndexedVar<'m, (usize, usize)>;
 
 pub(crate) struct Master<'m> {
     pub(crate) storage: Matrix<'m>,
     pub(crate) tunnel: Matrix<'m>,
-    pub(crate) withdrawal: Matrix<'m>,
+    /// By river. Empty for a river that starts at a junction.
+    pub(crate) withdrawal: Vec<Vec<Var<'m>>>,
     pub(crate) flow: Matrix<'m>,
     pub(crate) power: Matrix<'m>,
     pub(crate) transfer: IndexedVar<'m, usize>,
@@ -118,7 +121,25 @@ impl<'m> Master<'m> {
         Ok(scalar + income)
     }
 
-    pub(crate) fn new(problem: &PreparedProblem<'_>, model: &'m Model) -> Self {
+    /// The columns of the routing equations, in their order, with the rows
+    /// that commit units and that route releases down the rivers.
+    pub(crate) fn new(
+        problem: &PreparedProblem<'_>,
+        model: &'m Model,
+        fixed_unit_commitment: Option<&[Vec<bool>]>,
+    ) -> Result<(Self, Generation<'m>), Error> {
+        let mut master = Self::variables(problem, model);
+        let generation = master.commitment(problem, model, fixed_unit_commitment)?;
+        master.routing(problem, model)?;
+        let routing = &problem.routing;
+        assert_eq!(
+            master.columns.len(),
+            routing.columns.len + routing.transfers.len()
+        );
+        Ok((master, generation))
+    }
+
+    fn variables(problem: &PreparedProblem<'_>, model: &'m Model) -> Self {
         let system = &problem.case().system;
         let routing = &problem.routing;
         let nr = system.reservoirs.len();
@@ -129,7 +150,8 @@ impl<'m> Master<'m> {
         variable!(model, flow[g in 0..nu,t in 0..nt] >= 0.);
         variable!(model, power[g in 0..nu,t in 0..nt] >= 0.);
         variable!(model, tunnel[e in 0..system.tunnels.len(),t in 0..nt]);
-        variable!(model, withdrawal[e in 0..routing.outlets.len(),t in 0..nt]);
+        let outlets: Vec<_> = routing.columns.withdrawals.iter().map(Range::len).collect();
+        variable!(model, withdrawal[k in 0..outlets.iter().sum::<usize>()]);
         variable!(model, transfer[k in 0..routing.transfers.len()] >= 0.);
         variable!(model, on[g in 0..nu,j in 0..nc], Bin);
         variable!(model, 0. <= start[g in 0..nu,j in 0..nc] <= 1.);
@@ -142,7 +164,7 @@ impl<'m> Master<'m> {
             flow,
             power,
             tunnel,
-            withdrawal,
+            withdrawal: rows(&outlets, |k| withdrawal[[k]]),
             transfer,
             on,
             start,
@@ -154,7 +176,7 @@ impl<'m> Master<'m> {
         }
     }
 
-    pub(crate) fn commitment(
+    fn commitment(
         &mut self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
@@ -327,11 +349,7 @@ impl<'m> Master<'m> {
         })
     }
 
-    pub(crate) fn routing(
-        &mut self,
-        problem: &PreparedProblem<'_>,
-        model: &'m Model,
-    ) -> Result<(), Error> {
+    fn routing(&mut self, problem: &PreparedProblem<'_>, model: &'m Model) -> Result<(), Error> {
         let Self {
             tunnel,
             withdrawal,
@@ -366,18 +384,17 @@ impl<'m> Master<'m> {
         // write the converged bounds onto the model columns once.
         let system = &problem.case().system;
         let nr = system.reservoirs.len();
-        let nu = system.units.len();
         tighten_junction_flows(
             &topology.incidence,
             &topology.tunnel_incidence,
             nr..nr + topology.junctions.len(),
-            nu,
+            &routing.columns,
             nt,
             column_bounds,
         );
         for e in 0..system.tunnels.len() {
             for t in 0..nt {
-                let bounds = column_bounds[(nu + e) * nt + t];
+                let bounds = column_bounds[routing.columns.tunnel(e, t)];
                 model.set_bounds(
                     tunnel[[e, t]],
                     bounds.min / flow_scale,
@@ -385,21 +402,17 @@ impl<'m> Master<'m> {
                 )?;
             }
         }
-        for (e, &r) in routing.outlets.iter().enumerate() {
-            for (t, &j) in mesh.interval.iter().enumerate() {
+        for (r, row) in withdrawal.iter().enumerate() {
+            for ((t, &q), &j) in row.iter().enumerate().zip(&mesh.interval) {
                 // Only the controllable portion is withdrawn from storage.
                 // A single command is held across hydraulic steps.
                 let first = mesh.cells[j].start;
                 if t != first {
-                    constraint!(model, withdrawal[[e, t]] == withdrawal[[e, first]]);
+                    constraint!(model, q == row[first]);
                 }
                 let bounds = Bounds::new(0., operating.greatest_withdrawal(r, j));
-                model.set_bounds(
-                    withdrawal[[e, t]],
-                    bounds.min / flow_scale,
-                    bounds.max / flow_scale,
-                )?;
-                columns.push((withdrawal[[e, t]] * flow_scale).into());
+                model.set_bounds(q, bounds.min / flow_scale, bounds.max / flow_scale)?;
+                columns.push((q * flow_scale).into());
                 column_bounds.push(bounds);
             }
         }
@@ -480,8 +493,7 @@ impl<'m> Master<'m> {
         e: usize,
         t: usize,
     ) -> Bounds {
-        let nt = problem.mesh.dt.len();
-        self.column_bounds[(problem.case().system.units.len() + e) * nt + t]
+        self.column_bounds[problem.routing.columns.tunnel(e, t)]
     }
 
     /// Project the change in arrival rate onto unit commitments. The original
@@ -493,8 +505,7 @@ impl<'m> Master<'m> {
         path: &[(f64, crate::numerics::LinearForm)],
         capacity: f64,
     ) {
-        let mesh = &problem.mesh;
-        let nt = mesh.dt.len();
+        let discharges = &problem.routing.columns;
         let units = &problem.data.operating.units;
         for [(a, left), (b, middle), (c, right)] in path.array_windows() {
             // Subtract the chord through the outer volumes. This cancels
@@ -509,13 +520,12 @@ impl<'m> Master<'m> {
             }
 
             // Enclose the deviation conditional on which machines run.
-            // Unit columns are first, with one row per common hydraulic step.
             let mut lower = self.zero + deviation.constant;
             let mut upper = lower;
             for (&k, &weight) in &deviation.coefficients {
-                let (active, flow) = if let Some(unit) = units.get(k / nt) {
-                    let j = mesh.interval[k % nt];
-                    (self.zero + self.on[[k / nt, j]], unit[j].flow)
+                let (active, flow) = if let Some((g, t)) = discharges.unit_at(k) {
+                    let j = problem.mesh.interval[t];
+                    (self.zero + self.on[[g, j]], units[g][j].flow)
                 } else {
                     (self.zero + 1., self.column_bounds[k])
                 };
@@ -639,8 +649,8 @@ impl<'m> Master<'m> {
 fn tighten_junction_flows(
     incidence: &[Vec<(usize, f64)>],
     tunnel_incidence: &[Vec<(usize, f64)>],
-    junctions: std::ops::Range<usize>,
-    units: usize,
+    junctions: Range<usize>,
+    columns: &DischargeColumns,
     steps: usize,
     column_bounds: &mut [Bounds],
 ) {
@@ -651,13 +661,13 @@ fn tighten_junction_flows(
             for n in junctions.clone() {
                 let mut total = Bounds::new(0., 0.);
                 for &(g, sign) in &incidence[n] {
-                    total = total.add_scaled(sign, column_bounds[g * steps + t]);
+                    total = total.add_scaled(sign, column_bounds[columns.unit(g, t)]);
                 }
                 for &(e, sign) in &tunnel_incidence[n] {
-                    total = total.add_scaled(sign, column_bounds[(units + e) * steps + t]);
+                    total = total.add_scaled(sign, column_bounds[columns.tunnel(e, t)]);
                 }
                 for &(e, sign) in &tunnel_incidence[n] {
-                    let col = (units + e) * steps + t;
+                    let col = columns.tunnel(e, t);
                     let current = column_bounds[col];
                     // `sign * q_e == -(total - sign * q_e)`
                     let rest = Bounds::new(
@@ -693,6 +703,7 @@ mod tests {
         // both to [0, 50] m³/s without allowing reverse flow.
         let mut incidence = vec![vec![], vec![], vec![(0, -1.)]];
         let tunnel_incidence = vec![vec![(0, -1.)], vec![(0, 1.), (1, -1.)], vec![(1, 1.)]];
+        let columns = DischargeColumns::new([1], [1, 1], []);
         let mut bounds = vec![
             Bounds::new(0., 50.),     // unit 0
             Bounds::new(-200., 200.), // tunnel 0
@@ -703,19 +714,34 @@ mod tests {
             assert!((actual.min - expected.min).abs() < 1e-11);
             assert!((actual.max - expected.max).abs() < 1e-11);
         };
-        tighten_junction_flows(&incidence, &tunnel_incidence, 1..3, 1, 1, &mut bounds);
+        tighten_junction_flows(
+            &incidence,
+            &tunnel_incidence,
+            1..3,
+            &columns,
+            1,
+            &mut bounds,
+        );
         close(bounds[1], Bounds::new(0., 50.));
         close(bounds[2], Bounds::new(0., 50.));
 
         // Adding a pump (positive sign into J2, 0..30 m³/s) allows up to 30 m³/s reverse flow.
         incidence[2].push((1, 1.));
+        let columns = DischargeColumns::new([1, 1], [1, 1], []);
         let mut bounds = vec![
             Bounds::new(0., 50.),     // turbine 0
             Bounds::new(0., 30.),     // pump 1
             Bounds::new(-200., 200.), // tunnel 0
             Bounds::new(-200., 200.), // tunnel 1
         ];
-        tighten_junction_flows(&incidence, &tunnel_incidence, 1..3, 2, 1, &mut bounds);
+        tighten_junction_flows(
+            &incidence,
+            &tunnel_incidence,
+            1..3,
+            &columns,
+            1,
+            &mut bounds,
+        );
         close(bounds[2], Bounds::new(-30., 50.));
         close(bounds[3], Bounds::new(-30., 50.));
     }

@@ -29,6 +29,7 @@ use crate::{
     optimization::bound::curves::{self as curves, positive},
     optimization::master::{Generation, Master},
     optimization::nlp::linear_expression,
+    optimization::rows,
     reserves::{Output, ReserveVariables, response_allowance},
 };
 use oximo::prelude::*;
@@ -872,15 +873,15 @@ impl<'m> Network<'_, 'm> {
         target_levels: &[Vec<Expr<'m>>],
     ) -> Result<(Expr<'m>, Vec<Vec<Expr<'m>>>), Error> {
         let nc = problem.case().intervals();
-        let nr = problem.limits.rivers.len();
-        variable!(model, river_on[k in 0..nr,j in 0..nc], Bin);
-        variable!(model, 0. <= river_start[k in 0..nr,j in 0..nc] <= 1.);
-        let on: Vec<Vec<Expr<'m>>> = (0..nr)
-            .map(|k| (0..nc).map(|j| river_on[[k, j]].into()).collect())
+        let states = &problem.data.operating.river_states;
+        let lengths: Vec<_> = (states.iter())
+            .map(|river| river.as_ref().map_or(0, |_| nc))
             .collect();
-        let starts: Vec<Vec<Expr<'m>>> = (0..nr)
-            .map(|k| (0..nc).map(|j| river_start[[k, j]].into()).collect())
-            .collect();
+        let count = lengths.iter().sum::<usize>();
+        variable!(model, river_on[k in 0..count], Bin);
+        variable!(model, 0. <= river_start[k in 0..count] <= 1.);
+        let on: Vec<Vec<Expr<'m>>> = rows(&lengths, |k| river_on[[k]].into());
+        let starts: Vec<Vec<Expr<'m>>> = rows(&lengths, |k| river_start[[k]].into());
         let river_cost = problem.limits.constrain_states(
             model,
             &problem.data.operating,
@@ -908,7 +909,7 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
     ) -> Result<(), Error> {
-        let column = problem.routing.primary_columns;
+        let column = problem.routing.columns.len;
         let transfers = &problem.routing.transfers;
         let flow_scale = problem
             .case()

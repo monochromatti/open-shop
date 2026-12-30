@@ -94,16 +94,12 @@ pub(crate) fn water_value_change(
             net.constant += operating.reservoirs[r].inflow[mesh.interval[t]];
             for &(g, sign) in &topology.incidence[r] {
                 *net.coefficients
-                    .entry(
-                        routing.columns.units[g].start + layout.unit_flow(g).cell_at(mesh.grid[t]),
-                    )
+                    .entry((routing.columns).unit(g, layout.unit_flow(g).cell_at(mesh.grid[t])))
                     .or_default() += sign;
             }
             for &(e, sign) in &topology.tunnel_incidence[r] {
                 *net.coefficients
-                    .entry(
-                        routing.columns.tunnels[e].start + layout.tunnel(e).cell_at(mesh.grid[t]),
-                    )
+                    .entry((routing.columns).tunnel(e, layout.tunnel(e).cell_at(mesh.grid[t])))
                     .or_default() += sign;
             }
             value.add_scaled(&net, 3600. * mesh.dt[t] * price);

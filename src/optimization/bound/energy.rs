@@ -857,16 +857,13 @@ impl<'a, 'm> Account<'a, 'm> {
         let ranges = &self.master.column_bounds;
         let routing = &problem.routing;
         let mesh = &problem.mesh;
-        let nt = mesh.dt.len();
         let topology = &problem.data.topology;
         let lake = &problem.case().system.reservoirs[r];
-        let nu = problem.case().system.units.len();
-        let outlets = (nu + topology.tunnel_nodes.len()) * nt..routing.primary_columns;
         let inflow = problem.data.operating.reservoirs[r].inflow[mesh.interval[t]];
         let (mut arrivals, mut withdrawals) = (LinearForm::default(), LinearForm::default());
         arrivals.constant = inflow + routing.reservoir_net[r][t].constant;
         for (&k, &a) in &routing.reservoir_net[r][t].coefficients {
-            let form = if outlets.contains(&k) {
+            let form = if routing.columns.is_withdrawal(k) {
                 &mut withdrawals
             } else {
                 &mut arrivals
@@ -875,12 +872,15 @@ impl<'a, 'm> Account<'a, 'm> {
         }
         for &(e, sign) in &topology.tunnel_incidence[r] {
             if topology.falls(e) {
-                withdrawals.add_scaled(&LinearForm::variable((nu + e) * nt + t, sign), 1.);
+                withdrawals.add_scaled(
+                    &LinearForm::variable(routing.columns.tunnel(e, t), sign),
+                    1.,
+                );
             }
         }
         for &(g, sign) in &topology.incidence[r] {
             if sign > 0. {
-                arrivals.add_scaled(&LinearForm::variable(g * nt + t, sign), 1.);
+                arrivals.add_scaled(&LinearForm::variable(routing.columns.unit(g, t), sign), 1.);
             }
         }
         let path = &routing.storage_shape[r][t];

@@ -233,6 +233,15 @@ impl OperatingData {
     pub fn greatest_withdrawal(&self, r: usize, t: usize) -> f64 {
         self.river_capacity[r][t] - self.river_inflow[r][t]
     }
+
+    /// Whether each river with two states runs in each interval, from the mean
+    /// flows of all rivers. The row of any other river is empty.
+    pub fn rivers_on(&self, flow: &[Vec<f64>]) -> Vec<Vec<bool>> {
+        let on = |(states, flow): (&Option<RiverStates>, &Vec<f64>)| {
+            states.as_ref().map_or(vec![], |states| states.on(flow))
+        };
+        self.river_states.iter().zip(flow).map(on).collect()
+    }
 }
 
 /// Limits on a quantity computed with coarser time steps, so that it obeys

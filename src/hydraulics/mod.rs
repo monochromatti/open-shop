@@ -14,8 +14,11 @@ pub(crate) mod turbine;
 
 use crate::numerics::accuracy::{EQUATION, HEAD, LINEAR};
 use crate::{
-    Controls, Error, PreparedProblem, Schedule, deadline::Deadline,
-    model::time_layout::HydraulicLayout, numerics::time_grid::TimeDiscretization, river::Routing,
+    Controls, Error, PreparedProblem, Schedule,
+    deadline::Deadline,
+    model::time_layout::HydraulicLayout,
+    numerics::time_grid::{TimeDiscretization, map_rows},
+    river::Routing,
 };
 use nalgebra::{Const, DMatrix, DVector, U1};
 use num_dual::{DualNum, DualSVec64};
@@ -98,7 +101,8 @@ struct StepDomain<'a> {
     reservoirs: Vec<usize>,
     junctions: Vec<usize>,
     tunnels: Vec<usize>,
-    outlets: Vec<usize>,
+    /// Rivers that take water from a reservoir of the group.
+    rivers: Vec<usize>,
     pumps: Vec<usize>,
 }
 
@@ -125,14 +129,10 @@ impl<'a> StepDomain<'a> {
             .enumerate()
             .filter_map(|(e, &nodes)| (connection_group(nodes) == group).then_some(e))
             .collect();
-        let outlets = routing
-            .outlets
-            .iter()
-            .enumerate()
-            .filter_map(|(k, &e)| {
-                let source = p.data.topology.river_sources[e].unwrap();
-                (layout.component(source) == group).then_some(k)
-            })
+        let sources = p.data.topology.river_sources.iter().enumerate();
+        let rivers = sources
+            .filter(|(_, source)| source.is_some_and(|r| layout.component(r) == group))
+            .map(|(r, _)| r)
             .collect();
         let pumps = s
             .units
@@ -150,7 +150,7 @@ impl<'a> StepDomain<'a> {
             reservoirs,
             junctions,
             tunnels,
-            outlets,
+            rivers,
             pumps,
         }
     }
@@ -265,7 +265,7 @@ fn restrict_flow<'a>(
         ..Default::default()
     };
     for (&i, &a) in &form.coefficients {
-        if i < routing.primary_columns {
+        if i < routing.columns.len {
             if let Ok(k) = unknowns.binary_search_by_key(&i, |&(column, _, _)| column) {
                 let (_, j, scale) = unknowns[k];
                 local.coefficients.push((j, a * scale));
@@ -276,7 +276,7 @@ fn restrict_flow<'a>(
             let (j, value) = if let Some(&known) = resolved.get(&i) {
                 known
             } else {
-                let column = match &routing.transfers[i - routing.primary_columns] {
+                let column = match &routing.transfers[i - routing.columns.len] {
                     crate::river::TransferEquation::Linear { flow } => {
                         let q = restrict_flow(
                             flow, routing, primary, unknowns, dimension, resolved, transfers,
@@ -331,12 +331,12 @@ impl HydraulicStep<'_, '_> {
     ) {
         let p = self.p;
         let domain = self.domain;
-        let (s, topology, routing) = (&p.case().system, &p.data.topology, domain.routing);
+        let (s, topology) = (&p.case().system, &p.data.topology);
         let (nr, nj) = (s.reservoirs.len(), p.data.topology.junctions.len());
         let nv = self.storage_count();
         let tunnel = nv + domain.junctions.len();
         let outlet = tunnel + domain.tunnels.len();
-        let pump = outlet + domain.outlets.len();
+        let pump = outlet + domain.rivers.len();
         let t = self.interval;
         let j = domain.mesh.interval[t];
         for (g, q) in w.flow.iter_mut().enumerate() {
@@ -366,7 +366,7 @@ impl HydraulicStep<'_, '_> {
                 let after = x[i] * self.scales[i] + reservoir.storage.min;
                 let path = &self.routing.path[i];
                 let mut mean = D::from(0.);
-                for (left, right, weight) in routing.head_rules[r][t].terms(path) {
+                for (left, right, weight) in domain.routing.head_rules[r][t].terms(path) {
                     let volume = |(fraction, correction): &(f64, Affine)| {
                         after * *fraction
                             + self.previous[r] * (1. - fraction)
@@ -429,8 +429,8 @@ impl HydraulicStep<'_, '_> {
                 q / self.rows[tunnel + k]
             };
         }
-        for (k, &o) in domain.outlets.iter().enumerate() {
-            let rate = self.controls.river_withdrawal[routing.outlets[o]][j];
+        for (k, &r) in domain.rivers.iter().enumerate() {
+            let rate = self.controls.river_withdrawal[r][j];
             f[outlet + k] =
                 (x[outlet + k] * self.scales[outlet + k] - rate) / self.rows[outlet + k];
         }
@@ -666,7 +666,7 @@ impl<'a> PressureSystems<'a> {
             .map(|group| {
                 let mut domain = StepDomain::new(p, group);
                 domain.mesh = &p.mesh;
-                domain.outlets.clear();
+                domain.rivers.clear();
                 let mut explicit = Vec::new();
                 domain.tunnels.retain(|&e| {
                     let (a, b) = p.data.topology.tunnel_nodes[e];
@@ -710,7 +710,7 @@ impl<'a> PressureSystems<'a> {
                 .chain(p.data.operating.boundary_heads(j))
                 .collect(),
             tunnel_flow: vec![0.; s.tunnels.len()],
-            river_withdrawal: vec![0.; p.routing.outlets.len()],
+            river_withdrawal: vec![0.; s.rivers.len()],
             unit_flow: controls.unit_flow.iter().map(|q| q[j]).collect(),
             iterations: 0,
         };
@@ -880,10 +880,9 @@ fn hydraulic_step_in_domain(
             nonnegative.push(nr + nj + k);
         }
     }
-    for (k, &o) in domain.outlets.iter().enumerate() {
-        let e = domain.routing.outlets[o];
-        let scale = s.rivers[e].capacity.max(1.);
-        let q = controls.river_withdrawal[e][j];
+    for (k, &r) in domain.rivers.iter().enumerate() {
+        let scale = s.rivers[r].capacity.max(1.);
+        let q = controls.river_withdrawal[r][j];
         x.push(q / scale);
         scales.push(scale);
         rows.push(scale);
@@ -895,34 +894,25 @@ fn hydraulic_step_in_domain(
         x.push(q.max(0.) / scale);
         scales.push(scale);
         rows.push(scale);
-        nonnegative.push(nr + nj + ne + domain.outlets.len() + k);
+        nonnegative.push(nr + nj + ne + domain.rivers.len() + k);
     }
     let outlet = nr + nj + ne;
-    let pump = outlet + domain.outlets.len();
-    let indices = &domain.routing.columns;
-    let unknowns: Vec<_> = pumps
-        .iter()
-        .enumerate()
-        .map(|(k, &g)| (indices.units[g].start + interval, pump + k))
-        .chain(
-            domain
-                .tunnels
-                .iter()
-                .enumerate()
-                .map(|(k, &e)| (indices.tunnels[e].start + interval, nr + nj + k)),
-        )
-        .chain(
-            domain
-                .outlets
-                .iter()
-                .enumerate()
-                .map(|(k, &o)| (indices.outlets[o].start + interval, outlet + k)),
-        )
-        .map(|(column, index)| (column, index, scales[index]))
-        .collect();
+    let pump = outlet + domain.rivers.len();
+    // The stationary problem holds the volumes, so no flow enters a balance.
     let routing = if duration == 0. {
         StepRouting::default()
     } else {
+        let discharges = &domain.routing.columns;
+        let pumps = pumps.iter().map(|&g| discharges.unit(g, interval));
+        let tunnels = domain.tunnels.iter();
+        let tunnels = tunnels.map(|&e| discharges.tunnel(e, interval));
+        let rivers = domain.rivers.iter();
+        let rivers = rivers.map(|&r| discharges.withdrawal(r, interval));
+        let unknowns: Vec<_> = (pumps.zip(pump..))
+            .chain(tunnels.zip(nr + nj..))
+            .chain(rivers.zip(outlet..))
+            .map(|(column, index)| (column, index, scales[index]))
+            .collect();
         StepRouting::new(domain, interval, columns, &unknowns, x.len())
     };
     let step = HydraulicStep {
@@ -951,9 +941,9 @@ fn hydraulic_step_in_domain(
     for (k, &e) in domain.tunnels.iter().enumerate() {
         tunnel_flow[e] = x[nr + nj + k] * step.scales[nr + nj + k];
     }
-    let mut river_withdrawal = vec![0.; domain.routing.outlets.len()];
-    for (k, &o) in domain.outlets.iter().enumerate() {
-        river_withdrawal[o] = x[outlet + k] * step.scales[outlet + k];
+    let mut river_withdrawal = vec![0.; s.rivers.len()];
+    for (k, &r) in domain.rivers.iter().enumerate() {
+        river_withdrawal[r] = x[outlet + k] * step.scales[outlet + k];
     }
     Ok(HydraulicState {
         storage,
@@ -995,17 +985,19 @@ impl PreparedProblem<'_> {
         let mean = |row: &[f64], grid: &[f64], target: &TimeDiscretization| {
             TimeDiscretization::new(&self.case().grid, grid)?.project_rates(row, target)
         };
-        let mut columns = Vec::new();
-        for (g, row) in fine.unit_flow.iter().enumerate() {
-            columns.extend(mean(row, fine.time.unit_flow(g), self.layout.unit_flow(g))?);
-        }
-        for (e, row) in fine.tunnel_flow.iter().enumerate() {
-            columns.extend(mean(row, fine.time.tunnel(e), self.layout.tunnel(e))?);
-        }
-        for &e in &self.routing.outlets {
-            let (row, grid) = (&fine.river_withdrawal[e], fine.time.river_withdrawal(e));
-            columns.extend(mean(row, grid, self.layout.outlet(e).unwrap())?);
-        }
+        let discharges = &self.routing.columns;
+        let columns = discharges.values(
+            &map_rows(&fine.unit_flow, |g, row| {
+                mean(row, fine.time.unit_flow(g), self.layout.unit_flow(g))
+            })?,
+            &map_rows(&fine.tunnel_flow, |e, row| {
+                mean(row, fine.time.tunnel(e), self.layout.tunnel(e))
+            })?,
+            &map_rows(&fine.river_withdrawal, |r, row| {
+                let grid = fine.time.river_withdrawal(r);
+                (self.layout.outlet(r)).map_or(Ok(vec![]), |mesh| mean(row, grid, mesh))
+            })?,
+        );
         let mut previous: Vec<_> = s.reservoirs.iter().map(|r| r.initial_storage).collect();
         let fine_grids = fine.time.steps().components;
         for (group, row) in defects.iter_mut().enumerate() {
@@ -1068,22 +1060,18 @@ impl PreparedProblem<'_> {
                     d = d.max(if self.data.topology.tunnel_outfalls[e].is_some() {
                         course(&fine.tunnel_flow[e], q)
                     } else {
-                        let mean = columns[self.routing.columns.tunnels[e].start + t];
+                        let mean = columns[discharges.tunnel(e, t)];
                         (q - mean).abs() * dt * 3600. / accuracy.absolute_storage
                     });
                 }
                 for &g in &domain.pumps {
                     d = d.max(
-                        (state.unit_flow[g] - columns[self.routing.columns.units[g].start + t])
-                            .abs()
-                            * dt
-                            * 3600.
+                        (state.unit_flow[g] - columns[discharges.unit(g, t)]).abs() * dt * 3600.
                             / accuracy.absolute_storage,
                     );
                 }
-                for &o in &domain.outlets {
-                    let row = &fine.river_withdrawal[self.routing.outlets[o]];
-                    d = d.max(course(row, state.river_withdrawal[o]));
+                for &r in &domain.rivers {
+                    d = d.max(course(&fine.river_withdrawal[r], state.river_withdrawal[r]));
                 }
                 row[t] = d;
             }
@@ -1114,7 +1102,7 @@ impl PreparedProblem<'_> {
             junction_head: (nr..nr + nj)
                 .map(|n| vec![0.; layout.node(n).dt.len()])
                 .collect(),
-            columns: vec![0.; routing.primary_columns],
+            columns: vec![0.; routing.columns.len],
             iterations: 0,
         };
         for (g, row) in controls.unit_flow.iter().enumerate() {
@@ -1127,7 +1115,7 @@ impl PreparedProblem<'_> {
             if domain.reservoirs.is_empty()
                 && domain.junctions.is_empty()
                 && domain.tunnels.is_empty()
-                && domain.outlets.is_empty()
+                && domain.rivers.is_empty()
                 && domain.pumps.is_empty()
             {
                 continue;
@@ -1164,14 +1152,13 @@ impl PreparedProblem<'_> {
                     states.junction_head[j][t] = state.head[nr + j];
                 }
                 for &g in &domain.pumps {
-                    states.columns[routing.columns.units[g].start + t] = state.unit_flow[g];
+                    states.columns[routing.columns.unit(g, t)] = state.unit_flow[g];
                 }
                 for &e in &domain.tunnels {
-                    states.columns[routing.columns.tunnels[e].start + t] = state.tunnel_flow[e];
+                    states.columns[routing.columns.tunnel(e, t)] = state.tunnel_flow[e];
                 }
-                for &o in &domain.outlets {
-                    states.columns[routing.columns.outlets[o].start + t] =
-                        state.river_withdrawal[o];
+                for &r in &domain.rivers {
+                    states.columns[routing.columns.withdrawal(r, t)] = state.river_withdrawal[r];
                 }
                 states.iterations += state.iterations;
                 reference = Some(state);

@@ -8,7 +8,7 @@ use crate::{Bounds, Error, Schedule};
 pub(crate) struct DiscreteControls {
     pub unit_on: Vec<Vec<bool>>,
     pub gate_position: Vec<Vec<usize>>,
-    /// Only reaches with a positive on-state minimum, in prepared domain order.
+    /// By river. Empty for a river without two states.
     pub river_on: Vec<Vec<bool>>,
 }
 /// A trajectory from which dispatch starts, on explicit time partitions.
@@ -120,15 +120,7 @@ impl StartingPoint {
             controls: DiscreteControls {
                 unit_on: physical_controls.commitment,
                 gate_position,
-                river_on: problem
-                    .limits
-                    .rivers
-                    .iter()
-                    .map(|d| {
-                        let states = problem.data.operating.river_states[d.river].as_ref();
-                        states.unwrap().on(&release[d.river])
-                    })
-                    .collect(),
+                river_on: problem.data.operating.rivers_on(&release),
             },
             grid: result.grid.clone(),
             time: result.time.clone(),

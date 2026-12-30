@@ -117,19 +117,18 @@ pub(crate) fn evaluate(
         &problem.data.operating,
         &problem.layout,
     );
-    let mut columns = states.columns;
+    let columns = routing.with_transfers(states.columns);
     let rows = |ranges: &[std::ops::Range<usize>]| -> Vec<Vec<f64>> {
         ranges.iter().map(|r| columns[r.clone()].to_vec()).collect()
     };
     let unit_flow = rows(&routing.columns.units);
     let tunnel_flow = rows(&routing.columns.tunnels);
-    let mut river_withdrawal: Vec<_> = (0..case.system.rivers.len())
-        .map(|r| vec![0.; layout.outlet(r).unwrap_or(layout.river_base()).dt.len()])
-        .collect();
-    for (&river, row) in routing.outlets.iter().zip(rows(&routing.columns.outlets)) {
-        river_withdrawal[river] = row;
+    let mut river_withdrawal = rows(&routing.columns.withdrawals);
+    for (r, row) in river_withdrawal.iter_mut().enumerate() {
+        if layout.outlet(r).is_none() {
+            *row = vec![0.; layout.river_base().dt.len()];
+        }
     }
-    routing.complete_columns(&mut columns);
     let river_release = routing
         .releases
         .iter()
@@ -280,17 +279,11 @@ impl PreparedProblem<'_> {
         // Recompute the limits from the physical arrays on this problem's steps.
         // A schedule on other steps, for example a finer replay, supplies the
         // values that it reports.
-        let mut columns = self.routing.primary_column_values(
-            &schedule.unit_flow,
-            &schedule.tunnel_flow,
-            &schedule.river_withdrawal,
-        );
         let plant_units = &self.data.topology.plant_units;
         let commitment = &values.controls.commitment;
         let cost = if schedule.time == self.time {
-            self.routing.complete_columns(&mut columns);
             let values = LimitValues {
-                columns: &columns,
+                columns: &self.routing.physical_columns(schedule),
                 power: &values.unit_power,
                 storage: &values.storage,
                 commitment,
@@ -625,14 +618,7 @@ mod tests {
             })
             .unwrap();
         assert!(physical.validation.feasible, "{:?}", physical.validation);
-        let mut columns: Vec<_> = physical
-            .unit_flow
-            .iter()
-            .flatten()
-            .copied()
-            .chain(physical.river_withdrawal.iter().flatten().copied())
-            .collect();
-        problem.routing.complete_columns(&mut columns);
+        let columns = problem.routing.physical_columns(&physical);
         let terminal = 0.002 * (physical.storage[0][2] - physical.storage[0][0])
             + 0.003 * (physical.river_storage[0][2] - physical.river_storage[0][0]);
         assert!((terminal + 105.3).abs() < 1e-8);

@@ -28,8 +28,6 @@ pub(super) fn build(
     operating: &OperatingData,
     layout: &HydraulicLayout,
     columns: DischargeColumns,
-    outlets: Vec<usize>,
-    outlet_index: &[Option<usize>],
     upstream: &[Vec<usize>],
     order: &[usize],
     transport_substeps: usize,
@@ -74,11 +72,9 @@ pub(super) fn build(
                     constant: operating.river_inflow[i][t],
                     ..Default::default()
                 };
-                if let Some(k) = outlet_index[i] {
-                    q.coefficients.insert(
-                        columns.outlets[k].start + layout.outlet(i).unwrap().cell_at(w[0]),
-                        1.,
-                    );
+                if let Some(mesh) = layout.outlet(i) {
+                    let k = columns.withdrawal(i, mesh.cell_at(w[0]));
+                    q.coefficients.insert(k, 1.);
                 }
                 for (g, &outfall) in topology.unit_outfalls.iter().enumerate() {
                     if outfall == Some(i) {
@@ -88,15 +84,13 @@ pub(super) fn build(
                         } else {
                             mesh.cells[t].start
                         };
-                        q.coefficients.insert(columns.units[g].start + cell, 1.);
+                        q.coefficients.insert(columns.unit(g, cell), 1.);
                     }
                 }
                 for (e, &outfall) in topology.tunnel_outfalls.iter().enumerate() {
                     if outfall == Some(i) {
-                        q.coefficients.insert(
-                            columns.tunnels[e].start + layout.tunnel(e).cell_at(w[0]),
-                            1.,
-                        );
+                        let k = columns.tunnel(e, layout.tunnel(e).cell_at(w[0]));
+                        q.coefficients.insert(k, 1.);
                     }
                 }
                 q
@@ -207,10 +201,10 @@ pub(super) fn build(
             path.push(observations);
             rules.push(rule);
             let mut rate = mean;
-            for &i in &outlets {
-                if system.rivers[i].source == lake.name {
-                    let k = outlet_index[i].unwrap();
-                    rate.add_scaled(&LinearForm::variable(columns.outlets[k].start + t, 1.), -1.);
+            for (i, &source) in topology.river_sources.iter().enumerate() {
+                if source == Some(r) {
+                    let withdrawal = LinearForm::variable(columns.withdrawal(i, t), 1.);
+                    rate.add_scaled(&withdrawal, -1.);
                 }
             }
             net.push(rate);
@@ -239,10 +233,8 @@ pub(super) fn build(
         },
         has_projection,
         has_dispersion,
-        primary_columns: columns.len,
         columns,
         transfers,
-        outlets,
         releases,
         arrivals,
         inventory,

@@ -178,18 +178,12 @@ impl<'m> Master<'m> {
                 .iter()
                 .map(|row| row.iter().map(|limits| limits.flow).collect())
                 .collect(),
-            release: problem
-                .routing
-                .outlets
-                .iter()
-                .enumerate()
-                .flat_map(|(k, &r)| {
-                    (0..nc).filter_map(move |j| {
+            release: (self.withdrawal.iter().enumerate())
+                .filter(|(_, row)| !row.is_empty())
+                .flat_map(|(r, row)| {
+                    (mesh.cells.iter().enumerate()).filter_map(move |(j, cells)| {
                         let net = operating.greatest_withdrawal(r, j);
-                        (net > 0.).then(|| {
-                            let q = id(self.withdrawal[[k, mesh.cells[j].start]].into());
-                            (r, j, q, net)
-                        })
+                        (net > 0.).then(|| (r, j, id(row[cells.start].into()), net))
                     })
                 })
                 .collect(),
@@ -270,27 +264,20 @@ impl Candidate {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| Error::Model("controls contain an undeclared tunnel opening".into()))?;
-        let river_on = problem
-            .limits
-            .rivers
-            .iter()
-            .map(|d| {
-                let states = problem.data.operating.river_states[d.river]
-                    .as_ref()
-                    .unwrap();
-                let release: Vec<_> = controls.river_withdrawal[d.river]
-                    .iter()
-                    .zip(&problem.data.operating.river_inflow[d.river])
-                    .map(|(&w, &i)| w + i)
-                    .collect();
-                states
-                    .on(&release)
-                    .into_iter()
-                    .zip(&states.forced)
-                    .map(|(on, forced)| forced.unwrap_or(on))
-                    .collect()
+        let operating = &problem.data.operating;
+        let release: Vec<Vec<f64>> = (controls.river_withdrawal.iter())
+            .zip(&operating.river_inflow)
+            .map(|(withdrawal, inflow)| {
+                let terms = withdrawal.iter().zip(inflow);
+                terms.map(|(w, i)| w + i).collect()
             })
             .collect();
+        let mut river_on = operating.rivers_on(&release);
+        for (on, river) in river_on.iter_mut().zip(&operating.river_states) {
+            for (on, forced) in on.iter_mut().zip(river.iter().flat_map(|r| &r.forced)) {
+                *on = forced.unwrap_or(*on);
+            }
+        }
         let plan = DiscreteControls {
             unit_on: controls.commitment.clone(),
             gate_position,
