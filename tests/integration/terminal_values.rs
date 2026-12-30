@@ -47,7 +47,7 @@ fn dispatch_and_bound_agree_at_terminal_cut_switch() {
         for cut in &mut case.terminal_values[0].slices[0].cuts {
             cut.rhs = 10000. + shift;
         }
-        let mut problem = SchedulingProblem::new(&case).unwrap();
+        let problem = Problem::new(&case).unwrap();
         for (q, index) in [(4., 1), (6., 0)] {
             let s = problem.reconstruct(&controls(q)).unwrap();
             let components = problem.objective_components(&s).unwrap();
@@ -61,16 +61,12 @@ fn dispatch_and_bound_agree_at_terminal_cut_switch() {
         let report = problem
             .solve(&with_gap(3e-5)) // 0.008 of `expected`
             .unwrap();
-        let schedule = report.schedule.expect("a verified schedule");
+        let schedule = report.schedule;
         let bound = report.bound.expect("a finite bound");
         assert!((schedule.objective - expected).abs() < 0.01, "{bound:?}");
         assert!((bound.upper_bound - expected).abs() < 0.01);
         assert!((schedule.unit_flow[0][0] - 5.).abs() < 1e-4);
-        let schedule = problem
-            .solve(&SolveOptions::default())
-            .unwrap()
-            .schedule
-            .unwrap();
+        let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
         assert!(
             (schedule.objective - expected).abs() < 0.02,
             "{}",
@@ -95,7 +91,7 @@ fn interpolate_independent_envelopes_with_last_week_inflows() {
         ]},
         {"price":80.,"cuts":[{"rhs":400.,"storage":{"Lake":{"value_per_mm3":2000.},"Lower":{"value_per_mm3":400.}}}]}
     ]}])).unwrap();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let mut idle = controls(0.);
     idle.commitment = vec![vec![false; 3]];
     idle.unit_flow = vec![vec![0.; 3]];
@@ -151,7 +147,7 @@ fn a_delayed_release_uses_the_initial_cut_and_short_week_scaling() {
     let mut c = controls(0.);
     c.commitment[0][0] = false;
     c.river_withdrawal = vec![vec![5.]];
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let schedule = problem.reconstruct(&c).unwrap();
     let parts = problem.objective_components(&schedule).unwrap();
     // Natural inflow moves the lake past the cut intersection. Water still
@@ -203,14 +199,10 @@ fn neighboring_prices_can_bind_at_different_storage_breakpoints() {
         ]}
     ]}]))
     .unwrap();
-    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let result = problem.solve(&with_gap(1e-4)).unwrap().reached(1e-4);
     assert!((result.schedule.unit_flow[0][0] - 5.).abs() < 1e-4);
     assert_eq!(result.schedule.terminal_income[0].binding.len(), 2);
-    let result = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!((result.objective - 261.45).abs() < 0.02);
 }

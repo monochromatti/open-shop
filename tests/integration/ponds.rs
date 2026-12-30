@@ -75,7 +75,7 @@ fn moving_storage_knot_constraints_limit_actual_peak_generation() {
         unit_flow: vec![vec![4.2], vec![6.]],
         ..Default::default()
     };
-    let p = SchedulingProblem::new(&case).unwrap();
+    let p = Problem::new(&case).unwrap();
     // Both interval endpoints obey the upper machine's power limit, but
     // its working head peaks when the upper storage crosses 600 m³.
     let physical = p.reconstruct(&controls).unwrap();
@@ -156,7 +156,7 @@ fn dispatch_reaches_the_same_income_from_flows_that_a_pond_cannot_hold() {
     for reservoir in &mut case.system.reservoirs {
         reservoir.water_value = 0.;
     }
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let flows = case.system.units[0].flow;
     let income = [
         [flows.max, flows.min],
@@ -207,7 +207,7 @@ fn dispersed_forebay_integrates_polynomial_head_without_hydraulic_subdivision() 
             slope: 0.01,
             curvature,
         };
-        let problem = SchedulingProblem::new(&case).unwrap();
+        let problem = Problem::new(&case).unwrap();
         let schedule = problem.reconstruct(&controls).unwrap();
         let expected = 53. + 108000. * curvature;
         assert!(schedule.validation.feasible, "{:?}", schedule.validation);
@@ -250,7 +250,7 @@ fn delayed_arrival_forces_generation_only_when_the_forebay_is_too_small() {
             let forebay = &mut case.system.reservoirs[1];
             forebay.initial_storage = 0.;
             forebay.storage.max = capacity;
-            let mut problem = SchedulingProblem::new(&case).unwrap();
+            let problem = Problem::new(&case).unwrap();
             let options = SolveOptions::default();
             let gap = 1e-5;
             let result = problem
@@ -364,7 +364,7 @@ fn small_forebay_with_fixed_speed_pump_tracks_moving_head_and_limits() {
             vec![-80., 120.],
         );
 
-        let mut problem = SchedulingProblem::new(&case).unwrap();
+        let problem = Problem::new(&case).unwrap();
         let schedule = if use_refine {
             // In hour 0 both units run; in hour 1 the distributed tail from
             // hour 0 fills the forebay without overflowing.
@@ -479,7 +479,7 @@ fn a_fixed_speed_pump_through_a_canal_conserves_water() {
         river_withdrawal: vec![vec![0.; 2]],
         ..Default::default()
     };
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let s = problem.reconstruct(&controls).unwrap();
     assert!(s.validation.feasible, "{:?}", s.validation);
     let last = s.storage[1].last().unwrap();

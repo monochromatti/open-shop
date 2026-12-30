@@ -50,12 +50,16 @@ pub use river::transport::{DelayCurve, RiverTransport, TimeSide};
 pub use river::wave::RiverWave;
 pub use schedule::refinement::{Replay, TimeAccuracy, TimeIntegrationError};
 pub use schedule::solution::{Controls, HeadGuess, Schedule, Validation, VerifiedSchedule};
-pub use schedule::{SchedulingProblem, SearchEvent, SearchStep, SolveReport, Trial};
+pub use schedule::{
+    Attempt, FailedSearch, Problem, SearchBuilder, SearchEvent, SearchLog, SearchStep, Solution,
+    SolveError, Start, Trial, Violation,
+};
 
 use serde::{Deserialize, Serialize};
 
 /// Why a call failed. `Input` and `Model` indicate invalid data or an
-/// inconsistent formulation; the others report how a solve ended.
+/// inconsistent formulation; the others report how a calculation ended. A
+/// search says more, with [`SolveError`].
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The case or options are invalid.
@@ -131,10 +135,10 @@ pub struct SolveOptions {
     /// Numerical work checks the deadline at points where it can stop safely.
     pub time_limit: f64,
     /// Stop once a case-wide upper bound is within this relative gap of a
-    /// verified schedule. When `Some`, only a schedule whose finite bound
-    /// meets the target is saved on the session, and remaining time tightens
-    /// the bound. When `None`, the search uses `time_accuracy.relative_objective`
-    /// as its stopping gap and saves the best verified schedule.
+    /// verified schedule. When `Some`, remaining time tightens the bound. When
+    /// `None`, the search uses `time_accuracy.relative_objective`. A search that
+    /// ends outside the gap still returns its schedule, so check
+    /// [`Solution::bound`].
     pub max_relative_gap: Option<f64>,
     /// Whether the search may change unit on/off states (`Case`) or holds the
     /// starting schedule's unit commitment fixed (`ScheduleUnitCommitment`).

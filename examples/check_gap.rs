@@ -1,6 +1,6 @@
 //! Solve from scratch or check a saved schedule against a case-wide objective bound.
 use std::{env, error::Error, fs::File, time::Instant};
-use straum::{Schedule, ScheduleCase, SchedulingProblem, SolveOptions};
+use straum::{Problem, Schedule, ScheduleCase, SearchLog, SolveOptions};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
@@ -18,28 +18,40 @@ fn main() -> Result<(), Box<dyn Error>> {
         max_relative_gap: Some(gap),
         ..Default::default()
     };
-    let mut problem = SchedulingProblem::new(&case)?;
+    let problem = Problem::new(&case)?;
+    let mut search = problem.search(&options);
     if source != "cold" {
         let schedule: Schedule = serde_json::from_reader(File::open(source)?)?;
-        problem.set_schedule(&schedule, &options.time_accuracy)?;
+        let schedule = problem.verify(&schedule, &options.time_accuracy)?;
+        if !schedule.is_verified() {
+            return Err("the saved schedule does not keep every limit".into());
+        }
+        search = search.start(&schedule);
     }
-    let report = problem.solve(&options)?;
+    let result = search.run();
     let elapsed = start.elapsed().as_secs_f64();
-    let first = report
-        .first_verified
-        .map_or_else(|| "none".into(), |t| format!("{:.3}s", t.as_secs_f64()));
-    let timing = format!("first_verified={first} elapsed={elapsed:.3}s");
-    let Some(schedule) = report.schedule else {
-        let upper = report
-            .upper_bound
-            .map_or_else(|| "none".into(), |u| format!("{u:.2}"));
-        println!("objective=none upper={upper} gap=none {timing}");
-        return Err("no verified schedule".into());
+    let timing = |log: &SearchLog| {
+        let first = log.first_verified;
+        let first = first.map_or_else(|| "none".into(), |t| format!("{:.3}s", t.as_secs_f64()));
+        format!("first_verified={first} elapsed={elapsed:.3}s")
     };
-    let Some(bound) = report.bound else {
+    let solution = match result {
+        Ok(solution) => solution,
+        Err(error) => {
+            if let Some(search) = error.search() {
+                let upper = search.upper_bound;
+                let upper = upper.map_or_else(|| "none".into(), |u| format!("{u:.2}"));
+                let timing = timing(&search.log);
+                println!("objective=none upper={upper} gap=none {timing}");
+            }
+            return Err(error.into());
+        }
+    };
+    let timing = timing(&solution.log);
+    let Some(bound) = solution.bound else {
         println!(
             "objective={:.2} on_case_steps=none upper=none gap=none {timing}",
-            schedule.objective
+            solution.schedule.objective
         );
         return Err("no finite upper bound".into());
     };

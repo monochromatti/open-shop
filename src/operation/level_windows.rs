@@ -6,7 +6,10 @@
 //! ```text
 //!   f ≤ z(t) ≤ f + max_change
 //! ```
-use super::limits::{Place, ResolvedLimit, Window};
+use super::{
+    breaches::{Breaches, Subject},
+    limits::{Place, ResolvedLimit, Window},
+};
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
 use crate::{Bounds, Error, ScheduleCase, numerics::LinearForm, river::Routing};
 
@@ -16,6 +19,10 @@ pub(crate) struct StoragePoint {
     pub correction: LinearForm,
 }
 pub(crate) struct LevelBand {
+    /// Index of the limit in the case.
+    pub limit: usize,
+    /// Beginning of the period, hours.
+    pub start: f64,
     pub reservoir: usize,
     pub max_change: f64,
     pub floor: Bounds,
@@ -50,9 +57,10 @@ impl LevelEquations {
                 let hi = past.max.max(r.storage.max);
                 r.level.validate(Bounds::new(lo, hi), &r.name)?;
             }
-            let own = limits.iter().filter(|l| l.place == Place::LevelRange(i));
-            for (limit, times) in own.filter_map(|l| match l.input.observed() {
-                Window::Periods(times) => Some((l, times)),
+            let own = limits.iter().enumerate();
+            let own = own.filter(|(_, l)| l.place == Place::LevelRange(i));
+            for (index, limit, times) in own.filter_map(|(k, l)| match l.input.observed() {
+                Window::Periods(times) => Some((k, l, times)),
                 _ => None,
             }) {
                 for w in times.windows(2) {
@@ -126,6 +134,8 @@ impl LevelEquations {
                         }
                     }
                     bands.push(LevelBand {
+                        limit: index,
+                        start: w[0],
                         reservoir: i,
                         max_change,
                         cells: mesh.grid.partition_point(|&t| t < start.max(w[0]))
@@ -139,7 +149,13 @@ impl LevelEquations {
         }
         Ok(Self { bands })
     }
-    pub fn residual(&self, case: &ScheduleCase, storage: &[Vec<f64>], columns: &[f64]) -> f64 {
+    pub fn residual(
+        &self,
+        case: &ScheduleCase,
+        storage: &[Vec<f64>],
+        columns: &[f64],
+        seen: &mut Breaches,
+    ) -> f64 {
         self.bands
             .iter()
             .map(|band| {
@@ -161,7 +177,13 @@ impl LevelEquations {
                     low = low.min(level);
                     high = high.max(level);
                 }
-                (high - low - band.max_change).max(0.) / HEAD
+                let excess = (high - low - band.max_change).max(0.);
+                seen.note(
+                    Subject::Limit(band.limit),
+                    band.start,
+                    excess,
+                    excess / HEAD,
+                )
             })
             .fold(0., f64::max)
     }
@@ -172,6 +194,7 @@ impl LevelEquations {
         case: &ScheduleCase,
         paths: &[crate::river::StoragePath],
         events: &mut Vec<(usize, f64)>,
+        seen: &mut Breaches,
     ) -> f64 {
         let mut residual = 0_f64;
         for band in &self.bands {
@@ -203,7 +226,9 @@ impl LevelEquations {
                     high = (Some(cell.maximum.0), b);
                 }
             }
-            let excess = (high.1 - low.1 - band.max_change).max(0.) / HEAD;
+            let excess = (high.1 - low.1 - band.max_change).max(0.);
+            let subject = Subject::Limit(band.limit);
+            let excess = seen.note(subject, band.start, excess, excess / HEAD);
             if excess > PHYSICAL {
                 events.extend(
                     [low.0, high.0]
@@ -268,7 +293,8 @@ mod tests {
         let layout =
             crate::model::time_layout::HydraulicLayout::common(&c, &topology, &mesh).unwrap();
         let equations = LevelEquations::new(&c, &operating.limits, &routing, &layout).unwrap();
-        assert!(equations.residual(&c, &[vec![5e5, 6e5, 5e5]], &[]) > 0.);
-        assert_eq!(equations.residual(&c, &[vec![5e5, 5e5, 5e5]], &[]), 0.);
+        let residual = |storage| equations.residual(&c, &[storage], &[], &mut Breaches::ignored());
+        assert!(residual(vec![5e5, 6e5, 5e5]) > 0.);
+        assert_eq!(residual(vec![5e5, 5e5, 5e5]), 0.);
     }
 }

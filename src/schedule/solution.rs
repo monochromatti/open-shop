@@ -158,7 +158,7 @@ impl Validation {
 
 /// Size of an equation error. An undefined one is infinite, since `f64::max`
 /// would ignore it.
-fn magnitude(error: f64) -> f64 {
+pub(super) fn magnitude(error: f64) -> f64 {
     if error.is_finite() {
         error.abs()
     } else {

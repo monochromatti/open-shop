@@ -1,7 +1,7 @@
 //! Construct and optimize a watercourse using the native Rust API.
 
 use straum::{
-    Boundary, Bounds, Efficiency, HydroSystem, Plant, Reservoir, ScheduleCase, SchedulingProblem,
+    Boundary, Bounds, Efficiency, HydroSystem, Plant, Problem, Reservoir, ScheduleCase,
     SolveOptions, StorageCurve, Unit,
 };
 
@@ -39,16 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     let case = ScheduleCase::new(system, vec![0., 1., 2.], vec![-100., 150.]);
-    let mut problem = SchedulingProblem::new(&case)?;
-    let Some(schedule) = problem
-        .solve(&SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        })?
-        .schedule
-    else {
-        return Err("no verified schedule found".into());
-    };
+    let problem = Problem::new(&case)?;
+    let solution = problem.solve(&SolveOptions {
+        time_limit: 5.,
+        ..Default::default()
+    })?;
+    let schedule = solution.schedule;
     println!("Revenue: {:.2}", schedule.objective);
     for (unit, flows) in problem.case().system.units.iter().zip(&schedule.unit_flow) {
         println!("{} discharge (m³/s): {flows:?}", unit.name);

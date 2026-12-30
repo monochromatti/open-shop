@@ -45,6 +45,16 @@ impl Bounds {
             f64::INFINITY
         }
     }
+    /// Distance of `value` above this range, negative below it.
+    pub(crate) fn distance(self, value: f64) -> f64 {
+        if value < self.min {
+            value - self.min
+        } else if value <= self.max {
+            0.
+        } else {
+            value - self.max
+        }
+    }
     pub(crate) fn validate(self, name: &str) -> Result<(), Error> {
         if self.min.is_finite() && self.max.is_finite() && self.min <= self.max {
             Ok(())
@@ -649,7 +659,7 @@ impl ScheduleCase {
     /// Construct case data from a watercourse, control grid and one electricity
     /// price for each interval. Set `prices` to another [`Series`](crate::Series)
     /// if they change at other times. Add restrictions on operation to `limits`.
-    /// `SchedulingProblem::new` validates the complete case.
+    /// `Problem::new` validates the complete case.
     pub fn new(system: HydroSystem, grid: Vec<f64>, prices: Vec<f64>) -> Self {
         Self {
             system,

@@ -17,9 +17,13 @@
 //!   states, exclusions, interlocks, level windows and moment limits
 //! ```
 //!
-//! Each law is one method, which records its largest error in [`Validation`].
+//! Each law is one method, which records its largest error in [`Validation`] and
+//! what lies outside in [`Breaches`].
 
-use super::trajectory::{OperatingValues, any_running};
+use super::{
+    solution::magnitude,
+    trajectory::{OperatingValues, any_running},
+};
 use crate::model::PreparedTunnel;
 use crate::{
     Bounds, PreparedProblem, Schedule, ScheduleCase, Validation,
@@ -27,8 +31,9 @@ use crate::{
     model::Topology,
     numerics::accuracy::HEAD,
     operation::{
+        breaches::{Breaches, Subject},
         data::{OperatingData, Output, output_range},
-        limits::State,
+        limits::{Part, State},
     },
 };
 
@@ -43,6 +48,7 @@ struct Checks<'a> {
     /// Unit, tunnel and river flows in the order of the routing equations, m³/s.
     columns: Vec<f64>,
     errors: Validation,
+    seen: &'a mut Breaches,
 }
 
 pub(super) fn validate(
@@ -50,6 +56,7 @@ pub(super) fn validate(
     schedule: &Schedule,
     values: &OperatingValues,
     tolerance: f64,
+    seen: &mut Breaches,
 ) -> Validation {
     let mut checks = Checks {
         problem,
@@ -60,6 +67,7 @@ pub(super) fn validate(
         values,
         columns: problem.routing.physical_columns(schedule),
         errors: Validation::default(),
+        seen,
     };
     checks.rivers();
     checks.withdrawals();
@@ -96,6 +104,41 @@ fn is_finite(s: &Schedule) -> bool {
 }
 
 impl Checks<'_> {
+    /// Record how far `value` lies outside `range`, relative to `scale`.
+    fn limit(&mut self, subject: Subject, time: f64, value: f64, range: Bounds, scale: f64) {
+        let excess = self.seen.outside(subject, time, value, range, scale);
+        self.errors.limit(excess);
+    }
+    /// Record whether a schedule keeps a rule, which wants `wanted`.
+    fn require(&mut self, subject: Subject, time: f64, value: f64, wanted: f64, kept: bool) {
+        self.errors.require(kept);
+        if !kept {
+            let range = Bounds::new(wanted, wanted);
+            self.seen.broken(subject, time, value, range);
+        }
+    }
+    /// Record whether a machine or river is in its prescribed state.
+    fn require_state(&mut self, subject: Subject, time: f64, on: bool, forced: Option<bool>) {
+        let wanted = forced.unwrap_or(on);
+        self.require(
+            subject,
+            time,
+            f64::from(on),
+            f64::from(wanted),
+            on == wanted,
+        );
+    }
+    /// Record an error of a water balance, m³/s.
+    fn balance(&mut self, subject: Subject, time: f64, error: f64) {
+        self.errors.balance(error);
+        self.seen.note(subject, time, error, magnitude(error));
+    }
+
+    /// Beginning of an operating interval, hours.
+    fn time(&self, interval: usize) -> f64 {
+        self.case.grid[interval]
+    }
+
     /// River capacity at every knot of the release, and
     /// `ΔS / (3600 Δt) = release − arrival`.
     fn rivers(&mut self) {
@@ -105,13 +148,16 @@ impl Checks<'_> {
                 let j = self.problem.layout.operating.cell_at(*time);
                 let capacity = Bounds::new(0., self.operating.river_capacity[r][j]);
                 let scale = case.system.rivers[r].capacity.max(1.);
-                self.errors
-                    .limit(capacity.excess(rate.value(&self.columns), scale));
+                let flow = rate.value(&self.columns);
+                self.limit(Subject::Flow(Part::River(r)), *time, flow, capacity, scale);
             }
             let storage = &schedule.river_storage[r];
-            for (t, dt) in self.problem.layout.river_arrival(r).dt.iter().enumerate() {
+            let mesh = self.problem.layout.river_arrival(r);
+            for (t, dt) in mesh.dt.iter().enumerate() {
                 let seconds = 3600. * dt;
-                self.errors.balance(
+                self.balance(
+                    Subject::RiverBalance(r),
+                    mesh.grid[t],
                     (storage[t + 1] - storage[t]) / seconds - schedule.river_release[r][t]
                         + schedule.river_arrival_volume[r][t] / seconds,
                 );
@@ -127,7 +173,8 @@ impl Checks<'_> {
             };
             for (t, &interval) in mesh.interval.iter().enumerate() {
                 let command = withdrawal[mesh.cells[interval].start].max(0.);
-                self.errors.balance(withdrawal[t] - command);
+                let subject = Subject::Withdrawal(r);
+                self.balance(subject, mesh.grid[t], withdrawal[t] - command);
             }
         }
     }
@@ -154,25 +201,26 @@ impl Checks<'_> {
             let data = &self.operating.reservoirs[r];
             let storage = &self.schedule.storage[r];
             let scale = (reservoir.storage.max - reservoir.storage.min).max(1.);
-            self.errors
-                .limit((storage[0] - reservoir.initial_storage).abs() / scale);
+            let subject = Subject::Volume(r);
+            let initial = Bounds::new(reservoir.initial_storage, reservoir.initial_storage);
+            self.limit(subject, mesh.grid[0], storage[0], initial, scale);
             for (t, &volume) in storage.iter().enumerate() {
                 let bounds = data.storage_at(mesh, t);
-                self.errors.limit(bounds.excess(volume, scale));
+                self.limit(subject, mesh.grid[t], volume, bounds, scale);
             }
             for (t, &j) in mesh.interval.iter().enumerate() {
                 for (f, correction) in &routing.storage_shape[r][t] {
                     let volume = (1. - f) * storage[t]
                         + f * storage[t + 1]
                         + correction.value(&self.columns);
-                    self.errors
-                        .limit(data.interval_storage[j].excess(volume, scale));
+                    let time = mesh.grid[t] + f * mesh.dt[t];
+                    self.limit(subject, time, volume, data.interval_storage[j], scale);
                 }
                 let [units, tunnels] = self.incident_flows(r, t);
                 let river = routing.reservoir_net[r][t].value(&self.columns);
                 let net = data.inflow[j] + river + units + tunnels;
                 let rate = (storage[t + 1] - storage[t]) / (3600. * mesh.dt[t]);
-                self.errors.balance(rate - net);
+                self.balance(Subject::NodeBalance(r), mesh.grid[t], rate - net);
             }
         }
     }
@@ -181,12 +229,14 @@ impl Checks<'_> {
     fn junctions(&mut self) {
         let nodes = self.topology.nodes.junctions();
         for (node, ranges) in nodes.zip(&self.operating.junctions) {
-            for (t, &j) in self.problem.layout.node(node).interval.iter().enumerate() {
+            let mesh = self.problem.layout.node(node);
+            for (t, &j) in mesh.interval.iter().enumerate() {
+                let time = mesh.grid[t];
                 let [units, tunnels] = self.incident_flows(node, t);
-                self.errors.balance(units + tunnels);
+                self.balance(Subject::NodeBalance(node), time, units + tunnels);
                 let head = self.schedule.head[node][t];
-                self.errors
-                    .limit(ranges[j].excess(head, ranges[j].max.abs().max(1.)));
+                let scale = ranges[j].max.abs().max(1.);
+                self.limit(Subject::Level(node), time, head, ranges[j], scale);
             }
         }
     }
@@ -201,22 +251,31 @@ impl Checks<'_> {
                 let interval = &self.operating.tunnels[e][j];
                 let opening = self.schedule.tunnel_opening[e][t];
                 let position = interval.position_of(opening);
-                self.errors.require(position.is_some());
+                let time = mesh.grid[t];
+                let nearest = interval.nearest_opening(opening).unwrap_or(f64::NAN);
+                let kept = position.is_some();
+                self.require(Subject::Opening(e), time, opening, nearest, kept);
                 let Some(position) = position else { continue };
                 let q = self.schedule.tunnel_flow[e][t];
                 let head = |n: usize| self.schedule.head[n][layout.node(n).cell_at(mesh.grid[t])];
                 let law = prepared.law(opening);
                 let error = law.as_ref().map_or(0., |law| law.residual(head, q));
                 match prepared {
-                    PreparedTunnel::Fall(_) => self.errors.balance(error),
-                    PreparedTunnel::Link(_) => self.errors.pressure(error),
+                    PreparedTunnel::Fall(_) => self.balance(Subject::TunnelFall(e), time, error),
+                    PreparedTunnel::Link(_) => {
+                        self.errors.pressure(error);
+                        let relative = magnitude(error) / HEAD;
+                        self.seen
+                            .note(Subject::TunnelLoss(e), time, error, relative);
+                    }
                 }
                 // No water passes a closed gate.
                 let range = match law {
                     Some(_) => interval.flow(&interval.positions[position]),
                     None => Bounds::new(0., 0.),
                 };
-                self.errors.limit(range.excess(q, tunnel.capacity.max(1.)));
+                let scale = tunnel.capacity.max(1.);
+                self.limit(Subject::Flow(Part::Tunnel(e)), time, q, range, scale);
             }
         }
     }
@@ -228,12 +287,23 @@ impl Checks<'_> {
         for output in self.operating.outputs(self.topology) {
             let running = any_running(on, &output.members);
             let [flow_scale, power_scale] = output.scales(&self.case.system.units);
-            self.errors.limit(output.states.residual(&running));
+            let machine = output.machine;
+            let late = output.states.residual(&running);
+            self.errors.limit(late);
+            if late > 0. {
+                let first = self.time(output.states.first_broken(&running));
+                let subject = Subject::Switching(machine);
+                self.seen.broken(subject, first, late, Bounds::new(0., 0.));
+            }
             for (t, limits) in output.intervals.iter().enumerate() {
-                self.errors
-                    .require(limits.forced.is_none_or(|state| state == running[t]));
+                let time = self.time(t);
+                self.require_state(Subject::Running(machine), time, running[t], limits.forced);
                 let ranges = [
                     (
+                        [
+                            Subject::Flow(Part::Machine(machine)),
+                            Subject::FlowRate(machine),
+                        ],
                         &self.values.unit_flow,
                         limits.flow,
                         limits.fixed_flow,
@@ -243,6 +313,7 @@ impl Checks<'_> {
                         flow_scale,
                     ),
                     (
+                        [Subject::Power(machine), Subject::PowerRate(machine)],
                         &self.values.unit_power,
                         limits.power,
                         limits.fixed_power,
@@ -252,14 +323,16 @@ impl Checks<'_> {
                         power_scale,
                     ),
                 ];
-                for (rows, range, fixed, change, previous, [rise, fall], scale) in ranges {
+                for (subjects, rows, range, fixed, change, previous, [rise, fall], scale) in ranges
+                {
                     let total =
                         |t: usize| -> f64 { output.members.iter().map(|&g| rows[g][t]).sum() };
                     let value = total(t);
                     let range = output_range(range, running[t]);
-                    self.errors.limit(range.excess(value, scale));
+                    let [subject, rate] = subjects;
+                    self.limit(subject, time, value, range, scale);
                     if let Some(fixed) = fixed {
-                        self.errors.limit((value - fixed).abs() / scale);
+                        self.limit(subject, time, value, Bounds::new(fixed, fixed), scale);
                     }
                     let prior = match t {
                         0 => previous.map(|p| p.mean),
@@ -270,7 +343,18 @@ impl Checks<'_> {
                             change.down.map_or(f64::NEG_INFINITY, |x| -x - fall),
                             change.up.map_or(f64::INFINITY, |x| x + rise),
                         );
-                        self.errors.limit(change.excess(value - prior, scale));
+                        // Between the middles of the two intervals.
+                        let middle = |t: usize| (self.time(t) + self.time(t + 1)) / 2.;
+                        let before = match t {
+                            0 => time - previous.map_or(0., |p| p.hours) / 2.,
+                            _ => middle(t - 1),
+                        };
+                        let excess = change.excess(value - prior, scale);
+                        let hours = middle(t) - before;
+                        let amount = change.distance(value - prior) / hours;
+                        self.errors.limit(excess);
+                        let per_hour = Some((value - prior) / hours);
+                        self.seen.found(rate, time, per_hour, amount, excess);
                     }
                 }
             }
@@ -302,9 +386,13 @@ impl Checks<'_> {
                 let p = self.schedule.unit_power[g][t];
                 let h = self.schedule.unit_head[g][t];
                 let limits = &self.operating.units[g][j];
-                self.errors.limit(machine_excess(u, limits, on, q, p, h));
+                let time = mesh.grid[t];
+                let point = [q, p, h];
+                let excess = machine_excess(u, limits, on, point, (g, time), self.seen);
+                self.errors.limit(excess);
                 if on {
-                    self.errors.limit(u.head.excess(h, u.head.max.max(1.)));
+                    let scale = u.head.max.max(1.);
+                    self.limit(Subject::NetHead(g), time, h, u.head, scale);
                 }
             }
         }
@@ -336,8 +424,9 @@ impl Checks<'_> {
                 if !applies {
                     continue;
                 }
-                self.errors
-                    .limit(bounds.excess(level(limit.from) - level(limit.to), HEAD));
+                let difference = level(limit.from) - level(limit.to);
+                let subject = Subject::Limit(limit.limit);
+                self.limit(subject, self.time(j), difference, *bounds, HEAD);
             }
         }
     }
@@ -345,38 +434,54 @@ impl Checks<'_> {
     /// Forced states of rivers that run or stand still, and their durations.
     fn river_states(&mut self) {
         let rivers = self.operating.river_states.iter();
-        for (river, release) in rivers.zip(&self.values.river_release) {
+        for (r, (river, release)) in rivers.zip(&self.values.river_release).enumerate() {
             let Some(river) = river else { continue };
             let on = river.on(release);
-            let mut forced = river.forced.iter().zip(&on);
-            self.errors
-                .require(forced.all(|(forced, on)| forced.is_none_or(|f| f == *on)));
-            self.errors.limit(river.states.residual(&on));
+            for (t, (&forced, &on)) in river.forced.iter().zip(&on).enumerate() {
+                self.require_state(Subject::Flowing(r), self.time(t), on, forced);
+            }
+            let late = river.states.residual(&on);
+            self.errors.limit(late);
+            if late > 0. {
+                let first = self.time(river.states.first_broken(&on));
+                let subject = Subject::RiverSwitching(r);
+                self.seen.broken(subject, first, late, Bounds::new(0., 0.));
+            }
         }
     }
 
     /// At most one group of units of each exclusion runs at a time.
     fn exclusions(&mut self) {
         let on = &self.values.controls.commitment;
-        for groups in &self.topology.exclusions {
+        for (k, groups) in self.topology.exclusions.iter().enumerate() {
             let runs = |group: &Vec<usize>, t: usize| group.iter().any(|&g| on[g][t]);
             let running = |t: usize| groups.iter().filter(|group| runs(group, t)).count();
-            self.errors
-                .require((0..self.case.intervals()).all(|t| running(t) <= 1));
+            for t in 0..self.case.intervals() {
+                let (subject, count) = (Subject::Exclusion(k), running(t));
+                self.require(subject, self.time(t), count as f64, 1., count <= 1);
+            }
         }
     }
 
     /// Rules that evaluate their own residuals.
     fn operating_rules(&mut self) {
         let (problem, case, columns) = (self.problem, self.case, &self.columns);
+        let seen = &mut *self.seen;
         let controls = &self.values.controls;
         let routing = &problem.routing;
         let paths = &routing.paths;
         for residual in [
-            problem.limits.residual_between(case, routing, columns),
-            (problem.data.interlocks).residual(&controls.commitment, &controls.tunnel_opening),
-            (problem.level_windows).residual(case, &self.schedule.storage, columns),
-            paths.operating_residual(case, self.operating, columns),
+            problem
+                .limits
+                .residual_between(case, routing, columns, seen),
+            (problem.data.interlocks).residual(
+                &case.grid,
+                &controls.commitment,
+                &controls.tunnel_opening,
+                seen,
+            ),
+            (problem.level_windows).residual(case, &self.schedule.storage, columns, seen),
+            paths.operating_residual(case, self.operating, columns, seen),
         ] {
             self.errors.limit(residual);
         }

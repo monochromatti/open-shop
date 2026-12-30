@@ -198,10 +198,7 @@ impl PreparedProblem<'_> {
             accuracy: options.time_accuracy.relative_objective,
             best: None,
         };
-        match run.run(start, found) {
-            Err(error) if error.failed_replay() => run.best.ok_or(error),
-            outcome => outcome,
-        }
+        run.run(start, found)
     }
 
     pub(super) fn dispatch_on_grid(
@@ -228,10 +225,9 @@ impl PreparedProblem<'_> {
         loop {
             let mut budget = options.clone();
             budget.time_limit -= started.elapsed().as_secs_f64();
-            if budget.time_limit <= 0. {
+            if budget.time_limit <= 0. || deadline.check().is_err() {
                 return best_feasible.or(last).ok_or(Error::TimeLimit);
             }
-            deadline.check()?;
             let (result, verified) = self.dispatch_on_points(
                 controls.clone(),
                 warm.as_ref().or(start),
@@ -387,6 +383,8 @@ impl Improvement<'_, '_> {
         self.remaining() <= 0.01
     }
 
+    /// The best accepted schedule, or without one the last. A failure after the
+    /// first schedule ends the improvement and keeps what there is.
     fn run(
         &mut self,
         start: Option<&StartingPoint>,
@@ -397,6 +395,17 @@ impl Improvement<'_, '_> {
         let mut result = self
             .approach(start, Goal::Income)?
             .ok_or(Error::TimeLimit)?;
+        match self.improve_repeatedly(&mut result, found) {
+            Err(error) if !error.failed_replay() => Err(error),
+            _ => Ok(self.best.take().unwrap_or(result)),
+        }
+    }
+
+    fn improve_repeatedly(
+        &mut self,
+        result: &mut Schedule,
+        found: &mut dyn FnMut(&Schedule),
+    ) -> Result<(), Error> {
         let mut goal = Goal::Limits;
         loop {
             // Step differences estimate discretization error only after the
@@ -406,7 +415,7 @@ impl Improvement<'_, '_> {
             if result.validation.water_balance > tolerance
                 || result.validation.pressure_balance > HEAD * tolerance
             {
-                return Ok(self.best.take().unwrap_or(result));
+                return Ok(());
             }
             let failed = !result.validation.feasible && goal == Goal::Income;
             let next;
@@ -414,17 +423,17 @@ impl Improvement<'_, '_> {
                 // Return the improved schedule to the limits, with its current
                 // crossing observations, before accepting or discarding its
                 // income.
-                let point = StartingPoint::from_schedule(self.problem(), &result)?;
+                let point = StartingPoint::from_schedule(self.problem(), result)?;
                 (point, Goal::Limits)
             } else {
-                let check = self.check(&mut result)?;
+                let check = self.check(result)?;
                 if matches!(check, Check::Accepted) {
-                    let settled = self.accept(&result, goal);
-                    found(&result);
+                    let settled = self.accept(result, goal);
+                    found(result);
                     if settled || self.out_of_time() {
-                        return Ok(self.best.take().unwrap_or(result));
+                        return Ok(());
                     }
-                    result = self.improve(&result)?;
+                    *result = self.improve(result)?;
                     goal = Goal::Income;
                     self.deadline.check()?;
                     continue;
@@ -432,18 +441,16 @@ impl Improvement<'_, '_> {
                 let next = if self.deadline.check().is_err() || self.out_of_time() {
                     None
                 } else {
-                    self.refine(&result, check)?
+                    self.refine(result, check)?
                 };
-                let Some(next) = next else {
-                    return Ok(self.best.take().unwrap_or(result));
-                };
+                let Some(next) = next else { return Ok(()) };
                 next
             };
             self.deadline.check()?;
             let Some(schedule) = self.approach(Some(&next), goal)? else {
-                return Ok(self.best.take().unwrap_or(result));
+                return Ok(());
             };
-            result = schedule;
+            *result = schedule;
         }
     }
 

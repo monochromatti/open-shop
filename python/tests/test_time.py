@@ -73,7 +73,7 @@ def test_measured_past_comes_with_its_times() -> None:
 
 
 def test_a_schedule_continues_as_the_core_continues_it() -> None:
-    """`continue_from` must keep all that `SchedulingProblem::restart_case` keeps."""
+    """`continue_from` must keep all that `Problem::restart_case` keeps."""
     start = datetime(2026, 1, 1)
     base = case(start, 24).limit(
         firm=(station.power.mean(every="12h") >= 6).or_pay(80),

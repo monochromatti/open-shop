@@ -17,6 +17,7 @@
 //! least `s ≥ 0` that satisfies `m + s⁻ ≥ min` and `m − s⁺ ≤ max` is optimal.
 use super::{
     States,
+    breaches::{Breaches, Subject},
     data::{OperatingData, OutputInterval},
     history::{Previous, previous_sum},
     limits::{
@@ -178,6 +179,8 @@ impl Observation {
 
 /// Flow of a river at one of its ends, at every moment.
 struct Moments {
+    /// Index of the limit in the case.
+    limit: usize,
     river: usize,
     arriving: bool,
     bounds: Vec<Bounds>,
@@ -192,7 +195,11 @@ pub(crate) struct RiverRows {
     capacity: Vec<f64>,
 }
 
+/// Flow at one moment within a limit.
 struct Row {
+    /// Index of the limit in the case.
+    limit: usize,
+    time: f64,
     expression: LinearForm,
     bounds: Bounds,
 }
@@ -695,7 +702,7 @@ impl LimitEquations {
                 (Measured::FlowOrPower(quantity), place) => {
                     recorded = record(&integrals, input, quantity)?;
                     if let Place::Moments(stream) = place {
-                        data.observe_moments(&integrals, limit, stream);
+                        data.observe_moments(&integrals, i, limit, stream);
                     } else {
                         let windows = mean_windows(&integrals, input, quantity)?;
                         data.observe(case, i, limit, windows)?;
@@ -856,6 +863,7 @@ impl LimitEquations {
     fn observe_moments(
         &mut self,
         integrals: &Integrals<'_>,
+        index: usize,
         limit: &ResolvedLimit,
         stream: Stream,
     ) {
@@ -872,6 +880,8 @@ impl LimitEquations {
                     let capacity = intervals[mesh.interval[k]].capacity;
                     // The capacity may already state the limit.
                     (bounds.min > -capacity || bounds.max < capacity).then(|| Row {
+                        limit: index,
+                        time: mesh.grid[k],
                         expression: LinearForm::variable(columns.tunnel(e, k), 1.),
                         bounds,
                     })
@@ -891,9 +901,10 @@ impl LimitEquations {
         let limited = |b: Bounds| b.min > 0. || (arriving && b.max.is_finite());
         if bounds.iter().any(|&b| limited(b)) {
             self.rows
-                .extend(wave_rows(case, wave, &bounds).filter(|r| limited(r.bounds)));
+                .extend(wave_rows(case, index, wave, &bounds).filter(|r| limited(r.bounds)));
         }
         self.moments.push(Moments {
+            limit: index,
             river,
             arriving,
             bounds,
@@ -1032,6 +1043,7 @@ impl LimitEquations {
         case: &ScheduleCase,
         values: &LimitValues<'_>,
         plants: &[PreparedPlant],
+        seen: &mut Breaches,
     ) -> (Vec<LimitOutcome>, f64) {
         let levels: Vec<Vec<f64>> = case
             .system
@@ -1048,25 +1060,25 @@ impl LimitEquations {
                 o.sum.value(flow, values.power, values.storage, &levels)
             })
             .collect();
-        let (outcomes, excess) = self.outcomes(&measured, values.commitment, plants);
-        let rows = self
-            .rows
-            .iter()
-            .map(|row| {
-                let value = row.expression.value(values.columns);
-                outside(value, row.bounds.min, row.bounds.max) / FLOW
-            })
-            .chain(self.rivers.iter().flat_map(|river| {
-                river.rates.iter().map(|rate| {
-                    let q = rate.value(values.columns);
-                    if q.is_finite() {
-                        q.abs().min((river.minimum - q).max(0.)) / river.minimum.max(1.)
-                    } else {
-                        f64::INFINITY
-                    }
-                })
-            }));
-        (outcomes, rows.fold(excess, f64::max))
+        let (outcomes, mut excess) = self.outcomes(&measured, values.commitment, plants, seen);
+        for row in &self.rows {
+            let value = row.expression.value(values.columns);
+            let subject = Subject::Limit(row.limit);
+            excess = excess.max(seen.outside(subject, row.time, value, row.bounds, FLOW));
+        }
+        for river in &self.rivers {
+            for (rate, &time) in river.rates.iter().zip(&case.grid) {
+                let q = rate.value(values.columns);
+                let relative = if q.is_finite() {
+                    q.abs().min((river.minimum - q).max(0.)) / river.minimum.max(1.)
+                } else {
+                    f64::INFINITY
+                };
+                let subject = Subject::Flow(Part::River(river.river));
+                excess = excess.max(seen.note(subject, time, q - river.minimum, relative));
+            }
+        }
+        (outcomes, excess)
     }
 
     /// Outcomes for given values of the observations.
@@ -1075,6 +1087,7 @@ impl LimitEquations {
         measured: &[f64],
         commitment: &[Vec<bool>],
         plants: &[PreparedPlant],
+        seen: &mut Breaches,
     ) -> (Vec<LimitOutcome>, f64) {
         let mut outcomes: Vec<LimitOutcome> = self
             .names
@@ -1088,15 +1101,18 @@ impl LimitEquations {
         for (o, &value) in self.observations.iter().zip(measured) {
             let distances = o.distances(value, o.applies(commitment, plants));
             let outcome = &mut outcomes[o.limit];
-            for (side, distance) in o.sides.iter().zip(distances) {
+            let (subject, time) = (Subject::Limit(o.limit), o.window[0]);
+            for ((side, distance), sign) in o.sides.iter().zip(distances).zip([-1., 1.]) {
                 let Some(side) = side else { continue };
                 outcome.cost += side.cost * distance;
                 if o.imposed {
-                    excess = excess.max((distance - side.allowance).max(0.) / o.scale);
+                    let beyond = (distance - side.allowance).max(0.);
+                    let amount = sign * beyond / o.hours;
+                    excess = excess.max(seen.note(subject, time, amount, beyond / o.scale));
                 }
             }
             if !value.is_finite() {
-                excess = f64::INFINITY;
+                excess = seen.note(subject, time, value, f64::INFINITY);
             }
             outcome.windows.push(o.window);
             outcome.values.push(value / o.hours);
@@ -1145,17 +1161,23 @@ impl LimitEquations {
     }
 
     /// Greatest violation by river flow at any moment.
-    pub fn residual_between(&self, case: &ScheduleCase, routing: &Routing, columns: &[f64]) -> f64 {
+    pub fn residual_between(
+        &self,
+        case: &ScheduleCase,
+        routing: &Routing,
+        columns: &[f64],
+        seen: &mut Breaches,
+    ) -> f64 {
         let mut residual = 0_f64;
         for moments in &self.moments {
             for (w, &bounds) in case.grid.windows(2).zip(&moments.bounds) {
                 residual = residual.max(routing.paths.flow_residual(
-                    moments.river,
-                    moments.arriving,
+                    (moments.river, moments.arriving),
                     [w[0], w[1]],
-                    bounds,
-                    FLOW,
+                    (bounds, FLOW),
                     columns,
+                    Subject::Limit(moments.limit),
+                    seen,
                 ));
             }
         }
@@ -1206,17 +1228,10 @@ impl LimitEquations {
     }
 }
 
-fn outside(value: f64, min: f64, max: f64) -> f64 {
-    if value.is_finite() {
-        (min - value).max(value - max).max(0.)
-    } else {
-        f64::INFINITY
-    }
-}
-
 /// Flow of the wave at its knots, from each side.
 fn wave_rows<'a>(
     case: &'a ScheduleCase,
+    limit: usize,
     wave: &'a RiverWave,
     bounds: &'a [Bounds],
 ) -> impl Iterator<Item = Row> + 'a {
@@ -1237,6 +1252,8 @@ fn wave_rows<'a>(
                     TimeSide::Right => *v <= time,
                 });
                 Row {
+                    limit,
+                    time,
                     expression: wave.form_at(time, side),
                     bounds: bounds[t - 1],
                 }

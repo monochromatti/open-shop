@@ -1,5 +1,6 @@
 //! Unit commitment and interval-average flow and power restrictions in physical time.
 
+pub(crate) mod breaches;
 pub(crate) mod data;
 pub(crate) mod gate_interlocks;
 pub(crate) mod history;
@@ -102,6 +103,13 @@ impl States {
     pub fn residual(&self, on: &[bool]) -> f64 {
         let rows = self.least_times.iter();
         rows.map(|row| row.residual(on)).fold(0., f64::max)
+    }
+
+    /// Interval of the change of state that breaks a least time, or 0.
+    pub fn first_broken(&self, on: &[bool]) -> usize {
+        let broken = self.least_times.iter().find(|row| row.residual(on) > 0.);
+        let intervals = broken.into_iter().flat_map(|row| &row.coefficients);
+        intervals.map(|&(t, _)| t).max().unwrap_or(0)
     }
 }
 

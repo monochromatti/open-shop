@@ -119,7 +119,7 @@ fn measured_level_targets_use_actual_storage_curve_and_bounded_deviations() {
     assert!((s.limits[1].deviations[0] + 0.72).abs() < 1e-5);
     assert!((s.limits[1].cost - 7200.).abs() < 0.1);
     c.limits[1] = level(LimitValue::priced(100., 1e4).within(0.5));
-    let failed = SchedulingProblem::new(&c)
+    let failed = Problem::new(&c)
         .unwrap()
         .reconstruct(&s.controls().unwrap())
         .unwrap();
@@ -184,7 +184,7 @@ fn invalid_limits_are_rejected_before_optimization() {
         let mut c = case();
         c.limits.push(limit.clone());
         assert!(
-            matches!(SchedulingProblem::new(&c), Err(Error::Input(_))),
+            matches!(Problem::new(&c), Err(Error::Input(_))),
             "{limit:?}"
         );
     }
@@ -223,7 +223,7 @@ fn an_unpriced_target_is_met_and_no_price_buys_storage_outside_the_reservoir() {
     assert!(s.limits[1].deviations[0] > -0.1 && s.limits[1].cost == 0.);
     c.system.reservoirs[0].storage.min = 2.98e6;
     c.limits[1] = stored(LimitValue::priced(3e6, 0.001));
-    let failed = SchedulingProblem::new(&c)
+    let failed = Problem::new(&c)
         .unwrap()
         .reconstruct(&s.controls().unwrap())
         .unwrap();
@@ -241,7 +241,7 @@ fn prepared_penalties_and_objective_match_the_physical_costs() {
             .between(0., 0.5)
             .min(LimitValue::priced(8., 0.2)),
     );
-    let problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let mut schedule = problem.reconstruct(&controls()).unwrap();
     assert!(schedule.validation.feasible);
     let original = schedule.objective;
@@ -285,7 +285,7 @@ fn objective_bound_accounts_for_unavoidable_storage_and_level_costs() {
                 .min(LimitValue::priced(100., 3.).within(20.)),
         ],
     );
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let schedule = problem.reconstruct(&controls()).unwrap();
     assert!(schedule.validation.feasible, "{:?}", schedule.validation);
     // Exactly 90,000 m³ must be discharged. The final level is 91 m.

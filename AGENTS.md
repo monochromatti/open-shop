@@ -17,8 +17,9 @@ guide and design in [docs/python-api.md](docs/python-api.md). Read
   not chains of minor preparation steps. Avoid decision trees driven by
   diagnostic labels, managers or ranking systems around the equations.
 - Separate model preparation, numerical evaluation, solver coordination and
-  file I/O. Core routines receive the immutable prepared model; the planning
-  session owns saved controls. Prepare topology and sparse derivatives once;
+  file I/O. Core routines receive the immutable prepared model. A solve has no
+  memory: the caller passes the start and keeps the schedule. Prepare topology
+  and sparse derivatives once;
   reuse contiguous numerical buffers in repeated evaluations. Keep unsafe code
   at documented native-library boundaries.
 - Document units, array axes and control versus hydraulic time partitions.

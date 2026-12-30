@@ -234,10 +234,60 @@ def test_a_simulation_says_what_it_breaks() -> None:
     assert found["lake.storage"].time == empty.end
     assert found["high"].amount < -4
     assert "firm" not in found  # It has a price.
+    assert found["high"].unit == "m" and found["lake.storage"].unit == "m³"
     assert "below its limit" in repr(empty)
     assert empty.trace(lake.level)[-1] < 60  # The curve continues below its first point.
     assert "lake.level" in empty._repr_html_()
     assert base.solve().violations == ()
+
+
+def test_violations_name_states_ramps_and_totals() -> None:
+    broken = (
+        uneven()
+        .limit(
+            stopped=g1.running == 0,
+            ramp=station.power.rate().abs() <= 1,
+            daily=g1.flow.total(every="4h") <= 6e4,
+        )
+        .simulate({g1.flow: [20.0, 20.0, 0.0, 0.0, 0.0, 0.0]})
+    )
+    found = {v.name: v for v in broken.violations}
+    assert {"stopped", "ramp", "daily"} <= set(found)
+    assert "is not kept" in str(found["stopped"])
+    assert found["ramp"].unit == "MW per hour"
+    daily = found["daily"]
+    assert daily.unit == "m³"
+    assert daily.amount == pytest.approx(broken.limits["daily"].deviations[0])
+
+
+def test_a_failed_search_leaves_its_nearest_attempt() -> None:
+    """The start keeps the unit running, which the least storage cannot supply."""
+    start = base.solve()
+    heard: list[op.SearchEvent] = []
+    kept = base.limit(running=g1.running == 1, full=lake.storage >= 2.9e6, soon=g1.flow >= 15)
+    with pytest.raises((op.InfeasibleError, op.NoSolutionError)) as caught:
+        kept.solve(start=start, progress=heard.append)
+    error = caught.value
+    assert tuple(heard) == error.log
+    assert error.nearest is not None and not error.nearest.verified
+    assert error.nearest.violations
+    assert error.nearest.violations[0].name in str(error)
+
+
+def test_a_search_tells_its_progress() -> None:
+    heard: list[op.SearchEvent] = []
+    schedule = base.solve(progress=heard.append)
+    assert tuple(heard) == schedule.log
+    assert any(event.verified for event in heard)
+    assert "dispatch" in str(heard[0])
+
+
+def test_an_error_in_progress_ends_the_wait() -> None:
+    def fail(_: op.SearchEvent) -> None:
+        raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError, match="stop"):
+        base.solve(progress=fail, time_limit="2s")
 
 
 def test_a_simulation_takes_back_what_a_schedule_says() -> None:

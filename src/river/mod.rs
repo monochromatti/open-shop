@@ -523,7 +523,7 @@ mod tests {
             tunnel_opening: vec![vec![1.; 4]; 2],
             ..Default::default()
         };
-        let mut p = crate::SchedulingProblem::new(&c).unwrap();
+        let p = crate::Problem::new(&c).unwrap();
         let coarse = p
             .problem
             .reconstruct_before(&controls, Deadline::default())
@@ -569,12 +569,11 @@ mod tests {
         assert!((initial + inflow - final_water).abs() < 1e-4);
         // Persist the actual local partitions and restore them after a process
         // restart; the executed water becomes the next case's exact history.
-        p.set_schedule(&resolved, &crate::TimeAccuracy::default())
-            .unwrap();
-        let bytes = serde_json::to_vec(&p).unwrap();
-        let mut restored: crate::SchedulingProblem<'static> =
-            serde_json::from_slice(&bytes).unwrap();
-        let saved = restored.schedule().unwrap();
+        let bytes = serde_json::to_vec(&resolved).unwrap();
+        let restored: crate::Schedule = serde_json::from_slice(&bytes).unwrap();
+        let accuracy = crate::TimeAccuracy::default();
+        let saved = p.verify(&restored, &accuracy).unwrap();
+        assert!(saved.is_verified());
         for r in 0..c.system.reservoirs.len() {
             let expected = resolved.time.node(r);
             let actual = saved.time.node(r);
@@ -594,8 +593,8 @@ mod tests {
         }
         let k = resolved.time.node(1).iter().position(|&t| t == 2.).unwrap();
         let initial = resolved.storage[1][k];
-        restored.advance(2.).unwrap();
-        assert!((restored.case().system.reservoirs[1].initial_storage - initial).abs() < 1e-5);
+        let next = p.restart_case(&saved, 2.).unwrap();
+        assert!((next.system.reservoirs[1].initial_storage - initial).abs() < 1e-5);
     }
 
     #[test]

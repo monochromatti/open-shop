@@ -76,12 +76,8 @@ fn per_unit(case: &ScheduleCase, capacity: &ReserveCapacity) -> [[f64; 2]; 2] {
 #[test]
 fn simultaneous_products_share_headroom_once_and_activate_within_unit_limits() {
     let case = case();
-    let mut problem = SchedulingProblem::new(&case).unwrap();
-    let s = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let problem = Problem::new(&case).unwrap();
+    let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
     let reserve = s.reserves.as_ref().unwrap();
     // Every obligation is met in total; FCR-N symmetrically.
     for (k, g) in case.reserve_groups.iter().enumerate() {
@@ -153,7 +149,7 @@ fn prescribed(up: [[f64; 2]; 4], down: [[f64; 2]; 4]) -> Controls {
 #[test]
 fn allocations_valid_only_without_shared_headroom_symmetry_or_qualification_are_rejected() {
     let case = case();
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let up = [[2., 0.], [3., 0.], [1., 1.], [1., 3.]];
     let down = [[2., 0.], [0., 0.], [1., 1.], [0., 0.]];
     let s = problem.reconstruct(&prescribed(up, down)).unwrap();
@@ -197,7 +193,7 @@ fn allocations_valid_only_without_shared_headroom_symmetry_or_qualification_are_
     let mut unqualified = case;
     let unit = unqualified.system.units.iter_mut().find(|u| u.name == "A");
     unit.unwrap().reserve.available = 0.0.into();
-    let s = SchedulingProblem::new(&unqualified)
+    let s = Problem::new(&unqualified)
         .unwrap()
         .reconstruct(&prescribed(up, down));
     assert!(s.is_err() || !s.unwrap().validation.feasible);

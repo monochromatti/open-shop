@@ -23,7 +23,7 @@ fn infeasible_start_is_reallocated_to_the_more_valuable_hour() {
         let mut prices = vec![10.; 2];
         prices[peak] = 100.;
         case.prices = Series::on_grid(&case.grid, prices);
-        let problem = SchedulingProblem::new(&case).unwrap();
+        let problem = Problem::new(&case).unwrap();
         assert!(!problem.reconstruct(&controls).unwrap().validation.feasible);
         let options = SolveOptions::default();
         let plan = problem.refine(&controls, &options).unwrap();
@@ -175,7 +175,7 @@ fn a_unit_runs_at_a_loss_only_while_stopping_costs_more() {
         unit.history = UnitHistory::running(0., 1.);
         unit.switching.shutdown_cost = cost.into();
         let lost = if runs { loss } else { cost };
-        let result = SchedulingProblem::new(&case)
+        let result = Problem::new(&case)
             .unwrap()
             .solve(&with_gap(1e-4))
             .unwrap()
@@ -334,13 +334,9 @@ fn cold_commitment_accepts_power_targets_at_the_changing_head() {
             case.limits
                 .push(Limit::new("Flow", Quantity::flow(object)).equal(flow));
         }
-        let mut problem = SchedulingProblem::new(&case).unwrap();
+        let problem = Problem::new(&case).unwrap();
         assert!(problem.reconstruct(&controls).unwrap().validation.feasible);
-        let result = problem
-            .solve(&SolveOptions::default())
-            .unwrap()
-            .schedule
-            .unwrap();
+        let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
         assert!((result.unit_power[0][0] - target).abs() < 1e-6);
         if !power_only {
             assert!((result.unit_flow[0][0] - flow).abs() < 1e-6);
@@ -358,15 +354,12 @@ fn commitment_search_can_improve_on_supplied_controls() {
         unit_flow: vec![vec![10.]],
         ..Default::default()
     };
-    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let initial = problem.reconstruct(&controls).unwrap();
     assert!(initial.validation.feasible);
-    problem.start_from(controls).unwrap();
-    let result = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let options = SolveOptions::default();
+    let search = problem.search(&options).start(controls);
+    let result = search.run().unwrap().schedule;
     assert!(result.objective > initial.objective);
     assert_eq!(result.controls().unwrap().commitment, vec![vec![false]]);
     assert_eq!(result.unit_flow[0], vec![0.]);
@@ -383,11 +376,10 @@ fn starting_controls_are_checked_against_the_current_case() {
     };
     let options = SolveOptions::default();
     let solve_from = |case: &ScheduleCase| {
-        let mut problem = SchedulingProblem::new(case).unwrap();
-        problem.start_from(controls.clone()).unwrap();
-        problem.solve(&options)
+        let problem = Problem::new(case).unwrap();
+        problem.search(&options).start(controls.clone()).run()
     };
-    assert!(solve_from(&case).unwrap().schedule.is_some());
+    assert!(solve_from(&case).is_ok());
     // With the unit required to run, no schedule can meet this minimum storage.
     prescribe(&mut case, "Unit", vec![true]);
     case.limits.push(
@@ -397,7 +389,7 @@ fn starting_controls_are_checked_against_the_current_case() {
     );
     assert!(matches!(
         solve_from(&case),
-        Err(Error::Infeasible(_)) | Ok(SolveReport { schedule: None, .. })
+        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
     ));
 }
 

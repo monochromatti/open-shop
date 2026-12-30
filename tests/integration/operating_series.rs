@@ -249,12 +249,10 @@ fn shutdown_uses_the_previous_minimum_power_at_a_bound_change() {
             .measure(Measure::Rate)
             .min(0.),
     );
-    let result = SchedulingProblem::new(&c)
-        .unwrap()
-        .solve(&SolveOptions::default());
+    let result = Problem::new(&c).unwrap().solve(&SolveOptions::default());
     assert!(matches!(
         result,
-        Err(Error::Infeasible(_)) | Ok(SolveReport { schedule: None, .. })
+        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
     ));
 }
 /// The level falls while the unit runs, so one discharge cannot give the same
@@ -266,12 +264,11 @@ fn power_held_at_every_moment_is_not_replaced_by_its_mean() {
     set_limits(&mut c, vec![power()]);
     assert!((solve(&c).unit_power[0][0] - 10.).abs() < 1e-6);
     set_limits(&mut c, vec![power().always()]);
-    let options = SolveOptions::default();
-    let held = SchedulingProblem::new(&c)
-        .unwrap()
-        .solve(&options)
-        .map(|r| r.schedule);
-    assert!(!held.is_ok_and(|s| s.is_some()));
+    let held = Problem::new(&c).unwrap().solve(&SolveOptions::default());
+    assert!(matches!(
+        held,
+        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
+    ));
 }
 #[test]
 fn a_value_prescribed_while_running_does_not_start_the_unit() {
@@ -354,12 +351,8 @@ fn a_plant_is_charged_when_its_first_unit_starts_and_its_last_one_stops() {
             let on = (0..3).map(|t| bits >> (3 * g + t) & 1 == 1).collect();
             prescribe(&mut plan, unit, on);
         }
-        let mut problem = SchedulingProblem::new(&plan).unwrap();
-        let Ok(SolveReport {
-            schedule: Some(schedule),
-            ..
-        }) = problem.solve(&options)
-        else {
+        let problem = Problem::new(&plan).unwrap();
+        let Ok(Solution { schedule, .. }) = problem.solve(&options) else {
             continue;
         };
         let parts = problem.objective_components(&schedule).unwrap();
@@ -379,7 +372,7 @@ fn a_plant_is_charged_when_its_first_unit_starts_and_its_last_one_stops() {
             best = (schedule.objective, bits);
         }
     }
-    let result = SchedulingProblem::new(&c)
+    let result = Problem::new(&c)
         .unwrap()
         .solve(&SolveOptions {
             max_relative_gap: Some(1e-4),

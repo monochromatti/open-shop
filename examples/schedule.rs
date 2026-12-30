@@ -1,7 +1,7 @@
 //! Optimize a JSON watercourse and write its schedule to standard output.
 //! Search steps and a `solve` summary line with times in seconds go to standard error.
 
-use straum::{ScheduleCase, SchedulingProblem, SolveOptions};
+use straum::{Problem, ScheduleCase, SolveOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
@@ -16,24 +16,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         serde_json::from_str(include_str!("data/tabulated_cascade.json"))?
     };
-    let report = SchedulingProblem::new(&case)?.solve(&SolveOptions {
+    let options = SolveOptions {
         time_limit: seconds,
         ..Default::default()
-    })?;
-    for event in &report.events {
-        eprintln!("{:.3}s {:?}", event.elapsed.as_secs_f64(), event.step);
-    }
-    let first = report
-        .first_verified
-        .map_or_else(|| "none".into(), |t| format!("{:.3}", t.as_secs_f64()));
-    let Some(schedule) = report.schedule else {
-        return Err("no verified schedule was found".into());
     };
+    let problem = Problem::new(&case)?;
+    let solution = problem
+        .search(&options)
+        .observe(|event| eprintln!("{event}"))
+        .run()?;
+    let first = (solution.log.first_verified)
+        .map_or_else(|| "none".into(), |t| format!("{:.3}", t.as_secs_f64()));
     eprintln!(
         "solve first_verified={first} elapsed={:.3} objective={}",
-        report.elapsed.as_secs_f64(),
-        schedule.objective
+        solution.log.elapsed.as_secs_f64(),
+        solution.schedule.objective
     );
-    println!("{}", serde_json::to_string_pretty(&schedule)?);
+    println!("{}", serde_json::to_string_pretty(&solution.schedule)?);
     Ok(())
 }

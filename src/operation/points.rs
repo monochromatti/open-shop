@@ -2,7 +2,10 @@
 //! operating interval. Instantaneous pressure equations do not advance storage.
 
 use crate::numerics::accuracy::{HEAD, PHYSICAL};
-use crate::operation::limits::Directed;
+use crate::operation::{
+    breaches::{Breaches, Subject},
+    limits::{Directed, Machine, Part},
+};
 use crate::{
     Bounds, Error, PreparedProblem, Schedule,
     numerics::LinearForm,
@@ -277,6 +280,13 @@ impl OperatingPoint {
     }
 }
 
+/// A time that belongs to one operating interval, for [`Breach::time`].
+///
+/// [`Breach::time`]: crate::operation::breaches::Breach::time
+fn within(case: &crate::ScheduleCase, interval: usize, time: f64) -> f64 {
+    time.min(case.grid[interval + 1].next_down())
+}
+
 impl OperatingPoints {
     pub fn new(
         case: &crate::ScheduleCase,
@@ -487,7 +497,12 @@ impl OperatingPoints {
             reserve_shortfall: p
                 .data
                 .reserves
-                .assess(p, schedule, controls.reserve_capacity.as_ref())?
+                .assess(
+                    p,
+                    schedule,
+                    controls.reserve_capacity.as_ref(),
+                    &mut Breaches::ignored(),
+                )?
                 .shortfall,
         };
         let include = |range: &mut Bounds, value: f64| {
@@ -585,7 +600,7 @@ impl OperatingPoints {
         deadline: crate::deadline::Deadline,
     ) -> Result<Option<Self>, Error> {
         let (full, columns) = Self::on_trajectory(p, schedule, deadline)?;
-        let residuals = match full.residuals(p, schedule, &columns) {
+        let residuals = match full.residuals(p, schedule, &columns, &mut Breaches::ignored()) {
             Ok(residuals) => residuals,
             // A failed pressure evaluation cannot identify which observations
             // suffice. Retain every one in the next simultaneous solve.
@@ -721,9 +736,14 @@ impl OperatingPoints {
         })
     }
 
-    pub fn residual(&self, p: &PreparedProblem<'_>, schedule: &Schedule) -> Result<f64, Error> {
+    pub fn residual(
+        &self,
+        p: &PreparedProblem<'_>,
+        schedule: &Schedule,
+        seen: &mut Breaches,
+    ) -> Result<f64, Error> {
         Ok(self
-            .residuals(p, schedule, &p.routing.physical_columns(schedule))?
+            .residuals(p, schedule, &p.routing.physical_columns(schedule), seen)?
             .into_iter()
             .fold(0., f64::max))
     }
@@ -733,6 +753,7 @@ impl OperatingPoints {
         p: &PreparedProblem<'_>,
         schedule: &Schedule,
         columns: &[f64],
+        seen: &mut Breaches,
     ) -> Result<Vec<f64>, Error> {
         let s = &p.case().system;
         let controls = schedule.controls()?;
@@ -751,12 +772,16 @@ impl OperatingPoints {
             let mut excess: f64 = 0.;
             let t = point.interval;
             let operating_t = p.mesh.interval[t];
+            let time = within(p.case(), operating_t, point.time);
             let (state, power) = point.evaluate(p, &pressure, &controls, schedule, columns)?;
             for (r, reservoir) in s.reservoirs.iter().enumerate() {
                 if point.has_node(p, r) && point.on_curved_storage(p, r) {
                     let limits = p.data.operating.reservoirs[r].interval_storage[operating_t];
-                    excess = excess.max(limits.excess(
+                    excess = excess.max(seen.outside(
+                        Subject::Volume(r),
+                        time,
                         point.volume(r, &schedule.storage[r], columns),
+                        limits,
                         (reservoir.storage.max - reservoir.storage.min).max(1.),
                     ));
                 }
@@ -774,7 +799,12 @@ impl OperatingPoints {
                     0.
                 };
                 excess = excess.max(crate::hydraulics::machine::machine_excess(
-                    u, limits, on, q, power[g], h,
+                    u,
+                    limits,
+                    on,
+                    [q, power[g], h],
+                    (g, time),
+                    seen,
                 ));
                 if on {
                     let range = &mut head_ranges[g][operating_t];
@@ -786,7 +816,8 @@ impl OperatingPoints {
                         range.1 = h;
                         range.3 = i;
                     }
-                    excess = excess.max(u.head.excess(h, HEAD));
+                    let subject = Subject::NetHead(g);
+                    excess = excess.max(seen.outside(subject, time, h, u.head, HEAD));
                 }
             }
             for (j, plant) in p.data.topology.plants.iter().enumerate() {
@@ -799,9 +830,13 @@ impl OperatingPoints {
                 let q = members.iter().map(|&g| state.unit_flow[g]).sum();
                 let power_sum = members.iter().map(|&g| power[g]).sum();
                 let [qs, ps] = output_scales(&s.units, members);
-                excess = excess
-                    .max(output_range(limits.flow, on).excess(q, qs))
-                    .max(output_range(limits.power, on).excess(power_sum, ps));
+                let plant = Machine::Plant(j);
+                let flow = (Subject::Flow(Part::Machine(plant)), q, limits.flow, qs);
+                let power = (Subject::Power(plant), power_sum, limits.power, ps);
+                for (subject, value, range, scale) in [flow, power] {
+                    let range = output_range(range, on);
+                    excess = excess.max(seen.outside(subject, time, value, range, scale));
+                }
             }
             for (e, &q) in state.tunnel_flow.iter().enumerate() {
                 if !point.has_tunnel(p, e) {
@@ -813,18 +848,22 @@ impl OperatingPoints {
                     Some(_) => interval.flows(),
                     None => crate::Bounds::new(0., 0.),
                 };
-                excess = excess.max(limits.excess(q, s.tunnels[e].capacity.max(1.)));
+                let subject = Subject::Flow(Part::Tunnel(e));
+                let scale = s.tunnels[e].capacity.max(1.);
+                excess = excess.max(seen.outside(subject, time, q, limits, scale));
             }
             for (j, ranges) in p.data.operating.junctions.iter().enumerate() {
                 let node = p.data.topology.nodes.junction(j);
                 if point.has_node(p, node) {
-                    excess = excess.max(ranges[operating_t].excess(state.head[node], HEAD));
+                    let subject = Subject::Level(node);
+                    let (head, range) = (state.head[node], ranges[operating_t]);
+                    excess = excess.max(seen.outside(subject, time, head, range, HEAD));
                 }
             }
             residuals[i] = excess;
         }
         for (g, u) in s.units.iter().enumerate() {
-            let unit = Arc::new(u.clone());
+            let machine = Arc::new(u.clone());
             for (operating_t, &(lo, hi, i, j)) in head_ranges[g].iter().enumerate() {
                 if lo > hi {
                     continue;
@@ -834,22 +873,31 @@ impl OperatingPoints {
                 let q = controls.unit_flow[g][operating_t];
                 let limits = &p.data.operating.units[g][operating_t];
                 let envelope = crate::hydraulics::head_limits::HeadEnvelope {
-                    unit: unit.clone(),
+                    unit: machine.clone(),
                     power: limits.power,
                     flow: limits.flow,
                 };
                 let span = envelope.range(q, lo, hi);
-                let mut excess = span
-                    .efficiency
-                    .max(0.)
-                    .max(span.flow.max(0.) / u.flow.max.max(1.));
+                let time = within(p.case(), operating_t, self.points[i].time);
+                let unit = Machine::Unit(g);
+                let (flow, below) = (Subject::Flow(Part::Machine(unit)), span.efficiency.max(0.));
+                let mut excess =
+                    seen.note(Subject::Efficiency(g), time, -below, below)
+                        .max(seen.note(
+                            flow,
+                            time,
+                            span.flow,
+                            span.flow.max(0.) / u.flow.max.max(1.),
+                        ));
                 for h in [span.at_upper, span.at_lower] {
                     let q = u
                         .pump_characteristic
                         .as_ref()
                         .map_or(q, |c| c.trial_discharge(h));
                     let power = u.trial_power(q, h);
-                    excess = excess.max(limits.power.excess(power, u.power.max.max(1.)));
+                    let scale = u.power.max.max(1.);
+                    let subject = Subject::Power(unit);
+                    excess = excess.max(seen.outside(subject, time, power, limits.power, scale));
                 }
                 // The interval envelope is determined by these two head
                 // extrema. Add both so its full head span is constrained.

@@ -101,7 +101,7 @@ fn unlisted_openings_and_malformed_gates_are_rejected() {
         let mut c = case();
         c.system.tunnels[0].gate = gate;
         c.limits = limits;
-        SchedulingProblem::new(&c).is_err()
+        Problem::new(&c).is_err()
     };
     let between = || vec![Limit::new("Half", Quantity::opening("Link")).equal(0.5)];
     assert!(!rejected(Some(Gate::between(0.2, 1.)), between()));
@@ -135,7 +135,7 @@ fn a_gate_can_combine_positions_and_ranges() {
         for b in &s.tunnel_opening[0] {
             assert!((b - opening).abs() < 1e-3, "{flow}: {b}");
         }
-        let result = SchedulingProblem::new(&c)
+        let result = Problem::new(&c)
             .unwrap()
             .solve(&with_gap(1e-3))
             .unwrap()
@@ -145,11 +145,11 @@ fn a_gate_can_combine_positions_and_ranges() {
     // 1 m³/s lies between the positions.
     let mut c = continuous(None, vec![1.; 2]);
     gate(&mut c).openings = vec![Opening::At(0.1), Opening::Between(Bounds::new(0.3, 0.6))];
-    let refused = SchedulingProblem::new(&c)
-        .unwrap()
-        .solve(&SolveOptions::default())
-        .map(|r| r.schedule);
-    assert!(refused.map_or(true, |s| s.is_none()));
+    let refused = Problem::new(&c).unwrap().solve(&SolveOptions::default());
+    assert!(matches!(
+        refused,
+        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
+    ));
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn closed_gate_does_not_transmit_a_head_bound() {
     let link = &mut c.system.tunnels[0];
     link.capacity = 1.;
     link.gate = Some(Gate::positions([0., 1.]));
-    let mut problem = SchedulingProblem::new(&c).unwrap();
+    let problem = Problem::new(&c).unwrap();
     let result = problem.solve(&with_gap(1e-5)).unwrap().reached(1e-5);
     assert_eq!(result.schedule.tunnel_opening[0], [0., 0.]);
     assert!(result.schedule.objective.abs() < 1e-6);
@@ -206,7 +206,7 @@ fn continuous(gate: Option<Element>, flow: Vec<f64>) -> ScheduleCase {
 
 fn solve_and_replay(c: &ScheduleCase) -> VerifiedSchedule {
     let s = solve(c);
-    replay_finer(&SchedulingProblem::new(c).unwrap(), &s);
+    replay_finer(&Problem::new(c).unwrap(), &s);
     s
 }
 
@@ -224,7 +224,7 @@ fn a_continuous_gate_finds_an_interior_opening_for_a_required_flow() {
         assert!((s.tunnel_flow[0][t] - 3.).abs() < 1e-6);
     }
     // The coupled bound with b and r = 5 / b encloses the schedule.
-    let bounded = SchedulingProblem::new(&continuous(None, vec![3., 3.]))
+    let bounded = Problem::new(&continuous(None, vec![3., 3.]))
         .unwrap()
         .solve(&with_gap(1e-4))
         .unwrap()
@@ -265,12 +265,7 @@ fn a_closed_continuous_gate_stops_flow_and_can_reopen_at_an_interior_position() 
     assert!(r.tunnel_flow[0].iter().all(|q| *q == 0.));
     // An opening outside every admitted state is rejected.
     controls.tunnel_opening[0] = vec![0.1, 0.5];
-    assert!(
-        SchedulingProblem::new(&c)
-            .unwrap()
-            .reconstruct(&controls)
-            .is_err()
-    );
+    assert!(Problem::new(&c).unwrap().reconstruct(&controls).is_err());
 }
 
 #[test]
@@ -286,10 +281,7 @@ fn continuous_gate_inputs_are_validated() {
     let mut c = continuous(None, vec![3., 3.]);
     gate(&mut c).history = stood_at(0.5);
     let s = solve(&c);
-    let next = SchedulingProblem::new(&c)
-        .unwrap()
-        .restart_case(&s, 1.)
-        .unwrap();
+    let next = Problem::new(&c).unwrap().restart_case(&s, 1.).unwrap();
     assert!(
         (next.system.tunnels[0]
             .gate
@@ -302,7 +294,7 @@ fn continuous_gate_inputs_are_validated() {
             .abs()
             < 1e-6
     );
-    assert!(SchedulingProblem::new(&next).is_ok());
+    assert!(Problem::new(&next).is_ok());
     // A prescribed opening in the range is held, also in the continuous mode.
     let mut c = continuous(None, vec![0., 100.]);
     c.limits = vec![positions(vec![0.], vec![0.25])];

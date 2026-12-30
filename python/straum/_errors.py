@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from difflib import get_close_matches
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from . import _native
     from .schedule import Schedule
 
 
@@ -19,16 +21,53 @@ class InputError(StraumError, ValueError):
     """The components, limits, observations or expectations do not form a valid case."""
 
 
-class InfeasibleError(StraumError):
+@dataclass(frozen=True)
+class SearchEvent:
+    """One finished step of a search. As a string it is one line."""
+
+    elapsed: float
+    """Seconds since the search began."""
+    step: str
+    """`warm start`, `dispatch` of one plan, or `refinement` of the best."""
+    objective: float | None
+    """What the schedule of this step earns, or None if the step found none."""
+    verified: bool
+    """Whether that schedule keeps every limit."""
+    text: str
+
+    def __str__(self) -> str:
+        return self.text
+
+
+class SearchError(StraumError):
+    """A search that found no schedule, and what it leaves behind."""
+
+    def __init__(
+        self,
+        message: str,
+        nearest: Schedule[Any] | None = None,
+        upper_bound: float | None = None,
+        out_of_time: bool = False,
+        log: Iterable[_native.Event] = (),
+    ) -> None:
+        super().__init__(message)
+        self.nearest = nearest
+        """The attempt that broke its limits the least. Its `violations` are a clue to
+        what stands in the way, not a proof."""
+        self.upper_bound = upper_bound
+        """No schedule on the same time steps earns more, if known."""
+        self.out_of_time = out_of_time
+        """Whether the search used all of its time, so that more could help."""
+        self.log = tuple(SearchEvent(*event) for event in log)
+        """The steps of the search."""
+
+
+class InfeasibleError(SearchError):
     """No schedule can keep every limit at the times when decisions can change."""
 
 
-class NoSolutionError(StraumError):
+class NoSolutionError(SearchError):
     """The search ended without a verified schedule. One may still exist."""
-
-
-class TimeLimitError(NoSolutionError):
-    """The time limit passed before a schedule was verified."""
 
 
 class GapNotReachedError(NoSolutionError):
@@ -41,13 +80,12 @@ class GapNotReachedError(NoSolutionError):
         upper_bound: float | None,
         schedule: Schedule[Any] | None = None,
     ) -> None:
-        super().__init__(message)
+        super().__init__(message, upper_bound=upper_bound)
         self.gap = gap
-        self.upper_bound = upper_bound
         self.schedule = schedule
 
 
-class NumericalError(StraumError):
+class NumericalError(SearchError):
     """An equation or a solver library failed."""
 
 

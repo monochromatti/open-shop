@@ -9,14 +9,13 @@ use pyo3::prelude::*;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::mpsc, thread, time::Duration};
 use straum::{
-    Controls, Error, Limit, ObjectiveBound, Schedule, ScheduleCase, SchedulingProblem,
-    SolveOptions, TimeAccuracy,
+    Controls, Error, FailedSearch, Limit, ObjectiveBound, Problem, Schedule, ScheduleCase,
+    SearchEvent, SearchLog, SearchStep, SolveError, SolveOptions, Start, TimeAccuracy,
 };
 
 pyo3::import_exception!(straum._errors, InputError);
 pyo3::import_exception!(straum._errors, InfeasibleError);
 pyo3::import_exception!(straum._errors, NoSolutionError);
-pyo3::import_exception!(straum._errors, TimeLimitError);
 pyo3::import_exception!(straum._errors, NumericalError);
 
 fn raise(error: Error) -> PyErr {
@@ -24,13 +23,62 @@ fn raise(error: Error) -> PyErr {
     match error {
         Error::Input(message) => InputError::new_err(message),
         Error::Infeasible(message) => InfeasibleError::new_err(message),
-        Error::NoSolution(_) => NoSolutionError::new_err(message),
-        Error::TimeLimit => TimeLimitError::new_err(message),
+        Error::NoSolution(_) | Error::TimeLimit => NoSolutionError::new_err(message),
         _ => NumericalError::new_err(message),
     }
 }
 fn malformed(error: serde_json::Error) -> PyErr {
     InputError::new_err(error.to_string())
+}
+
+/// One step of a search: seconds, kind of step, objective of the schedule that
+/// it found, whether that is verified, and all of it as one line.
+type Event = (f64, &'static str, Option<f64>, bool, String);
+
+fn event(event: &SearchEvent) -> Event {
+    let step = match event.step {
+        SearchStep::WarmStart => "warm start",
+        SearchStep::Dispatch => "dispatch",
+        SearchStep::Refinement => "refinement",
+    };
+    let trial = event.result.as_ref().ok();
+    (
+        event.elapsed.as_secs_f64(),
+        step,
+        trial.map(|t| t.objective),
+        trial.is_some_and(|t| t.verified),
+        event.to_string(),
+    )
+}
+fn events(log: &SearchLog) -> Vec<Event> {
+    log.events.iter().map(event).collect()
+}
+
+/// What a failed search leaves behind, as the arguments of an exception.
+fn raise_failed(problem: Problem<'static>, error: SolveError) -> PyErr {
+    let message = error.to_string();
+    let evidence = |search: Box<FailedSearch>| {
+        let FailedSearch {
+            nearest,
+            upper_bound,
+            out_of_time,
+            log,
+        } = *search;
+        let steps = events(&log);
+        let nearest = nearest.map(|attempt| Solution {
+            problem,
+            schedule: attempt.schedule,
+            bound: None,
+            log,
+        });
+        (message, nearest, upper_bound, out_of_time, steps)
+    };
+    match error {
+        SolveError::Input(message) => InputError::new_err(message),
+        SolveError::Infeasible { search, .. } => InfeasibleError::new_err(evidence(search)),
+        SolveError::NoSolution(search) => NoSolutionError::new_err(evidence(search)),
+        SolveError::Failed { search, .. } => NumericalError::new_err(evidence(search)),
+    }
 }
 
 /// Run a long computation on its own thread, so that an interrupt reaches
@@ -40,11 +88,29 @@ fn interruptible<T: Send + 'static>(
     py: Python<'_>,
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> PyResult<T> {
+    watched(py, |_| work(), |_| Ok(()))?.map_err(raise)
+}
+
+/// What the thread of a computation sends.
+enum Message<T> {
+    Event(Event),
+    Result(T),
+}
+
+/// Like `interruptible`, and pass on the events that `work` sends to `hear`.
+fn watched<T: Send + 'static>(
+    py: Python<'_>,
+    work: impl FnOnce(&mpsc::Sender<Message<T>>) -> T + Send + 'static,
+    hear: impl Fn(Event) -> PyResult<()>,
+) -> PyResult<T> {
     let (sender, receiver) = mpsc::channel();
     thread::Builder::new()
         .name("straum".into())
         .stack_size(16 << 20)
-        .spawn(move || sender.send(work()).ok())?;
+        .spawn(move || {
+            let result = work(&sender);
+            sender.send(Message::Result(result)).ok()
+        })?;
     let receiver = std::sync::Mutex::new(receiver);
     loop {
         let wait = || {
@@ -52,12 +118,14 @@ fn interruptible<T: Send + 'static>(
             receiver.recv_timeout(Duration::from_millis(50))
         };
         match py.detach(wait) {
-            Ok(result) => return result.map_err(raise),
-            Err(mpsc::RecvTimeoutError::Timeout) => py.check_signals()?,
+            Ok(Message::Result(result)) => return Ok(result),
+            Ok(Message::Event(event)) => hear(event)?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(NumericalError::new_err("the solver stopped unexpectedly"));
             }
         }
+        py.check_signals()?;
     }
 }
 
@@ -67,10 +135,14 @@ type Measured = (Vec<(f64, f64)>, Vec<f64>);
 /// A schedule with the problem that it solves.
 #[pyclass(frozen, module = "straum._native")]
 struct Solution {
-    problem: SchedulingProblem<'static>,
+    problem: Problem<'static>,
     schedule: Schedule,
     bound: Option<ObjectiveBound>,
+    log: SearchLog,
 }
+
+/// Name, hour, first hour, distance, unit and relative distance.
+type Violation = (String, f64, f64, f64, &'static str, f64);
 
 #[pymethods]
 impl Solution {
@@ -84,6 +156,22 @@ impl Solution {
         let pairs =
             |o: straum::LimitOutcome| (o.windows.iter().map(|w| (w[0], w[1])).collect(), o.values);
         Ok(outcomes.into_iter().map(pairs).collect())
+    }
+
+    /// What the schedule breaks, the worst first.
+    fn violations(slf: Py<Self>, py: Python<'_>) -> PyResult<Vec<Violation>> {
+        let found = interruptible(py, move || {
+            let solution = slf.get();
+            solution.problem.violations(&solution.schedule)
+        })?;
+        Ok((found.into_iter())
+            .map(|v| (v.name, v.time, v.since, v.amount, v.unit, v.relative))
+            .collect())
+    }
+
+    /// The steps of the search that found the schedule.
+    fn log(&self) -> Vec<Event> {
+        events(&self.log)
     }
 
     /// Everything except trajectories, as JSON.
@@ -113,6 +201,7 @@ impl Solution {
             "limits": s.limits,
             "income": self.problem.objective_components(s).map_err(raise)?,
             "bound": self.bound,
+            "bound_failure": self.log.bound_failure,
             "reserves": reserves,
         })
         .to_string())
@@ -130,8 +219,10 @@ impl Solution {
 
 /// Solve a case. A starting schedule, whose times map by `t_case = t_start + shift`
 /// (`shift = origin_start - origin_case`), supplies controls where the horizons overlap.
+/// `progress` is called with each step of the search as it finishes.
 #[pyfunction]
-#[pyo3(signature = (case, *, seconds, gap=None, accuracy=None, start=None, shift=0.0))]
+#[pyo3(signature = (case, *, seconds, gap=None, accuracy=None, start=None, shift=0.0, progress=None))]
+#[allow(clippy::too_many_arguments)]
 fn solve(
     py: Python<'_>,
     case: &str,
@@ -140,6 +231,7 @@ fn solve(
     accuracy: Option<&str>,
     start: Option<&Bound<'_, Solution>>,
     shift: f64,
+    progress: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Solution> {
     let case: ScheduleCase = serde_json::from_str(case).map_err(malformed)?;
     let time_accuracy: TimeAccuracy = accuracy
@@ -153,39 +245,42 @@ fn solve(
         time_accuracy,
         ..Default::default()
     };
-    let controls = start.map(|s| {
-        let start = s.get();
-        let controls = start.schedule.controls()?;
-        controls.for_case(start.problem.case(), &case, shift)
+    let start = start.map(|s| {
+        let earlier = s.get();
+        Start::try_from(&earlier.schedule)?.for_case(earlier.problem.case(), &case, shift)
     });
-    let controls = controls.transpose().map_err(raise)?;
-    let (problem, report) = interruptible(py, move || {
-        let mut problem = SchedulingProblem::from_owned(case)?;
-        if let Some(controls) = controls {
-            problem.start_from(controls)?;
+    let start = start.transpose().map_err(raise)?;
+    let watching = progress.is_some();
+    let work = move |sender: &mpsc::Sender<Message<Result<_, Error>>>| {
+        let problem = Problem::from_owned(case)?;
+        let mut search = problem.search(&options);
+        if let Some(start) = start {
+            search = search.start(start);
         }
-        let report = problem.solve(&options)?;
-        Ok((problem, report))
-    })?;
-    let Some(schedule) = report.schedule else {
-        let message = match report.upper_bound {
-            Some(upper) => format!("no verified schedule for upper bound {upper}"),
-            None => "no verified schedule".into(),
-        };
-        return Err(NoSolutionError::new_err(message));
+        if watching {
+            search = search.observe(|e| drop(sender.send(Message::Event(event(e)))));
+        }
+        let result = search.run();
+        Ok((problem, result))
     };
-    Ok(Solution {
-        problem,
-        schedule: schedule.into_inner(),
-        bound: report.bound,
-    })
+    let hear = |event| progress.map_or(Ok(()), |f| f.call1((event,)).map(drop));
+    let (problem, result) = watched(py, work, hear)?.map_err(raise)?;
+    match result {
+        Ok(solution) => Ok(Solution {
+            problem,
+            schedule: solution.schedule.into_inner(),
+            bound: solution.bound,
+            log: solution.log,
+        }),
+        Err(error) => Err(raise_failed(problem, error)),
+    }
 }
 
 /// Prepare a case, which finds all input errors, without solving it.
 #[pyfunction]
 fn check(py: Python<'_>, case: &str) -> PyResult<()> {
     let case: ScheduleCase = serde_json::from_str(case).map_err(malformed)?;
-    py.detach(|| SchedulingProblem::from_owned(case).map(drop))
+    py.detach(|| Problem::from_owned(case).map(drop))
         .map_err(raise)
 }
 
@@ -195,13 +290,14 @@ fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
     let case: ScheduleCase = serde_json::from_str(case).map_err(malformed)?;
     let controls: Controls = serde_json::from_str(controls).map_err(malformed)?;
     interruptible(py, move || {
-        let problem = SchedulingProblem::from_owned(case)?;
+        let problem = Problem::from_owned(case)?;
         let schedule = problem.reconstruct(&controls)?;
         let schedule = problem.verify(&schedule, &TimeAccuracy::default())?;
         Ok(Solution {
             problem,
             schedule,
             bound: None,
+            log: SearchLog::default(),
         })
     })
 }

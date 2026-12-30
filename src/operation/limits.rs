@@ -485,9 +485,29 @@ pub(crate) struct ResolvedLimit {
 }
 
 impl ResolvedLimit {
+    /// Unit of the bounds, empty for a state, a count or an opening.
+    pub fn unit(&self) -> &'static str {
+        let units = match &self.measured {
+            Measured::FlowOrPower(FlowOrPower::Flow { .. }) => ["m³/s", "m³/s per hour"],
+            Measured::FlowOrPower(FlowOrPower::Power(_)) => ["MW", "MW per hour"],
+            Measured::Stored(Stored::Volume(_)) => ["m³", "m³ per hour"],
+            Measured::Stored(Stored::Level(_)) | Measured::NodeHead(_) | Measured::Head(..) => {
+                ["m", "m per hour"]
+            }
+            Measured::Opening(_)
+            | Measured::OpenGates(_)
+            | Measured::Running(_)
+            | Measured::Flowing(_) => [""; 2],
+        };
+        units[usize::from(self.input.measure == Measure::Rate)]
+    }
     /// The limit fixes the value, whether or not a machine runs.
     fn prescribes(&self) -> bool {
         self.input.prescribes() && self.when.is_none()
+    }
+    /// The limit fixes the mean of an interval, and leaves its moments free.
+    pub fn prescribes_mean(&self) -> bool {
+        self.prescribes() && *self.input.observed() == Window::Intervals
     }
     /// Value of each side from `time` on, where the limit applies.
     pub fn bounds(&self, time: f64) -> Bounds {
@@ -589,7 +609,7 @@ impl<'a> Narrowing<'a> {
     pub fn range(&self, time: f64) -> Bounds {
         self.0
             .iter()
-            .filter(|l| !l.prescribes() || *l.input.observed() != Window::Intervals)
+            .filter(|l| !l.prescribes_mean())
             .fold(FREE, |range, l| intersect(range, l.bounds(time)))
     }
     pub fn range_before(&self, time: f64) -> Bounds {

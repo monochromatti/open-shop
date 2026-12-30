@@ -56,7 +56,7 @@ The public Rust API is re-exported from `lib.rs`. The implementation is under
 | `economics` | Water value and economic accounting. |
 | `optimization` | Linear master, nonlinear dispatch equations and native solver adapters. |
 | `optimization/bound` | Commitment search and objective bounds: conserved energy, power planes, gate positions, dual pricing and coupled hydraulics. |
-| `schedule` | Public planning session, solver sequencing, reconstruction, time refinement and continuation. |
+| `schedule` | Public `Problem`, solver sequencing, search log and failures, reconstruction, violations, time refinement and continuation. |
 
 Each optimization model states its variables, objective and constraint
 families in its module header. The commitment search starts from the linear
@@ -69,8 +69,7 @@ declares variables, then calls one method per family in the order of the
 header. Add a linear restriction to the master, and write other equations
 in the header of their model with a method next to the related family.
 
-The numerical core receives a prepared immutable model, not the planning
-session or its saved controls. Remeshing shares the operating-grid data and
+The numerical core receives a prepared immutable model. Remeshing shares the operating-grid data and
 rebuilds only the mesh-dependent equations. Take accuracies from
 `numerics/accuracy.rs`, which derives them from the permitted excess over a
 physical limit and from the requested gap in income. Solver coordinates are converted

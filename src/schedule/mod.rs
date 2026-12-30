@@ -1,12 +1,15 @@
-//! Stateful Rust interface to scheduling an immutable prepared watercourse.
+//! Rust interface to scheduling a prepared watercourse.
 
 mod bounded;
+mod continuation;
 mod dispatch;
 mod observe;
+mod outcome;
 pub(crate) mod refinement;
-mod state;
+mod search;
 pub(crate) mod trajectory;
 mod validation;
+mod violations;
 
 use crate::{
     BoundScope, Controls, Error, Limit, LimitOutcome, ObjectiveBound, ObjectiveComponents,
@@ -17,74 +20,56 @@ use std::borrow::Cow;
 
 pub(crate) mod solution;
 mod solve;
-pub use solve::{SearchEvent, SearchStep, SolveReport, Trial};
+pub use continuation::Start;
+pub use outcome::{
+    Attempt, FailedSearch, SearchEvent, SearchLog, SearchStep, Solution, SolveError, Trial,
+};
+pub use search::SearchBuilder;
+pub use violations::Violation;
 
 #[cfg(test)]
 mod tests;
 
-/// Hydropower planning session. A successful solve retains verified controls
-/// for subsequent forecast updates and rolling-horizon solves.
-pub struct SchedulingProblem<'a> {
+/// A scheduling case, checked and prepared. It does not change: a search
+/// returns its schedule, and [`Start`] carries one to another case.
+pub struct Problem<'a> {
     pub(crate) problem: PreparedProblem<'a>,
-    /// What the next solve starts from.
-    plan: Option<state::Plan>,
 }
 
-impl<'a> SchedulingProblem<'a> {
+impl<'a> Problem<'a> {
     /// Validate inputs and prepare the network and time partitions.
     pub fn new(case: &'a ScheduleCase) -> Result<Self, Error> {
-        Ok(Self {
-            problem: PreparedProblem::new(case)?,
-            plan: None,
-        })
+        let problem = PreparedProblem::new(case)?;
+        Ok(Self { problem })
     }
 
     /// Like `new`, but the problem owns its case.
     pub fn from_owned(case: ScheduleCase) -> Result<Self, Error> {
-        Ok(Self {
-            problem: PreparedProblem::prepare(Cow::Owned(case))?,
-            plan: None,
-        })
+        let problem = PreparedProblem::prepare(Cow::Owned(case))?;
+        Ok(Self { problem })
     }
 
-    /// Current input data, including any executed history.
     pub fn case(&self) -> &ScheduleCase {
         self.problem.case()
     }
 
-    /// Optimize the current inputs, starting from any compatible saved
-    /// controls. The report holds the best verified schedule, any upper bound
-    /// on the time steps of the case, and the timed search steps.
-    ///
-    /// When `options.max_relative_gap` is `Some(gap)`, remaining time tightens
-    /// the bound and only a verified schedule whose finite bound meets `gap` is
-    /// saved on the session. When `None`, the best verified schedule is saved.
-    ///
-    /// The bound holds for the time steps of the case, and the gap compares it
-    /// with the schedule's controls on the same steps. The schedule itself can
-    /// need finer ones. See [`ObjectiveBound::value_on_case_steps`]. All steps
-    /// share the cooperative time limit in `options`.
-    pub fn solve(&mut self, options: &SolveOptions) -> Result<SolveReport, Error> {
-        let report = self.problem.solve_case(self.start(), options)?;
-        if let Some(schedule) = &report.schedule {
-            let save = match options.max_relative_gap {
-                Some(gap) => report.bound.as_ref().is_some_and(|b| b.relative_gap <= gap),
-                None => true,
-            };
-            if save {
-                self.plan = Some(state::Plan::Verified {
-                    controls: schedule.controls()?,
-                    schedule: Box::new(schedule.clone()),
-                    accuracy: options.time_accuracy.clone(),
-                });
-            }
-        }
-        Ok(report)
+    /// Find the best schedule: [`search`](Self::search) without further choices.
+    pub fn solve(&self, options: &SolveOptions) -> Result<Solution, SolveError> {
+        self.search(options).run()
     }
 
-    fn start(&self) -> Option<solve::Start<'_>> {
-        let plan = self.plan.as_ref()?;
-        Some((plan.controls(), plan.time()))
+    /// A search that can start from an earlier schedule and tell of each step
+    /// as it finishes. All steps share the time limit in `options`.
+    pub fn search<'p>(&'p self, options: &'p SolveOptions) -> SearchBuilder<'p> {
+        SearchBuilder::new(&self.problem, options)
+    }
+
+    /// What a schedule of this case breaks, by the name of the limit or of the
+    /// object and its quantity, the worst first. Each name appears once, where
+    /// it is farthest outside. A schedule that keeps every limit on its own time
+    /// steps but is not verified is replayed on finer ones.
+    pub fn violations(&self, schedule: &Schedule) -> Result<Vec<Violation>, Error> {
+        self.problem.violations(schedule)
     }
 
     /// Improve continuous dispatch while holding discrete decisions fixed.

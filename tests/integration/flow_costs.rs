@@ -50,7 +50,7 @@ fn usage_cost_charges_released_volume_not_rate_changes() {
                 .equal(LimitValue::priced(0., 7.)),
         );
         let s = solve(&c);
-        let problem = SchedulingProblem::new(&c).unwrap();
+        let problem = Problem::new(&c).unwrap();
         let parts = problem.objective_components(&s).unwrap();
         assert!(s.river_release[0].iter().all(|q| (q - 5.).abs() < 1e-6));
         assert!((s.limits[1].cost - 72.).abs() < 1e-5);
@@ -108,25 +108,24 @@ fn a_priced_tunnel_floor_charges_the_shortfall_without_moving_water() {
     assert!((s.limits[0].deviations[0] + 6.).abs() < 1e-6);
     assert!((s.limits[0].cost - 43.2).abs() < 1e-6);
     assert!((s.objective + 43.2).abs() < 1e-6);
-    let parts = SchedulingProblem::new(&c)
-        .unwrap()
-        .objective_components(&s)
-        .unwrap();
+    let parts = Problem::new(&c).unwrap().objective_components(&s).unwrap();
     assert!((parts.limit_cost - 43.2).abs() < 1e-6);
     // The components recompute the observed flow instead of trusting the report.
     let mut reported = s.into_inner();
     reported.limits[0].values = vec![6.];
-    let parts = SchedulingProblem::new(&c)
+    let parts = Problem::new(&c)
         .unwrap()
         .objective_components(&reported)
         .unwrap();
     assert!((parts.limit_cost - 43.2).abs() < 1e-6);
     // A smaller allowance than the shortfall cannot be met with a shut gate.
-    let s = SchedulingProblem::new(&closed_tunnel(3.))
+    let s = Problem::new(&closed_tunnel(3.))
         .unwrap()
-        .solve(&SolveOptions::default())
-        .map(|r| r.schedule);
-    assert!(s.is_err() || s.unwrap().is_none());
+        .solve(&SolveOptions::default());
+    assert!(matches!(
+        s,
+        Err(SolveError::Infeasible { .. } | SolveError::NoSolution(_))
+    ));
 }
 
 #[test]

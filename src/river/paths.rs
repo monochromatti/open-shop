@@ -9,7 +9,11 @@ use crate::{
     deadline::Deadline,
     model::{Topology, time_layout::HydraulicLayout},
     numerics::LinearForm,
-    operation::data::OperatingData,
+    operation::{
+        breaches::{Breaches, Subject},
+        data::OperatingData,
+        limits::Part,
+    },
 };
 
 pub(crate) struct RiverPaths {
@@ -517,15 +521,16 @@ impl RiverPaths {
     }
 
     /// Greatest violation of the bounds between two times, at the knots and
-    /// extrema of the flow at one end of a river.
+    /// extrema of the flow at one end of a river, relative to `scale`. `seen`
+    /// learns of it as `subject`.
     pub(crate) fn flow_residual(
         &self,
-        river: usize,
-        arriving: bool,
+        (river, arriving): (usize, bool),
         [start, end]: [f64; 2],
-        bounds: crate::Bounds,
-        scale: f64,
+        (bounds, scale): (crate::Bounds, f64),
         columns: &[f64],
+        subject: Subject,
+        seen: &mut Breaches,
     ) -> f64 {
         let wave = if arriving {
             self.arrival(river)
@@ -545,11 +550,12 @@ impl RiverPaths {
                 .map(|q| q.value(columns))
                 .collect();
             if coeff.iter().any(|x| !x.is_finite()) {
-                return f64::INFINITY;
+                return seen.note(subject, left, f64::INFINITY, f64::INFINITY);
             }
             if !coeff.iter().all(|&q| bounds.contains(q)) {
-                for (_, q) in extrema(&coeff) {
-                    residual = residual.max((bounds.min - q).max(q - bounds.max) / scale);
+                for (x, q) in extrema(&coeff) {
+                    let time = left + x * (right - left);
+                    residual = residual.max(seen.outside(subject, time, q, bounds, scale));
                 }
             }
             left = right;
@@ -562,17 +568,19 @@ impl RiverPaths {
         case: &ScheduleCase,
         operating: &OperatingData,
         columns: &[f64],
+        seen: &mut Breaches,
     ) -> f64 {
         let mut residual = 0_f64;
         for (r, river) in case.system.rivers.iter().enumerate() {
             for (t, w) in case.grid.windows(2).enumerate() {
+                let capacity = crate::Bounds::new(0., operating.river_capacity[r][t]);
                 residual = residual.max(self.flow_residual(
-                    r,
-                    false,
+                    (r, false),
                     [w[0], w[1]],
-                    crate::Bounds::new(0., operating.river_capacity[r][t]),
-                    river.capacity.max(1.),
+                    (capacity, river.capacity.max(1.)),
                     columns,
+                    Subject::Flow(Part::River(r)),
+                    seen,
                 ));
             }
         }

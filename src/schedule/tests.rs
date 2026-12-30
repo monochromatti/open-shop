@@ -619,12 +619,8 @@ fn validation_finds_lost_water_and_flow_through_a_closed_gate() {
         gate: Some(crate::Gate::fixed(0.)),
         ..crate::Tunnel::new("Gate", "Lake", "Sea", 50., crate::Element::loss_gate(1.))
     }];
-    let mut problem = SchedulingProblem::new(&case).unwrap();
-    let result = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .expect("verified schedule");
+    let problem = Problem::new(&case).unwrap();
+    let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
     let check = |change: &dyn Fn(&mut Schedule)| {
         let mut changed = result.clone().into_inner();
         change(&mut changed);
@@ -660,7 +656,7 @@ fn validation_finds_more_flow_over_a_crest_than_its_level_permits() {
         water_value: 0.,
         history: Default::default(),
     }];
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let controls = crate::Controls {
         commitment: vec![vec![true]],
         unit_flow: vec![vec![10.]],
@@ -691,12 +687,11 @@ fn a_small_opening_does_not_hide_pressure_errors_in_validation() {
         gate: Some(crate::Gate::fixed(1e-4)),
         ..crate::Tunnel::new("Gate", "Lake", "Sea", 50., crate::Element::loss_gate(1.))
     }];
-    let mut problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let mut result = problem
         .solve(&SolveOptions::default())
         .unwrap()
         .schedule
-        .expect("verified schedule")
         .into_inner();
     result.tunnel_flow[0][0] += 1e-5;
     result.storage[0][1] -= 3600. * 1e-5;
@@ -732,7 +727,7 @@ fn an_undefined_pressure_error_counts_as_infinite() {
         crate::Tunnel::new("Link", "Lake", "Joint", 50., crate::Passage::default()),
         crate::Tunnel::new("Pipe", "Joint", "Sea", 50., crate::Element::loss(1.)),
     ];
-    let problem = SchedulingProblem::new(&case).unwrap();
+    let problem = Problem::new(&case).unwrap();
     let controls = Controls {
         commitment: vec![vec![false]],
         unit_flow: vec![vec![0.]],
@@ -751,13 +746,9 @@ fn an_undefined_pressure_error_counts_as_infinite() {
 fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
     use crate::optimization::bound::Relaxation;
     let case = reservoir_case();
-    let mut session = SchedulingProblem::new(&case).unwrap();
-    let schedule = session
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .expect("verified schedule");
-    let problem = &session.problem;
+    let public = Problem::new(&case).unwrap();
+    let schedule = public.solve(&SolveOptions::default()).unwrap().schedule;
+    let problem = &public.problem;
     let compare = |share: f64| {
         let relaxation = Relaxation {
             upper_bound: schedule.objective * (1. - share),
@@ -774,16 +765,16 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
     use crate::optimization::bound::Search;
     use std::time::Instant;
     let case = reservoir_case();
-    let mut session = SchedulingProblem::new(&case).unwrap();
-    let report = session
+    let public = Problem::new(&case).unwrap();
+    let report = public
         .solve(&SolveOptions {
             max_relative_gap: Some(1e-5),
             ..Default::default()
         })
         .unwrap();
     let bound = report.bound.expect("a finite bound");
-    let problem = &session.problem;
-    let schedule = &report.schedule.expect("a verified schedule");
+    let problem = &public.problem;
+    let schedule = &report.schedule;
     // An expired allowance must not discard a prior same-grid bound.
     let expired = Deadline::after(Instant::now(), 0.);
     let interrupted = problem
@@ -808,67 +799,42 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
 }
 
 #[test]
-fn time_limit_before_a_finite_bound_keeps_a_verified_schedule() {
-    use super::solve::Found;
+fn a_verified_schedule_is_a_solution_whatever_became_of_the_bound() {
+    use super::solve::{Found, Trace};
+    use std::time::Instant;
     let case = reservoir_case();
-    let mut session = SchedulingProblem::new(&case).unwrap();
-    let schedule = session
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .expect("verified schedule");
-
-    // Verified schedule with no time left for the first bound is kept without a bound.
-    let compared = session
-        .problem
-        .compare(
-            Found {
-                schedule: Some(schedule.clone()),
-                relaxation: Err(Error::TimeLimit),
-            },
-            BoundScope::Case,
-            true,
-        )
-        .unwrap();
-    let result = compared.schedule.expect("a verified schedule");
-    assert_eq!(result.objective, schedule.objective);
-    assert!(compared.bound.is_none());
-    assert!(compared.upper_bound.is_none());
-
-    // Without a verified schedule, a time limit stays an error.
+    let problem = Problem::new(&case).unwrap();
+    let options = SolveOptions::default();
+    let schedule = problem.solve(&options).unwrap().schedule;
+    let conclude = |schedule: Option<&crate::VerifiedSchedule>, error| {
+        let found = Found {
+            schedule: schedule.cloned(),
+            relaxation: Err(error),
+        };
+        let trace = Trace::new(Instant::now(), None);
+        problem.problem.conclude_search(Ok(found), &options, trace)
+    };
+    for error in [Error::TimeLimit, Error::Solver("failed".into())] {
+        let reason = error.to_string();
+        let solution = conclude(Some(&schedule), error).unwrap();
+        assert_eq!(solution.schedule.objective, schedule.objective);
+        assert!(solution.bound.is_none());
+        assert_eq!(solution.log.bound_failure, Some(reason));
+    }
+    // Without a schedule, the relaxation tells what the search has shown.
     assert!(matches!(
-        session.problem.compare(
-            Found {
-                schedule: None,
-                relaxation: Err(Error::TimeLimit),
-            },
-            BoundScope::Case,
-            true,
-        ),
-        Err(Error::TimeLimit)
-    ));
-
-    // Solver failures and infeasibility stay errors when a bound was requested.
-    assert!(matches!(
-        session.problem.compare(
-            Found {
-                schedule: Some(schedule),
-                relaxation: Err(Error::Solver("failed".into())),
-            },
-            BoundScope::Case,
-            true,
-        ),
-        Err(Error::Solver(_))
+        conclude(None, Error::TimeLimit),
+        Err(SolveError::NoSolution(search)) if search.out_of_time
     ));
     assert!(matches!(
-        session.problem.compare(
-            Found {
-                schedule: None,
-                relaxation: Err(Error::Infeasible("none".into())),
-            },
-            BoundScope::Case,
-            true,
-        ),
-        Err(Error::Infeasible(_))
+        conclude(None, Error::Infeasible("none".into())),
+        Err(SolveError::Infeasible { .. })
+    ));
+    assert!(matches!(
+        conclude(None, Error::Solver("failed".into())),
+        Err(SolveError::Failed {
+            cause: Error::Solver(_),
+            ..
+        })
     ));
 }

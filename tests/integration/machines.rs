@@ -111,7 +111,7 @@ fn running_excluded_units_together_is_infeasible() {
         ..Default::default()
     };
     let validate = |case: &ScheduleCase| {
-        let problem = SchedulingProblem::new(case).unwrap();
+        let problem = Problem::new(case).unwrap();
         problem.reconstruct(&both).unwrap().validation
     };
     let excluded = validate(&case);
@@ -268,12 +268,8 @@ fn minimum_power_case(table: TableCurve) -> ScheduleCase {
 fn an_electrical_efficiency_table_needs_only_the_on_state_power_range() {
     let table = TableCurve::new(vec![5., 10.], vec![0.9, 0.95]).unwrap();
     let case = minimum_power_case(table);
-    let mut problem = SchedulingProblem::new(&case).unwrap();
-    let s = problem
-        .solve(&SolveOptions::default())
-        .unwrap()
-        .schedule
-        .unwrap();
+    let problem = Problem::new(&case).unwrap();
+    let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
     // Low price: off with exactly zero power and flow. High price: full power,
     // with shaft power 10 / 0.95 MW delivered by 0.00981 q 100 m 0.9.
     assert_eq!((s.unit_power[0][0], s.unit_flow[0][0]), (0., 0.));
@@ -283,7 +279,7 @@ fn an_electrical_efficiency_table_needs_only_the_on_state_power_range() {
     assert!((s.storage[0][2] - 5e5 + 3600. * s.unit_flow[0][1]).abs() < 1e-6);
     replay_finer(&problem, &s);
     // The objective bound never evaluates the table in the off state.
-    let bounded = SchedulingProblem::new(&case)
+    let bounded = Problem::new(&case)
         .unwrap()
         .solve(&with_gap(1e-4))
         .unwrap()
@@ -295,7 +291,7 @@ fn an_electrical_efficiency_table_needs_only_the_on_state_power_range() {
 #[test]
 fn electrical_efficiency_gaps_in_the_on_state_range_are_rejected() {
     let rejected = |x: Vec<f64>, y: Vec<f64>| {
-        SchedulingProblem::new(&minimum_power_case(TableCurve::new(x, y).unwrap())).is_err()
+        Problem::new(&minimum_power_case(TableCurve::new(x, y).unwrap())).is_err()
     };
     // Starts above p_min = 5 MW.
     assert!(rejected(vec![6., 10.], vec![0.9, 0.95]));
@@ -307,14 +303,14 @@ fn electrical_efficiency_gaps_in_the_on_state_range_are_rejected() {
     // shaft 6 MW on η = 0.9 + 0.01 (P − 5) needs P = 5.1 / 0.94.
     let low = TableCurve::new(vec![2., 5., 10.], vec![0.05, 0.9, 0.95]).unwrap();
     let case = minimum_power_case(low);
-    assert!(SchedulingProblem::new(&case).is_ok());
+    assert!(Problem::new(&case).is_ok());
     let unit = &case.system.units[0];
     let p = unit.power(6. / (0.00981 * 100. * 0.9), 100.).unwrap();
     assert!((p - 5.1 / 0.94).abs() < 1e-9, "{p}");
     // A table from zero remains valid for a unit that may run at zero power.
     let mut case = minimum_power_case(TableCurve::new(vec![0., 10.], vec![0.8, 0.95]).unwrap());
     case.system.units[0].power.min = 0.;
-    assert!(SchedulingProblem::new(&case).is_ok());
+    assert!(Problem::new(&case).is_ok());
 }
 
 /// The fixed-speed pump fixture above, with a motor efficiency table over
@@ -358,12 +354,8 @@ fn a_pump_motor_table_sets_electrical_input_without_changing_the_water() {
         TableCurve::new(vec![0., 10., 25.], vec![0.80, 0.88, 0.93]).unwrap(),
     ] {
         let case = motor_curve_case(motor.clone());
-        let mut problem = SchedulingProblem::new(&case).unwrap();
-        let s = problem
-            .solve(&SolveOptions::default())
-            .unwrap()
-            .schedule
-            .unwrap();
+        let problem = Problem::new(&case).unwrap();
+        let s = problem.solve(&SolveOptions::default()).unwrap().schedule;
         let mut upper = 10e6;
         let mut lower = 10e6;
         for t in 0..3 {
@@ -418,17 +410,17 @@ fn a_pump_motor_table_sets_electrical_input_without_changing_the_water() {
 fn pump_motor_tables_are_validated_and_work_with_generation_exclusion() {
     // P η(P) falls near full input: a + 2bP < 0 at 20 MW.
     let falling = TableCurve::new(vec![1., 20.], vec![0.9, 0.01]).unwrap();
-    assert!(SchedulingProblem::new(&motor_curve_case(falling)).is_err());
+    assert!(Problem::new(&motor_curve_case(falling)).is_err());
     let table = TableCurve::new(vec![1., 20.], vec![0.9, 0.96]).unwrap();
     let mut case = motor_curve_case(table.clone());
     case.system.units[0].electrical_efficiency = 1.05.into();
     assert!(rejected(&case));
     // A table starting above p_min leaves part of the on-state range uncovered.
     let short = TableCurve::new(vec![2., 20.], vec![0.9, 0.96]).unwrap();
-    assert!(SchedulingProblem::new(&motor_curve_case(short)).is_err());
+    assert!(Problem::new(&motor_curve_case(short)).is_err());
     // A negative intercept is fine for a motor: P η(P) rises when a + 2bP > 0.
     let steep = TableCurve::new(vec![1., 20.], vec![0.02, 0.97]).unwrap();
-    assert!(SchedulingProblem::new(&motor_curve_case(steep)).is_ok());
+    assert!(Problem::new(&motor_curve_case(steep)).is_ok());
 
     // Reversible pumped storage with a motor table on the pump.
     let mut case = pumped_case();

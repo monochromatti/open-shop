@@ -62,21 +62,19 @@ pub fn solve(case: &ScheduleCase) -> VerifiedSchedule {
 
 /// What the solver returns, if a verified schedule was found.
 pub fn try_solve(case: &ScheduleCase) -> Result<VerifiedSchedule, Error> {
-    SchedulingProblem::new(case)?
-        .solve(&SolveOptions::default())?
-        .schedule
-        .ok_or_else(|| Error::NoSolution("no verified schedule".into()))
+    let solution = Problem::new(case)?.solve(&SolveOptions::default())?;
+    Ok(solution.schedule)
 }
 
 /// The physical response of the case to prescribed controls.
 pub fn reconstruct(case: &ScheduleCase, controls: &Controls) -> Schedule {
-    let problem = SchedulingProblem::new(case).unwrap();
+    let problem = Problem::new(case).unwrap();
     problem.reconstruct(controls).unwrap()
 }
 
 /// Replay a schedule on finer time steps, where it has to stay feasible and
 /// change by less than the default accuracy.
-pub fn replay_finer(problem: &SchedulingProblem<'_>, schedule: &Schedule) -> Schedule {
+pub fn replay_finer(problem: &Problem<'_>, schedule: &Schedule) -> Schedule {
     let (fine, error) = problem
         .validate_replay(schedule, &TimeAccuracy::default())
         .unwrap();
@@ -87,7 +85,7 @@ pub fn replay_finer(problem: &SchedulingProblem<'_>, schedule: &Schedule) -> Sch
 
 /// Whether the case is refused before any optimization.
 pub fn rejected(case: &ScheduleCase) -> bool {
-    matches!(SchedulingProblem::new(case), Err(Error::Input(_)))
+    matches!(Problem::new(case), Err(Error::Input(_)))
 }
 
 /// Give a reservoir one inflow (m³/s) for each operating interval.
@@ -170,9 +168,9 @@ pub struct ReachedSchedule {
 pub trait Reached {
     fn reached(self, gap: f64) -> ReachedSchedule;
 }
-impl Reached for SolveReport {
+impl Reached for Solution {
     fn reached(self, gap: f64) -> ReachedSchedule {
-        let schedule = self.schedule.expect("a verified schedule");
+        let schedule = self.schedule;
         let bound = self.bound.expect("a finite bound");
         assert!(bound.relative_gap <= gap, "{bound:?}");
         ReachedSchedule { schedule, bound }

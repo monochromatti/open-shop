@@ -121,6 +121,14 @@ hours, every on/off plan was also dispatched on its own. All gave a schedule and
 no plan earned more than the bound. Within two seconds one case missed the best
 plan by 2.5%.
 
+**Infeasible after a start.** The seven-day synthetic case
+`small-forebay-distributed` loses its first generating unit for the second half
+of the week. From scratch it is proven infeasible in 0.15 s. From the earlier
+schedule the search used all of 6 s in two of two runs without that proof. The
+start drains the forebay soon after the outage begins, and its simulated head and
+power then grow without meaning. Nobody has looked into why the start hides the
+proof.
+
 ## Time
 
 The first verified schedule of Tokke–Vinje takes about 12 seconds over seven
