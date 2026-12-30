@@ -89,7 +89,7 @@ impl<'m> Gates<'m> {
         let mut open_rows = Vec::new();
         for (e, intervals) in operating.tunnels.iter().enumerate() {
             let tunnel = &case.system.tunnels[e];
-            let ends = &topology.tunnels[e];
+            let prepared = &topology.tunnels[e];
             let mut positions = Vec::new();
             let mut branches = Vec::new();
             let mut open_row = Vec::new();
@@ -148,7 +148,7 @@ impl<'m> Gates<'m> {
                             discharge.into()
                         };
                         let discharge_range = |capacity| {
-                            let [a, b] = ends.ends(|n| domains[t][n]);
+                            let [a, b] = prepared.ends(|n| domains[t][n]);
                             problem.tunnel_flow_range(e, gate, a, b, capacity)
                         };
                         let range = discharge_range(rated);

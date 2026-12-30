@@ -367,11 +367,11 @@ impl<'m> Master<'m> {
         );
         let nt = mesh.dt.len();
         for (e, intervals) in operating.tunnels.iter().enumerate() {
-            let ends = &topology.tunnels[e];
+            let prepared = &topology.tunnels[e];
             for t in 0..nt {
                 let j = mesh.interval[t];
                 let interval = &intervals[j];
-                let [source, target] = ends.ends(|n| problem.node_head_bounds(n, j));
+                let [source, target] = prepared.ends(|n| problem.node_head_bounds(n, j));
                 let bounds = problem.tunnel_flows(e, j, source, target, interval.flows());
                 columns.push((tunnel[[e, t]] * flow_scale).into());
                 column_bounds.push(bounds);

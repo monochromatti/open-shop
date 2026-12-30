@@ -12,6 +12,7 @@ from watercourses import CASES  # noqa: E402
 class Outcomes(unittest.TestCase):
     def test_schedule_runs(self):
         self.assertEqual(classify({}), "expired_unverified")
+
         def run(replay_feasible, error):
             replay = {
                 "validation": {"feasible": replay_feasible},

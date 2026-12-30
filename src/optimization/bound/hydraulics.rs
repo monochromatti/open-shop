@@ -280,7 +280,7 @@ impl<'m> Network<'_, 'm> {
         let next_continuous = std::cell::Cell::new(0);
         let mut cost = self.zero;
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
-            let ends = &problem.data.topology.tunnels[e];
+            let prepared = &problem.data.topology.tunnels[e];
             let tunnel = &case.system.tunnels[e];
             let mut previous = tunnel.previous_opening().map(|b| self.zero + b);
             let price = tunnel.movement_cost();
@@ -293,7 +293,7 @@ impl<'m> Network<'_, 'm> {
                 let k = next_continuous.replace(next_continuous.get() + 1);
                 let (b, r) = (gate_b[[k]], gate_r[[k]]);
                 model.set_bounds(b, gate.range.min, gate.range.max)?;
-                let LossLaw::Resistance(loss_factor) = ends.loss else {
+                let LossLaw::Resistance(loss_factor) = prepared.loss else {
                     // Its opening stays free within the range.
                     model.fix(r, gate.resistance)?;
                     return Ok((b.into(), self.zero + gate.resistance));
@@ -334,7 +334,7 @@ impl<'m> Network<'_, 'm> {
                     cost = cost + (opening - previous).abs() * price;
                 }
                 previous = Some(opening);
-                if ends.falls() {
+                if prepared.falls() {
                     continue;
                 }
                 let scale = interval.capacity.max(1.);
@@ -342,9 +342,9 @@ impl<'m> Network<'_, 'm> {
                     let q = self.tunnel[e][t] / scale;
                     constraint!(model, q <= open * (interval.capacity / scale));
                     constraint!(model, -q <= open * (interval.capacity / scale));
-                    if ends.passage().is_some() {
+                    if prepared.passage().is_some() {
                         let cube = q.square() * q.abs() * resistance;
-                        let [a, b] = ends.ends(|n| head[n][t]);
+                        let [a, b] = prepared.ends(|n| head[n][t]);
                         let drop = (a - b) / self.head_unit;
                         constraint!(
                             model,
@@ -352,7 +352,7 @@ impl<'m> Network<'_, 'm> {
                         );
                         continue;
                     }
-                    let [a, b] = ends.ends(|n| head[n][t]);
+                    let [a, b] = prepared.ends(|n| head[n][t]);
                     let drop = (a - b) / self.head_unit;
                     let signed_square = q * q.abs();
                     equation(
@@ -362,7 +362,7 @@ impl<'m> Network<'_, 'm> {
                     );
                 }
             }
-            if let Some(passage) = ends.fall() {
+            if let Some(passage) = prepared.fall() {
                 self.constrain_fall(problem, model, e, passage, head, &positions);
             }
         }

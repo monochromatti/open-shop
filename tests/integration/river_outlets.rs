@@ -181,6 +181,17 @@ fn a_sluice_gate_opens_as_far_as_the_required_release_needs() {
     assert!(upper >= s.objective - 1e-6 && upper - s.objective < 0.05);
 }
 #[test]
+fn an_outlet_into_a_river_cannot_return_water() {
+    let mut c = outlet_case(
+        vec![reservoir("Lake", 105., 1e6, 0.)],
+        outlet("Lake", "Sea", crest(100.)),
+    );
+    let back = Limit::new("Return", Quantity::flow("Outlet")).max(-1.);
+    c.limits.push(back.window(Window::Intervals));
+    let error = SchedulingProblem::new(&c).err().unwrap().to_string();
+    assert!(error.contains("no possible value"), "{error}");
+}
+#[test]
 fn outlets_that_cannot_describe_the_release_are_rejected() {
     let lakes = || vec![reservoir("Lake", 105., 1e6, 0.)];
     let rejected = |r: (Tunnel, River)| SchedulingProblem::new(&outlet_case(lakes(), r)).is_err();
