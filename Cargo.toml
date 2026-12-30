@@ -3,7 +3,7 @@ members = ["python"]
 
 [package]
 name = "straum"
-description = "Nonlinear hydropower scheduling on connected watercourses"
+description = "Fast hydropower scheduling with nonlinear hydraulics"
 version = "0.9.0"
 edition = "2024"
 rust-version = "1.98"

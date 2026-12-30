@@ -1,6 +1,6 @@
 # Straum
 
-Straum is a Rust library for scheduling hydropower on connected watercourses.
+Straum is a Rust library for fast hydropower scheduling with nonlinear hydraulics.
 Given electricity prices, inflows, and operating limits, it chooses when units
 run, how much water to release, and where to set gates. The objective includes
 the value of generation and the water left at the end of the horizon.
@@ -31,8 +31,7 @@ replay. The same problem can accept updated forecasts, advance through executed
 intervals, and be saved and restored with Serde. See the [Rust user guide](docs/guide.md)
 and [Describing a watercourse](docs/watercourse.md).
 
-A typed Python API is under development in `python/`. See its
-[design](docs/python-api.md).
+A typed Python API is in `python/`. See its [guide and design](docs/python-api.md).
 
 Outside Nix, building requires Rust 1.98 or newer, SCIP and libclang.
 
@@ -66,8 +65,8 @@ and [benchmark results](docs/solver-experiments.md).
 
 ## Further work
 
-See the [research backlog](TODO.md) for transport accuracy, short-budget
-reliability, and tighter objective bounds.
+See the [research backlog](TODO.md) for tighter objective bounds, short-budget
+reliability, and reserve products.
 
 [Model and methods paper](paper/paper.pdf) ·
 [Tokke–Vinje example](examples/tokke_vinje/README.md) ·

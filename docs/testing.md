@@ -42,7 +42,7 @@ The [benchmark notes](solver-experiments.md) report the first verified
 plan, return time and objective on fixed and distributed delays and Tokke–Vinje.
 
 Build the release `schedule` example from each revision and keep the two
-executables in separate directories. Run from the upgrade checkout. The output
+executables in separate directories. Run from the repository root. The output
 directory must be new. For example, after importing the Tokke–Vinje files
 described in the [import guide](../examples/tokke_vinje/README.md), run
 
