@@ -3,7 +3,7 @@
 
 #title-block[
   Short-term hydropower planning \
-  on connected watercourses
+  with nonlinear hydraulics
 ]
 #abstract-block[
   Short-term hydropower planning determines when to generate electricity,
@@ -16,9 +16,7 @@
   from the time steps needed to resolve its hydraulic effects.
   In Straum, this separation lets us refine the calculation locally
   while preserving water balance across the network. We show how a
-  schedule can violate storage limits between operating decisions and
-  why, at the onset of spill, the loss from removing water can exceed
-  the gain from adding the same amount.
+  schedule can violate storage limits between operating decisions.
 ]
 
 = Introduction

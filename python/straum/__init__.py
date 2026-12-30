@@ -1,4 +1,4 @@
-"""Hydropower scheduling on connected watercourses.
+"""Fast hydropower scheduling with nonlinear hydraulics.
 
 A watercourse is a class of what is built. A case says what is observed, expected and
 limited in some hours, and is solved:
