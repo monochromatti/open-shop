@@ -32,7 +32,7 @@ def test_a_day_follows_the_calendar_when_clocks_change() -> None:
 
 def test_a_total_reads_back_in_its_own_unit() -> None:
     daily = station.power.total(every="1d") >= 180
-    schedule = spring().limit(daily=daily).solve(time_limit="10s")
+    schedule = spring().limit(daily=daily).solve()
     seen = schedule.limits["daily"].values
     assert list(seen) == pytest.approx(list(schedule[station.power.total(every="1d")]))
     assert min(seen) >= 180 - 1e-3
@@ -80,7 +80,7 @@ def test_a_schedule_continues_as_the_core_continues_it() -> None:
         ramp=bypass.flow.rate().abs() <= 3,
         least=bypass.flow >= 2,
     )
-    first = base.solve(time_limit="1s")
+    first = base.solve(gap=0.2)
     core = json.loads(first._solution.restart_case(7.0))
     ours = lowered(base.continue_from(first, at=start + timedelta(hours=7)))
 
@@ -118,7 +118,7 @@ def test_rolling_horizon_carries_out_one_consistent_plan() -> None:
         )
         if previous is not None:
             known = known.continue_from(previous)
-        schedule = known.solve(time_limit="1s")
+        schedule = known.solve(gap=0.4)
         assert schedule.verified
         assert schedule.start == now
         out = 3600 * sum(schedule[station.flow + bypass.flow][:12])
@@ -134,7 +134,7 @@ def test_a_measurement_corrects_one_thing_at_noon() -> None:
     start = datetime(2026, 1, 1)
     noon = start + timedelta(hours=12)
     base = case(start, 24).limit(least=bypass.flow >= 2)
-    morning = base.solve(time_limit="1s")
+    morning = base.solve(gap=0.05)
     carried = base.continue_from(morning, at=noon)
     corrected = carried.observe({lake.level: 97.5})
     assert corrected.start == noon
@@ -146,7 +146,7 @@ def test_a_measurement_corrects_one_thing_at_noon() -> None:
     assert before["units"] == after["units"]
     assert before["rivers"] == after["rivers"]
     # Prices keep their times: those of the afternoon count.
-    rest = corrected.solve(time_limit="1s")
+    rest = corrected.solve()
     assert list(rest[valley.price]) == list(morning[valley.price])[12:]
     with pytest.raises(op.InputError, match="not between two intervals"):
         base.continue_from(morning, at=noon + timedelta(minutes=20))
@@ -157,7 +157,7 @@ def test_a_measurement_corrects_one_thing_at_noon() -> None:
 def tripping() -> tuple[op.Case, op.Schedule]:
     """A unit that must run for eight hours of twelve."""
     base = case(datetime(2026, 1, 1), 12).limit(on=g1.running >= [1] * 8 + [0] * 4)
-    return base, base.solve(time_limit="1s")
+    return base, base.solve()
 
 
 def test_a_trip_keeps_the_past_before_it() -> None:
@@ -182,7 +182,7 @@ def test_a_trip_keeps_the_past_before_it() -> None:
         "firm": (station.power.mean(every="12h") >= 6).or_pay(80),
         "ramp": station.power.rate().abs() <= 5,
     }
-    schedule = tripped.limit(**limits).solve(time_limit="1s")
+    schedule = tripped.limit(**limits).solve()
     assert schedule.verified
     scheduled = Course(history["power"]).total(-6, 0) + sum(schedule[station.power])
     assert schedule.limits["firm"].values[0] == pytest.approx(scheduled / 12)
@@ -197,7 +197,7 @@ def test_a_number_says_how_a_unit_is_just_now() -> None:
     assert history["power"]["times"][-2:] == [pytest.approx(-1 / 3600), 0]
     assert history["power"]["values"][-1] == 0
     # What a unit does that somebody has started is not known.
-    ten = base.drop("on").limit(off=g1.running <= [1] * 8 + [0] * 4).solve(time_limit="1s")
+    ten = base.drop("on").limit(off=g1.running <= [1] * 8 + [0] * 4).solve()
     started = base.drop("on").continue_from(ten, at=datetime(2026, 1, 1, 10))
     unit = lowered(started.observe({g1.running: 1}))["system"]["units"][0]
     assert unit["history"]["on"]["values"][-1] == 1
@@ -216,7 +216,7 @@ def test_a_trip_counts_in_a_limit_on_flow_and_arrivals() -> None:
             mean=(outlet.mean(between=(start, start + timedelta(hours=12)))) >= 1,
         )
     )
-    first = base.solve(time_limit="1s")
+    first = base.solve()
     six = base.drop("on").continue_from(first, at=start + timedelta(hours=6))
     trip = {g1.running: {start + timedelta(hours=5): 0}}
 
@@ -250,7 +250,7 @@ def test_dates_decide_where_values_belong() -> None:
 
     # A longer series is cut to the case.
     longer = known.expect({valley.price: prices(start - timedelta(hours=5), 48)})
-    assert list(longer.solve(time_limit="1s")[valley.price]) == [5.0 + h for h in range(24)]
+    assert list(longer.solve()[valley.price]) == [5.0 + h for h in range(24)]
     with pytest.raises(op.InputError, match="price: known until 2026-01-01 06:00"):
         known.expect({valley.price: prices(start, 6)}).validate()
     with pytest.raises(op.InputError, match="price: known until 2025"):
