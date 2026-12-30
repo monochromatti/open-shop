@@ -17,10 +17,7 @@ use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
 use crate::optimization::{commitment, master::Master};
 use crate::{Bounds, Controls, Error, PreparedProblem, deadline::Deadline};
 use oximo::{ScipOptions, prelude::*, solvers::Scip};
-use std::{
-    sync::atomic::AtomicBool,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// Most linear programs solved before the tree or SCIP takes over.
 const CUT_ROUNDS: usize = 30;
@@ -136,6 +133,7 @@ impl PreparedProblem<'_> {
             income_unit,
             feasible,
             gap: max_relative_gap,
+            flows_are_held: self.flows_are_held(),
         };
         cuts.add(cuts.energy.initial());
         if known.is_none()
@@ -249,6 +247,8 @@ struct Cuts<'a> {
     /// Verified objective.
     feasible: Option<f64>,
     gap: f64,
+    /// See [`PreparedProblem::flows_are_held`].
+    flows_are_held: bool,
 }
 
 impl Cuts<'_> {
@@ -381,15 +381,13 @@ impl Cuts<'_> {
             self.tighten(deadline, deadline, record)?;
             return Err(Error::TimeLimit);
         }
-        // Once no plan is possible, no dispatch can succeed either.
-        let impossible = AtomicBool::new(false);
-        std::thread::scope(|scope| {
+        let bound = std::thread::scope(|scope| {
             let mut dispatcher = Dispatcher::start(
                 scope,
                 dispatch,
                 laws,
                 columns.clone(),
-                deadline.until(&impossible),
+                deadline,
                 self.feasible,
                 self.income_unit,
             );
@@ -420,9 +418,16 @@ impl Cuts<'_> {
                 dispatcher,
                 smallest(known, upper).unwrap_or(f64::INFINITY),
                 deadline,
-                &impossible,
+                self.flows_are_held,
                 self.gap,
             )
-        })
+        })?;
+        if bound.is_finite() {
+            Ok(bound)
+        } else if deadline.remaining() < 0.01 {
+            Err(Error::TimeLimit)
+        } else {
+            Err(Error::NoSolution("the search found no upper bound".into()))
+        }
     }
 }

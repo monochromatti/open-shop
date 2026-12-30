@@ -79,7 +79,7 @@ pub enum Error {
     /// No schedule can keep every limit of the case, on its operating grid and
     /// time steps. The relaxation allows more than the case does, and still has
     /// no solution.
-    #[error("no schedule can satisfy the case: {0}")]
+    #[error("no schedule on the time steps of the case can keep every limit: {0}")]
     Infeasible(String),
     /// A search ended without a candidate that passed verification. One may
     /// still exist.

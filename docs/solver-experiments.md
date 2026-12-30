@@ -123,14 +123,23 @@ plan by 2.5%.
 
 **Infeasible after a start.** The seven-day synthetic case
 `small-forebay-distributed` loses its first generating unit for the second half
-of the week. From scratch it was proven infeasible in 0.16 s, but from the earlier
-schedule the search used all of 6 s and reported no proof. SCIP had the proof
-after 0.16 s there too. The search then waited for the dispatch of the start,
-which divides time steps until its time is up, and took the empty clock as a sign
-that nothing was proven. A proof now stops every dispatch, and the case takes
-0.17 s from the start. Dispatch may use finer time steps than the proof covers, so
-the wait could have found a schedule. It did so in none of the 12 infeasible
-searches of the test suite.
+of the week. SCIP proves it infeasible in 0.16 s. From the earlier schedule the
+search still used all of 6 s, because it waited for the dispatch of the start,
+which divides time steps until its time is up. It then took the empty clock as a
+sign that nothing was proven.
+
+Stopping every dispatch at the proof was wrong, since the proof holds on the time
+steps of the case only. A pond of 1,000 m³ cannot hold an inflow that stops within
+an hour, but an open tunnel passes it on, which one flow for the whole hour cannot
+show. In 60 random cases with such a tunnel, 10 of the 12 with a proof had a
+schedule that the dispatch of a start found. So the search now stops only if no
+flow follows the water levels, as in the outage above, which takes 0.17 s. In 138
+random cases without such a tunnel or a spillway, 44 had a proof and none had a
+schedule.
+
+From scratch, all 12 cases still end as infeasible. A trial that searched again on
+halved time steps, at most three times, found a schedule for each of 14 cases with
+a tunnel and 20 of 35 with a weir or spillway, and took 2 s for the outage.
 
 ## Time
 

@@ -315,7 +315,8 @@ class Case[T: Time = datetime]:
         Raises:
             InputError: The case or starting schedule is invalid (for example,
                 mismatched clock types or time zones, or no shared components).
-            InfeasibleError: No schedule can keep every limit.
+            InfeasibleError: No schedule on the time steps of the case can keep every
+                limit.
             NoSolutionError: No verified schedule was found. Like the other errors
                 of a search, it has the `nearest` attempt and its violations.
             GapNotReachedError: The schedule was not shown to be within the gap. It

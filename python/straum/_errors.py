@@ -74,7 +74,7 @@ class SearchError(StraumError):
 
 
 class InfeasibleError(SearchError):
-    """No schedule can keep every limit at the times when decisions can change."""
+    """No schedule on the time steps of the case can keep every limit."""
 
 
 class NoSolutionError(SearchError):

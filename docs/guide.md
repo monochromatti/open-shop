@@ -99,7 +99,7 @@ method and [model scope](model-validity.md) for assumptions and limits.
 | `SolveError` | Meaning |
 | --- | --- |
 | `Input` | The case, options or start are invalid. |
-| `Infeasible` | Proven: no schedule keeps every limit on the operating grid and time steps of the case. Relax a limit. A small pond without a spillway is a common cause: it must hold a release that arrives or stops within an interval. |
+| `Infeasible` | Proven: no schedule keeps every limit on the operating grid and time steps of the case. Relax a limit, or divide the intervals. A small pond is a common cause: on these steps it must hold a release that arrives or stops within an interval, even if a tunnel or spillway would pass it on. A search from a start also tries finer time steps, and may still find a schedule. |
 | `NoSolution` | No attempt passed verification, but a schedule may exist. Allow more time, or see what stands in the way. |
 | `Failed` | An equation or a solver library failed, as its `cause` says. |
 

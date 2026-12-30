@@ -102,6 +102,7 @@ impl Drop for Worker {
 pub(super) struct Dispatcher {
     work: Arc<Work>,
     reply: Receiver<Answer>,
+    stop: Arc<AtomicBool>,
     threads: usize,
     pending: usize,
     /// Currency per unit of the master's objective.
@@ -129,13 +130,15 @@ impl Dispatcher {
         // The same plan can appear in several parts of the tree.
         let dispatched = Arc::new(Mutex::new(BTreeSet::<DiscreteControls>::new()));
         let found = Arc::new(AtomicBool::new(known.is_some()));
+        let stop = Arc::new(AtomicBool::new(false));
         let (answer, reply) = channel();
         for _ in 0..threads {
             let (worker, dispatched) = (Worker(Arc::clone(&work)), Arc::clone(&dispatched));
             let (answer, columns) = (answer.clone(), columns.clone());
-            let found = Arc::clone(&found);
+            let (found, stop) = (Arc::clone(&found), Arc::clone(&stop));
             scope.spawn(move || {
                 let work = &worker.0;
+                let deadline = deadline.until(&stop);
                 // Dispatch a plan that is new and report its income at once.
                 let value = |c: Candidate| {
                     let new = dispatched.lock().unwrap().insert(c.plan.clone());
@@ -194,6 +197,7 @@ impl Dispatcher {
         Self {
             work,
             reply,
+            stop,
             threads,
             pending: 0,
             scale,
@@ -238,6 +242,11 @@ impl Dispatcher {
     /// Whether a plan gave a verified schedule.
     pub fn found(&self) -> bool {
         self.best.is_finite()
+    }
+
+    /// Let the dispatches end early.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 
     /// Wait for every submitted plan.

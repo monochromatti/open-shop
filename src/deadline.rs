@@ -36,6 +36,7 @@ impl<'a> Deadline<'a> {
         Self { end, ..self }
     }
 
+    /// The limit on the clock, which does not tell of an early stop.
     pub fn instant(self) -> Option<Instant> {
         self.end
     }

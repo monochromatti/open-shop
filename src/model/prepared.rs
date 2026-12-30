@@ -98,6 +98,31 @@ impl<'a> PreparedProblem<'a> {
         &self.data.case
     }
 
+    /// Whether no flow follows the water levels, so that every flow and volume is
+    /// the same on finer time steps. Tunnels that are connected must then meet
+    /// one level only: the held discharges of the units determine their flows.
+    /// Only the interval means of the levels then change, by their integration error.
+    pub fn flows_are_held(&self) -> bool {
+        let topology = &self.data.topology;
+        let groups = &self.layout.components;
+        let mut levels = vec![0; groups.groups()];
+        for reservoir in topology.nodes.reservoirs() {
+            levels[groups.group([reservoir])] += 1;
+        }
+        for tunnel in &topology.tunnels {
+            let Some(link) = tunnel.link() else {
+                return false;
+            };
+            let boundaries = topology.nodes.boundaries();
+            let met = link.ends.iter().filter(|&n| boundaries.contains(n));
+            levels[groups.group(link.ends)] += met.count();
+        }
+        let mut units = self.case().system.units.iter();
+        levels.iter().all(|&met| met <= 1)
+            && units.all(|unit| unit.pump_characteristic.is_none())
+            && !self.routing.has_projection
+    }
+
     #[cfg(test)]
     pub fn on_mesh(&self, grid: &[f64], transport_substeps: usize) -> Result<Self, Error> {
         let case = self.case();

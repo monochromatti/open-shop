@@ -145,25 +145,27 @@ impl PreparedProblem<'_> {
         {
             best = Some(plan);
         }
-        let infeasible = matches!(relaxation, Err(Error::Infeasible(_)));
+        // If a flow follows the levels, finer time steps can still allow a schedule.
+        let impossible = best.is_none()
+            && matches!(relaxation, Err(Error::Infeasible(_)))
+            && self.flows_are_held();
         let relaxation = match relaxation {
             Err(error) if best.is_none() && !error.failed_attempt() => return Err(error),
             attempted => attempted,
         };
-        let schedule = if best.is_none()
+        let schedule = if impossible {
+            None
+        } else if best.is_none()
             && let Some(controls) = self.prescribed_controls()
             && deadline.remaining() > 0.
         {
             // With every decision prescribed there is nothing to search. Dispatch
-            // solves the equations directly, whatever the relaxation concluded.
+            // solves the equations directly, on finer time steps if need be.
             let mut budget = options.clone();
             budget.time_limit = deadline.remaining();
             let result = self.dispatch(controls, None, &budget, deadline);
             self.conclude(SearchStep::Dispatch, result, trace)?
-        } else if let Some(plan) = (best.as_deref()).or(reference.as_ref().filter(|_| !infeasible))
-        {
-            // Without a verified plan, repair the start once more, unless no
-            // schedule exists.
+        } else if let Some(plan) = best.as_deref().or(reference.as_ref()) {
             // The search values plans only as accurately as it needs to compare them.
             let refined = match self.refine_final(plan, options, trace, deadline) {
                 // The log tells of it.
@@ -274,14 +276,11 @@ impl PreparedProblem<'_> {
                 // `consider` has seen each verified plan.
                 Ok(plan) if plan.is_verified() => {}
                 Ok(plan) => consider(&plan),
+                // It was cut short, since no schedule exists.
+                Err(_) if deadline.stopped() => {}
                 Err(error) => {
-                    let message = if deadline.stopped() {
-                        "stopped, since the case is infeasible".into()
-                    } else {
-                        error.to_string()
-                    };
                     let (trace, _) = &mut *shared.lock().unwrap();
-                    trace.record(SearchStep::Dispatch, Err(message));
+                    trace.record(SearchStep::Dispatch, Err(error.to_string()));
                 }
             }
             value
