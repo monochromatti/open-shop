@@ -436,6 +436,60 @@ and 13,000 at Kjela. Kjela's power is about 6% too high at 50 to 85% load, and h
 at full load. Its lake level explains only 1,500 of that. The cause is not known; a
 product of flow and head that is loose over a wide range of heads would look like this.
 
+### Why Tokke–Vinje keeps a wide gap
+
+**The schedules were poor.** Rivers here must carry a least flow. The linear program met it
+with a fraction of a unit in every hour, and the search takes its plans from there.
+Branch `claude/ecstatic-heisenberg-ijgzjr` (96a00f5) adds rows that let only whole units
+meet a least flow. We combined these rows with the planes above. Income of one cold solve
+with 60 s, next to 30 s solves with the planes alone:
+
+| Tokke–Vinje, 7 days | Planes alone | With least-flow rows |
+| --- | ---: | ---: |
+| 15 March 2024 | 1,603,617 | 1,658,817 |
+| 15 April 2020 | 83,956 | 93,992 |
+
+The new April schedule generates 21 GWh, where the old one generated 64.
+Running times differ, so the rows deserve a paired test before they are merged. Yet
+240 s instead of 45 s did not change the bounds, so time explains little there.
+
+**What remains.** Bounds with both changes, 100 s, against the better schedules:
+
+| Tokke–Vinje, 7 days | Gap, plan kept | Gap of the case |
+| --- | ---: | ---: |
+| 15 March 2024 | 2.758% | 4.341% |
+| 15 April 2020 | 0.475% | 2.277% |
+
+The gap with the plan kept comes from the hydraulics and generation alone. The rest comes
+from units that run at a fraction in the linear program.
+
+**The levels of two lakes.** To see which lake levels matter, we confined them around
+those of the schedule. This gives no valid bound, but shows what perfect knowledge of
+the levels would be worth. March 2024:
+
+| Levels confined | Gap, plan kept | Gap of the case |
+| --- | ---: | ---: |
+| None | 2.758% | 4.341% |
+| Våmarvatn within 1 m | 1.957% | 3.916% |
+| Våmarvatn within 0.3 m | 1.467% | |
+| Førsvatn within 1 m | 2.049% | 3.909% |
+| Both within 1 m | 1.338% | |
+| All lakes within 3 m | 2.145% | |
+| All lakes within 1 m | 1.050% | 3.025% |
+
+With the plan kept, about half of the gap lies in these two lakes, which feed Vinje and
+Kjela. Both can fill or empty by metres within the week, so the bound knows little about
+their level. At Førsvatn the energy of the arriving water is also credited
+at up to the highest level the lake can reach, 863 m, while it stands at 851 to 856 m.
+Gaps are relative to income, 1.66 million, but the errors follow the revenue of 5.2 million.
+
+**A false contradiction.** With Førsvatn confined the bound first rose to 32 million. A
+column whose range is below the solver's accuracy is fixed. If the other terms of a row
+are small as well, scaling the row magnified that error until the solver reported
+that no schedule exists. The bound stayed valid but useless. Such a column now widens its
+rows by its range. The unconfined bound of March stays at 2.758%. We also evaluated every
+plane whose columns are known from the schedule, about 10,000 in a run, and it violates none.
+
 ### Prices of inflow, removed
 
 A former version priced an extra cubic metre of inflow by reservoir and hour, from
