@@ -249,6 +249,13 @@ this shrank Våmarvatn's reachable level range from 677.0–687.8 m down to
 | `small-forebay`, 7 days | 15 | Case | 457,172 → 457,165 | 4.96% → 4.96% |
 | `small-forebay`, 14 days | 15 | Case | 793,926 → 793,922 | 5.58% → 5.58% |
 
+Using each unit's supply-tree root reservoir (from `supply_resistance`) and that
+lake's own minimum head rather than the intake junction's lower head bound in the
+intake energy ceiling (`energy.rs`) further lowered 15 s `small-forebay` bounds to
+456,427 (4.79%, 7 days) and 792,957 (5.46%, 14 days), and nudged 45 s Tokke–Vinje
+case bounds to 1,744,144 (8.59%, March 2024) and 12,737,457 (0.51%, 14-day
+September 2024).
+
 On two alternating cold `schedule` runs of fourteen-day Tokke–Vinje (1
 September 2024, 45 s allowance; actual return time 45.0 s in all runs),
 first-schedule time was unchanged within spread (19.41–20.24 s → 19.58–20.73 s)
@@ -322,6 +329,8 @@ Vinjevatn, Byrtevatn and Venemo.
 
 | Idea | Result |
 | --- | --- |
+| Per-step McCormick bounds on stored-energy release `(E[t] − E[t+1]) / T` from convexity of `Ψ` | Shaved only 10 (0.002%) off 7-day `small-forebay` while adding ~11,400 rows to Tokke–Vinje, regressing 15 s March 2024 from 9.12% to 9.81% |
+| Deactivate zero-dual energy and cut inequalities before `linear_scip` | Dropped up to 76,140 of 162,566 rows on Tokke–Vinje (sped up `small-forebay` SCIP by ~30%), but SCIP still did not finish the Tokke–Vinje root linear program within the remaining 5–8 s of a 45 s allowance |
 | Reserve half of `objective_bound` time for SCIP MILP (`linear_scip`) | Regressed 15 s Tokke–Vinje gaps (16.96% → 25.78% in April 2020, 9.16% → 13.25% in March 2024) because SCIP did not finish its root linear program within 4 s |
 | Start priced cut rounds (`Cuts::priced`) at `1e-3` instead of `1e-2` | Barely moved 45 s March 2024 (8.57% → 8.49%) and slightly regressed 15 s (9.16% → 9.27%) |
 | Run three rough cut rounds before volume narrowing (up to a third of remaining time) | Lowered the 45 s March 2024 bound by another 0.1–0.2%, but starved the main cut loop on a 15 s allowance (gap jumped from 9.68% to 15.70%); capping at two rounds within a fifth of the allowance kept gains at both 15 s and 45 s |

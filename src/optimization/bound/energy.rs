@@ -504,14 +504,16 @@ impl<'a, 'm> Account<'a, 'm> {
         )?;
         constraint!(model, x / s <= q * (from.range.max / s));
         constraint!(model, x / s >= q * (low / s));
+        let (resistance, root) = supply_resistance(problem, source, j);
         if source < problem.case().system.reservoirs.len() {
             product_ceiling(model, x + y, q, flow, from, s);
             product_floor(model, x + y, q, flow, from, s);
-        } else if let Some(r) = self.sole_supply(source)
-            && step.head[r].range.min >= from.range.min
+        } else if let Some(r) = (root < problem.case().system.reservoirs.len())
+            .then_some(root)
+            .or_else(|| self.sole_supply(source))
         {
-            // Without other supplies no head exceeds the lake level.
-            let low = from.range.min;
+            // No water can enter this intake at a head above its supply lake.
+            let low = step.head[r].range.min;
             constraint!(
                 model,
                 (x + y) / s <= (q * low + (step.head[r].above - low) * flow.max) / s
@@ -523,7 +525,6 @@ impl<'a, 'm> Account<'a, 'm> {
         let runs = discharge.max > 0. && discharge.min <= discharge.max;
         rows.outlet.push(lowest - self.datum[source]);
         rows.steps.push(runs.then(|| {
-            let (resistance, root) = supply_resistance(problem, source, j);
             let highest = self.domains[t][root].max - self.datum[source];
             UnitStep {
                 power: id(self.master.power[[g, t]].into()),
