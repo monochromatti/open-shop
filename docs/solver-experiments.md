@@ -98,6 +98,72 @@ The tree search does not get past its first node on week-long cases: for April
 simplex. The interior-point solver needs 2–7 seconds but cannot warm-start a
 neighbouring node.
 
+### Dividing flows, heads and volumes until the gap closes
+
+The search used to leave a complete on/off plan once dispatch had valued it, and
+the loose bound of that plan stayed in the reported gap for good. More time did
+not help: between 60 and 300 seconds the gaps of the 24-hour cases moved by
+0.003 percentage points at most.
+
+The search now keeps dividing the ranges of flows, heads and volumes below a
+complete plan, and draws the planes around each product, the turbine power, the
+friction law and the level curve again on the ranges of the node. The root also
+narrows each range to what a schedule better than the target can reach (two
+linear programs per range). Two runs each with 25 seconds and a target of
+0.01%, old and new version side by side on two cores each:
+
+| Case, 24 hours | Gap before | Gap now | Time to close (s) |
+| --- | ---: | ---: | ---: |
+| `joined-lakes` | 0.025% | 0.010% | 1 |
+| `shared-tunnel` | 0.011% | 0.010% | 5 |
+| `small-forebay` | 0.40% | 0.010% | 6–8 |
+| `mixed-valley` | 0.055% | 0.010% | 10 |
+| `adjustable-gates` | 0.75% | 0.63% | not closed |
+| Tokke–Vinje, 10 October 2022 | 0.31% | 0.16–0.28% | not closed |
+
+All that close do so at the root, so narrowing the ranges matters more there
+than the tree. What each part contributed:
+
+- Closer planes and division alone left `small-forebay` at 0.39%. Narrowing
+  brought 0.26%, and the friction and level laws closed the rest. The relaxation
+  had the same flows as the schedule, but 0.5% more power from an intake whose
+  head it overstated.
+- Dividing the law with the largest error chose badly. The error times the
+  multipliers of the law's rows in the linear program chooses better.
+- `adjustable-gates` still improves with time (0.58% after 120 seconds), but
+  slowly: two lakes feed one fork, and dozens of laws overstate 2–3% of the gap
+  each, so that no single division matters.
+- Over seven days with 60 seconds there is no clear gain, since narrowing hardly
+  shrinks a range and few nodes are reached: `small-forebay` 3.76% → 3.80%,
+  `mixed-valley` 0.113% → 0.109%, Tokke–Vinje in October 2022 0.359% → 0.355%,
+  `adjustable-gates` 2.27% → 2.37%.
+
+Known costs:
+
+- On `adjustable-gates` the search finds less income than before, 0.016% over 24
+  hours and 0.11–0.14% over seven days.
+- On the four-hour cascade of the rolling-horizon tests one solve now uses its
+  whole minute instead of one second. Laws outside the tree hold 63% of the gap
+  there, so division cannot close it. The search gives up on a complete plan at
+  once only when the divided laws explain less than a quarter of its gap. In
+  twelve cases this share was 33% or more where division helped and 15% or less
+  where it did not.
+
+- A search that proves its gap earlier also stops earlier. Two equal cases then
+  returned incomes 0.011% apart, within the default gap of 0.1%, where both used
+  to run on to the same schedule. Request a smaller gap to compare incomes.
+
+A wrong plane would also close a gap. To look for one, the target was set
+slightly below the income of a schedule already found. The bound of the tree must
+then never fall below that schedule's income on the steps of the case. It held in
+56 runs: 55 random variants of the synthetic cases over two to eight hours, and
+one day of Tokke–Vinje. Compare with the income on the steps of the case: income
+on finer steps can exceed the bound without any error.
+
+The next step would be to solve windows of about a day in this way and to join
+them by prices on the volumes between them, because one tree over a week is too
+large.
+
 ## Robustness
 
 **Settings.** Each of nine internal constants of the dispatch was multiplied

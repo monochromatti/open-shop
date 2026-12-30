@@ -2,11 +2,14 @@
 //!
 //! The tree branches on the units' on/off variables. Its relaxation is the
 //! linear master with energy conserved through the pressure networks. At
-//! every node the physics enters in three ways:
+//! every node the physics enters in four ways:
 //!
 //! ```text
 //!   prune    bound of the node ≤ best dispatched value + tolerance
-//!   cut      add the turbine and friction laws violated by its solution
+//!   cut      add the turbine and friction laws violated by its solution,
+//!            and planes around the laws over the ranges of the node
+//!   divide   split the range of a volume, flow or head whose law is
+//!            overstated the most, also below a complete plan
 //!   value    a complete plan is worth what nonlinear dispatch, reconstruction
 //!            and replay make of it, never what the relaxation estimates
 //! ```
@@ -19,9 +22,11 @@
 use super::{
     cuts::{Cut, EnergyRows, Store},
     dispatcher::Dispatcher,
+    local::{Affine, Division, divide as divide_law},
     master::CommandColumns,
     program::Program,
 };
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
 use crate::{Bounds, Error, deadline::Deadline};
 use oximo::{
@@ -44,6 +49,11 @@ use std::{
 
 /// Share of the overstated energy a tighter chord must remove to be added.
 const CHORD_GAIN: f64 = 0.2;
+/// Share of the time in which the root may narrow the ranges of flows, heads
+/// and volumes.
+const NARROWING: f64 = 0.4;
+/// Mean share by which these ranges must shrink for another round.
+const LEAST_SHRINK: f64 = 0.02;
 /// Rounds of cuts at one node before branching.
 const CUT_ROUNDS: usize = 4;
 
@@ -66,6 +76,9 @@ struct State {
     /// The node visited last and how often its relaxation was solved.
     node: usize,
     rounds: usize,
+    /// Income that the linear program must exceed, and when to stop narrowing.
+    limited: f64,
+    narrow_until: Instant,
 }
 
 impl State {
@@ -117,7 +130,7 @@ impl State {
         let part = budget / self.energy.stores.len() as f64;
         let here = solver.context.native().focus_node();
         let mut added = false;
-        for store in &self.energy.stores {
+        for (i, store) in self.energy.stores.iter().enumerate() {
             let excess = self.excess(store, &x);
             if excess <= part {
                 continue;
@@ -126,9 +139,28 @@ impl State {
             if let Some(range) = node_range(&solver.context, store.volume) {
                 let chord = store.chord(range.min, range.max);
                 if chord.excess(&x) * store.price / self.dispatcher.scale >= CHORD_GAIN * excess {
-                    add_below(&solver.context, &here, &chord)?;
+                    add_below(&solver.context, &here, &chord, &format!("s{i}_1"))?;
                     added = true;
                 }
+            }
+        }
+        let laws = self.laws(&x);
+        let total: f64 = laws.iter().map(|l| l.0).sum();
+        let column = |v: VarId| node_bounds(&solver.context, v);
+        for &(excess, law) in &laws {
+            if excess < (1e-3 * total).max(1e-2 * budget) {
+                continue;
+            }
+            let Some(plane) = self.plane(law, &x, &column) else {
+                continue;
+            };
+            if plane.excess(&x) * self.plane_worth(law, &x) >= CHORD_GAIN * excess {
+                let name = match law {
+                    Law::Product(i) => format!("p{i}_2"),
+                    _ => "unit".into(),
+                };
+                add_below(&solver.context, &here, &plane, &name)?;
+                added = true;
             }
         }
         for row in self.energy.violated(&x, budget * self.dispatcher.scale) {
@@ -148,22 +180,182 @@ impl State {
         Ok(added)
     }
 
-    /// The reservoir whose stored energy is overstated the most, with its
-    /// range of volumes, unless this matters little to a gap.
+    /// Every law beyond which a point lies, with the income that this is worth
+    /// in units of the objective.
+    fn laws(&self, x: &impl Fn(VarId) -> f64) -> Vec<(f64, Law)> {
+        let e = &self.energy;
+        let worth = |t: usize| e.price_at(t) * e.hours[t] / self.dispatcher.scale;
+        let stores = (0..e.stores.len()).map(|i| {
+            (
+                self.excess(&e.stores[i], x) * e.stores[i].gain / e.stores[i].price,
+                Law::Store(i),
+            )
+        });
+        let products = e.products.iter().enumerate();
+        let products =
+            products.map(|(i, p)| (p.excess(x) * WATER_WEIGHT * worth(p.t), Law::Product(i)));
+        let units = (0..e.units.len()).flat_map(|g| (0..e.hours.len()).map(move |t| (g, t)));
+        let units = units.filter_map(|(g, t)| {
+            let unit = e.units[g].as_ref()?;
+            Some((e.unit_excess(unit, t, x) * worth(t), Law::Unit(g, t)))
+        });
+        let drops = e.drops.iter().enumerate();
+        let drops = drops.map(|(i, d)| (d.excess(x) * WATER_WEIGHT * worth(d.t), Law::Drop(i)));
+        stores
+            .chain(products)
+            .chain(units)
+            .chain(drops)
+            .filter(|l| l.0 > 0.)
+            .collect()
+    }
+
+    /// Highest income from one unit by which a point exceeds the plane of a law.
+    fn plane_worth(&self, law: Law, x: &impl Fn(VarId) -> f64) -> f64 {
+        let e = &self.energy;
+        let worth = |t: usize| e.price_at(t) * e.hours[t] / self.dispatcher.scale;
+        match law {
+            Law::Store(_) => 0.,
+            Law::Product(i) => e.energy_scale * WATER_WEIGHT * worth(e.products[i].t),
+            Law::Drop(i) => {
+                let drop = &e.drops[i];
+                let scale = e.energy_scale / e.flow_scale;
+                scale * drop.flux(x) * WATER_WEIGHT * worth(drop.t)
+            }
+            Law::Unit(g, t) => e.units[g].as_ref().map_or(0., |u| u.power_scale * worth(t)),
+        }
+    }
+
+    /// Laws worth a division of their ranges, the one that matters most first.
+    ///
+    /// A law matters as much as the linear program would lose if its planes
+    /// met it: its overstatement times the multipliers of its rows.
     fn overstated(
         &self,
         context: &ScipContext<'_>,
-        x: impl Fn(VarId) -> f64,
+        x: &impl Fn(VarId) -> f64,
         gap: f64,
-    ) -> Option<(&Store, Bounds)> {
-        let stores = self.energy.stores.iter();
-        stores
-            .map(|store| (self.excess(store, &x), store))
-            .filter(|(excess, _)| *excess > GAP_SHARE * gap)
-            .filter_map(|(excess, store)| Some((excess, store, node_range(context, store.volume)?)))
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, store, range)| (store, range))
+        integral: bool,
+    ) -> Vec<(f64, Law)> {
+        let e = &self.energy;
+        let (products, stores) = multipliers(context, e);
+        let mut laws = self.laws(x);
+        for (worth, law) in &mut laws {
+            let priced = match *law {
+                Law::Store(i) => {
+                    let store = &e.stores[i];
+                    self.excess(store, x) * self.dispatcher.scale / store.price * stores[i]
+                }
+                Law::Product(i) => e.products[i].excess(x) * products[i] / e.energy_scale,
+                Law::Unit(..) => *worth,
+                Law::Drop(_) => 0.,
+            };
+            // A law whose rows do not bind yet may do so after a division.
+            *worth = priced + 0.1 * *worth;
+        }
+        let total: f64 = laws.iter().map(|l| l.0).sum();
+        if integral && total < EXPLAINED * gap {
+            return Vec::new();
+        }
+        // A complete plan leaves nothing else to decide.
+        let least = if integral { 1e-3 } else { 1. } * GAP_SHARE * gap;
+        laws.retain(|l| l.0 > least);
+        laws.sort_by(|a, b| b.0.total_cmp(&a.0));
+        laws
     }
+
+    /// Narrow the ranges at the root to those of schedules that earn more than
+    /// the target.
+    fn narrow(
+        &mut self,
+        solver: &mut ScipConstraintContext<'_>,
+    ) -> Result<ConshdlrResult, SolverError> {
+        if self.limited < self.target() {
+            self.limited = self.target();
+            let terms = self.cost.iter();
+            solver.add_constraint(&ScipLinearRow {
+                name: "income".into(),
+                coefficients: terms.map(|&(v, c)| (ScipVarId::Original(v), c)).collect(),
+                lower: self.limited - self.cost_offset,
+                upper: f64::INFINITY,
+                local: false,
+            })?;
+            return Ok(ConshdlrResult::ConsAdded);
+        }
+        let shrunk = narrow(&solver.context, &self.energy.ranged(), self.narrow_until)?;
+        self.rounds = 0;
+        Ok(match shrunk {
+            None => ConshdlrResult::CutOff,
+            Some(share) => {
+                if share <= LEAST_SHRINK {
+                    self.narrow_until = Instant::now();
+                }
+                ConshdlrResult::ReducedDom
+            }
+        })
+    }
+
+    /// A closer plane for a law over the ranges of the node.
+    fn plane(
+        &self,
+        law: Law,
+        x: &impl Fn(VarId) -> f64,
+        column: &impl Fn(VarId) -> Option<Bounds>,
+    ) -> Option<Cut> {
+        let e = &self.energy;
+        match law {
+            Law::Store(_) => None,
+            Law::Product(i) => e.products[i].plane(x, column, e.energy_scale),
+            Law::Drop(i) => e.drops[i].line(x, column, e.energy_scale / e.flow_scale),
+            Law::Unit(g, t) => e.unit_plane(e.units[g].as_ref()?, t, x, column, 0.),
+        }
+    }
+
+    /// The range to divide so that the planes of a law come closer.
+    fn division(
+        &self,
+        law: Law,
+        x: &impl Fn(VarId) -> f64,
+        column: &impl Fn(VarId) -> Option<Bounds>,
+    ) -> Option<Division> {
+        let e = &self.energy;
+        match law {
+            Law::Store(i) => {
+                let (column, range) = (e.stores[i].volume, column(e.stores[i].volume)?);
+                (range.max - range.min > PHYSICAL).then_some(Division { column, range })
+            }
+            Law::Product(i) => e.products[i].division(x, column),
+            Law::Drop(i) => e.drops[i].division(column),
+            Law::Unit(g, t) => {
+                let step = e.units[g].as_ref()?.steps[t].as_ref()?;
+                let flow = Affine {
+                    terms: vec![(step.flow, e.flow_scale)],
+                    constant: 0.,
+                };
+                divide_law(
+                    &flow,
+                    Bounds::new(0., step.reach.flow.max),
+                    &step.source,
+                    x,
+                    column,
+                )
+            }
+        }
+    }
+}
+
+/// A law of the energy account at one place and step.
+#[derive(Clone, Copy, Debug)]
+enum Law {
+    Store(usize),
+    Product(usize),
+    Unit(usize, usize),
+    Drop(usize),
+}
+
+/// Bounds of a column at the current node.
+fn node_bounds(context: &ScipContext<'_>, column: VarId) -> Option<Bounds> {
+    let column = context.variable(column)?.transformed()?;
+    Some(Bounds::new(column.lb_local(), column.ub_local()))
 }
 
 /// Bounds of a column at the current node, unless they coincide.
@@ -184,7 +376,13 @@ fn native_call(status: ffi::SCIP_RETCODE) -> Result<(), SolverError> {
 /// Add a row that holds in the subtree of `node` only. It is declared so to
 /// SCIP, which otherwise draws conclusions from it for the whole tree; the
 /// safe wrappers have no such declaration.
-fn add_below(context: &ScipContext<'_>, node: &Node, law: &Cut) -> Result<(), SolverError> {
+fn add_below(
+    context: &ScipContext<'_>,
+    node: &Node,
+    law: &Cut,
+    name: &str,
+) -> Result<(), SolverError> {
+    let name = std::ffi::CString::new(name).expect("a name without zeros");
     let mut columns = Vec::with_capacity(law.terms.len());
     let mut values = Vec::with_capacity(law.terms.len());
     for &(v, a) in &law.terms {
@@ -206,7 +404,7 @@ fn add_below(context: &ScipContext<'_>, node: &Node, law: &Cut) -> Result<(), So
         native_call(ffi::SCIPcreateConsLinear(
             scip,
             &raw mut row,
-            c"node law".as_ptr(),
+            name.as_ptr(),
             count,
             columns.as_mut_ptr(),
             values.as_mut_ptr(),
@@ -233,28 +431,192 @@ fn add_below(context: &ScipContext<'_>, node: &Node, law: &Cut) -> Result<(), So
     }
 }
 
-/// Divide the range of one volume, with a closer chord on each side.
+/// Income per unit of each product's scaled flux and of each stored energy
+/// that the planes of the law withhold in the linear program of the node.
+fn multipliers(context: &ScipContext<'_>, energy: &EnergyRows) -> (Vec<f64>, Vec<f64>) {
+    let mut products = vec![0.; energy.products.len()];
+    let mut stores = vec![0.; energy.stores.len()];
+    let scip = context.native().scip_ptr();
+    // SAFETY: `scip` is at a node with a solved linear program, whose rows and
+    // names it owns for the duration of this call.
+    unsafe {
+        let count = usize::try_from(ffi::SCIPgetNLPRows(scip)).unwrap_or(0);
+        for &row in std::slice::from_raw_parts(ffi::SCIPgetLPRows(scip), count) {
+            let price = ffi::SCIProwGetDualsol(row).abs();
+            if price == 0. || !price.is_finite() || price > 1e50 {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(ffi::SCIProwGetName(row)).to_bytes();
+            let list = match name.first() {
+                Some(b'p') => &mut products,
+                Some(b's') => &mut stores,
+                _ => continue,
+            };
+            let index = std::str::from_utf8(&name[1..])
+                .ok()
+                .and_then(|n| n.split('_').next()?.parse::<usize>().ok());
+            if let Some(sum) = index.and_then(|i| list.get_mut(i)) {
+                *sum += price;
+            }
+        }
+    }
+    (products, stores)
+}
+
+/// Tell SCIP the bound at which a node may be dropped, so that its reduced
+/// costs narrow the ranges of what remains.
+fn announce(context: &ScipContext<'_>, target: f64) -> Result<(), SolverError> {
+    let scip = context.native().scip_ptr();
+    // SAFETY: `scip` is being solved.
+    unsafe {
+        let cutoff = ffi::SCIPtransformObj(scip, target);
+        if cutoff < ffi::SCIPgetCutoffbound(scip) {
+            native_call(ffi::SCIPupdateCutoffbound(scip, cutoff))?;
+        }
+    }
+    Ok(())
+}
+
+/// Narrow the range of each column to its least and greatest value in the
+/// linear program of the node. Returns the mean share by which they shrink,
+/// or `None` if no point is left.
+fn narrow(
+    context: &ScipContext<'_>,
+    columns: &[VarId],
+    end: Instant,
+) -> Result<Option<f64>, SolverError> {
+    let scip = context.native().scip_ptr();
+    // Columns from all over the case come first, as a sample.
+    let sample = (columns.len() / 16).max(8);
+    let stride = columns.len().div_ceil(sample).max(1);
+    let list: Vec<_> = (0..stride)
+        .flat_map(|first| columns.iter().skip(first).step_by(stride))
+        .filter_map(|&v| Some(context.variable(v)?.transformed()?.inner()))
+        .collect();
+    let mut found: Vec<(*mut ffi::SCIP_VAR, Bounds)> = Vec::new();
+    let mut shrunk = 0.;
+    // SAFETY: `scip` is at a node with a solved linear program and owns every
+    // column. Probing is ended before anything else is changed.
+    unsafe {
+        native_call(ffi::SCIPstartProbing(scip))?;
+        native_call(ffi::SCIPnewProbingNode(scip))?;
+        let all = std::slice::from_raw_parts(
+            ffi::SCIPgetVars(scip),
+            usize::try_from(ffi::SCIPgetNVars(scip)).unwrap_or(0),
+        );
+        for &v in all {
+            if ffi::SCIPvarGetObj(v) != 0. {
+                native_call(ffi::SCIPchgVarObjProbing(scip, v, 0.))?;
+            }
+        }
+        for v in list {
+            let old = Bounds::new(ffi::SCIPvarGetLbLocal(v), ffi::SCIPvarGetUbLocal(v));
+            let width = old.max - old.min;
+            if width <= PHYSICAL {
+                continue;
+            }
+            let mut new = old;
+            for sign in [1., -1.] {
+                if Instant::now() >= end {
+                    break;
+                }
+                native_call(ffi::SCIPchgVarObjProbing(scip, v, sign))?;
+                let (mut failed, mut cutoff) = (0, 0);
+                native_call(ffi::SCIPsolveProbingLP(
+                    scip,
+                    -1,
+                    &raw mut failed,
+                    &raw mut cutoff,
+                ))?;
+                let optimal =
+                    ffi::SCIPgetLPSolstat(scip) == ffi::SCIP_LPSolStat_SCIP_LPSOLSTAT_OPTIMAL;
+                if failed == 0 && cutoff == 0 && optimal {
+                    let value = sign * ffi::SCIPgetLPObjval(scip);
+                    let pad = 1e-6 * width;
+                    if sign > 0. {
+                        new.min = new.min.max(value - pad);
+                    } else {
+                        new.max = new.max.min(value + pad);
+                    }
+                }
+            }
+            native_call(ffi::SCIPchgVarObjProbing(scip, v, 0.))?;
+            if new.min <= new.max {
+                shrunk += 1. - (new.max - new.min) / width;
+                found.push((v, new));
+            }
+            if found.len() == sample && shrunk < LEAST_SHRINK * sample as f64 {
+                break;
+            }
+        }
+        native_call(ffi::SCIPendProbing(scip))?;
+        let count = found.len().max(1) as f64;
+        for (v, new) in found {
+            let (mut empty, mut tightened) = (0, 0);
+            native_call(ffi::SCIPtightenVarLb(
+                scip,
+                v,
+                new.min,
+                1,
+                &raw mut empty,
+                &raw mut tightened,
+            ))?;
+            if empty == 0 {
+                native_call(ffi::SCIPtightenVarUb(
+                    scip,
+                    v,
+                    new.max,
+                    1,
+                    &raw mut empty,
+                    &raw mut tightened,
+                ))?;
+            }
+            if empty != 0 {
+                return Ok(None);
+            }
+        }
+        Ok(Some(shrunk / count))
+    }
+}
+
+/// Divide the range of one column. A volume gets a closer chord on each side.
 fn divide(
     context: &mut ScipContext<'_>,
-    store: &Store,
+    stores: &[Store],
+    column: VarId,
     range: Bounds,
     at: f64,
 ) -> Result<(), SolverError> {
     let margin = 0.2 * (range.max - range.min);
     let at = at.clamp(range.min + margin, range.max - margin);
-    let volume = context
-        .variable(store.volume)
+    let native_column = context
+        .variable(column)
         .and_then(|v| v.transformed())
-        .expect("the volume has a node range");
+        .expect("the column has a node range");
     for part in [Bounds::new(range.min, at), Bounds::new(at, range.max)] {
         let native = context.native_mut();
         let child = native.create_child();
-        native.set_lb_node(&child, &volume, part.min);
-        native.set_ub_node(&child, &volume, part.max);
-        add_below(context, &child, &store.chord(part.min, part.max))?;
+        native.set_lb_node(&child, &native_column, part.min);
+        native.set_ub_node(&child, &native_column, part.max);
+        for (i, store) in stores
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.volume == column)
+        {
+            add_below(
+                context,
+                &child,
+                &store.chord(part.min, part.max),
+                &format!("s{i}_1"),
+            )?;
+        }
     }
     Ok(())
 }
+
+/// Least share of a complete plan's gap that the overstated laws must explain
+/// for a division of their ranges. The rest comes from laws outside the tree.
+const EXPLAINED: f64 = 0.25;
 
 struct Physics(Rc<RefCell<State>>);
 
@@ -283,6 +645,9 @@ impl ScipConstraintHandler for Physics {
             .collect();
         let x = |v: VarId| point[v.index()];
         let bound = state.value(x);
+        if state.dispatcher.found() {
+            announce(&solver.context, state.target())?;
+        }
         if bound <= state.target() {
             return Ok(ConshdlrResult::CutOff);
         }
@@ -313,8 +678,20 @@ impl ScipConstraintHandler for Physics {
             dispatcher.complete(Box::new((program.clone(), point.clone())));
         }
         let gap = bound - state.target();
-        if let Some((store, range)) = state.overstated(&solver.context, x, gap) {
-            divide(&mut solver.context, store, range, x(store.volume))?;
+        if here.depth() == 0 && state.dispatcher.found() && Instant::now() < state.narrow_until {
+            return state.narrow(solver);
+        }
+        let laws = state.overstated(&solver.context, &x, gap, integral);
+        let column = |v: VarId| node_bounds(&solver.context, v);
+        let place = laws.iter().find_map(|l| state.division(l.1, &x, &column));
+        if let Some(Division { column, range }) = place {
+            divide(
+                &mut solver.context,
+                &state.energy.stores,
+                column,
+                range,
+                x(column),
+            )?;
             return Ok(ConshdlrResult::Branched);
         }
         if integral {
@@ -322,7 +699,7 @@ impl ScipConstraintHandler for Physics {
             // node's volumes only, so the plan stays possible elsewhere.
             state.removed = state.removed.max(bound);
             let other = state.columns.another_plan(&state.columns.plan(x));
-            add_below(&solver.context, &here, &other)?;
+            add_below(&solver.context, &here, &other, "plan")?;
             return Ok(ConshdlrResult::ConsAdded);
         }
         Ok(ConshdlrResult::Feasible)
@@ -382,6 +759,8 @@ pub(super) fn search(
         gap,
         node: 0,
         rounds: 0,
+        limited: f64::NEG_INFINITY,
+        narrow_until: Instant::now() + Duration::from_secs_f64(deadline.remaining() * NARROWING),
     };
     let scale = state.dispatcher.scale;
     if deadline.remaining() < 0.01 || upper / scale <= state.target() {
@@ -413,6 +792,7 @@ pub(super) fn search(
         .bool_param("misc/allowstrongdualreds", false)
         .bool_param("misc/allowweakdualreds", false)
         .int_param("presolving/maxrestarts", 0)
+        .bool_param("propagating/redcost/continuous", true)
         // Keep the ranges of volumes readable at every node.
         .bool_param("presolving/donotaggr", true)
         .bool_param("presolving/donotmultaggr", true)
@@ -434,6 +814,14 @@ pub(super) fn search(
         _ if matches!(result.termination, TerminationStatus::Infeasible) => f64::NEG_INFINITY,
         _ => f64::INFINITY,
     };
-    let tree = open.max(state.removed).max(state.target());
+    // The linear programs hold their rows to a tolerance, so they cannot prove
+    // a schedule optimal more closely than that.
+    let best = state.dispatcher.best;
+    let resolved = if state.dispatcher.found() {
+        best + PHYSICAL * best.abs()
+    } else {
+        best
+    };
+    let tree = open.max(state.removed).max(state.target()).max(resolved);
     Ok(tree.min(upper / scale) * scale)
 }

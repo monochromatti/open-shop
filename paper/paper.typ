@@ -1318,11 +1318,14 @@ program and proceed in one of four ways.
 + If its solution violates the friction or turbine laws, we add the tangent
   planes it violates and solve again. All these laws together may overstate
   income by a tenth of the requested gap, divided equally among them.
-+ If it overstates the energy stored at some time, we divide the range of
-  that reservoir's volume in two. On each part the linear upper bound on
-  stored energy is tighter.
++ If it overstates a law of @sec:energy, such as stored energy, a product of
+  flow and head, or turbine power, we divide the range of a volume, flow or
+  head in that law. On each part the linear bounds are closer. The law comes
+  first whose error, times the multipliers of its rows, is greatest.
 + Otherwise we branch on a fractional decision. When none is left we
-  submit the plan to nonlinear dispatch.
+  submit the plan to nonlinear dispatch, and go on dividing below it while the
+  overstated laws explain at least a quarter of the remaining gap. A plan that
+  is left earlier keeps its bound in the reported gap.
 
 Before solving the program we tighten the range of each variable from the
 rows that contain it, as in @belotti2010, and round the range of a decision
@@ -2777,6 +2780,22 @@ $Q h <= Q h_min + Q_max (h - h_min)$ for $0 <= Q <= Q_max$.
 Friction is convex in the discharge, so tangents at a trial flow $x$ give
 
 $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
+
+At a node of the search the ranges of flows, heads and volumes are shorter
+than those of the case, and we draw the planes again on them. For
+$Q in [underline(Q),overline(Q)]$ and $h in [underline(h),overline(h)]$ the
+McCormick planes miss the product by at most
+$ (overline(Q)-underline(Q)) (overline(h)-underline(h)) \/ 4, $
+and the chords and tangents of $Psi$, of the level $Z(V)$ and of the friction
+$R Q abs(Q)$ miss by an amount that falls with the square of the length. The
+error of these laws therefore vanishes as ranges are divided. Laws that are
+bounded over the whole case only, such as the head during delayed arrivals, keep
+their error, so that not every gap closes.
+
+At the root we also find the least and greatest value of each volume, flow and
+junction head in the linear program with the added row "income at least that of
+the target". A schedule outside these ranges cannot improve the best one by more
+than the requested gap.
 
 === Power limits at the ends of a step
 
