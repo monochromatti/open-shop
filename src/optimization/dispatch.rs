@@ -43,6 +43,7 @@ use super::{
     commitment, nlp,
     start::{DiscreteControls, StartingPoint},
 };
+use crate::model::PreparedTunnel;
 use crate::operation::limit_equations::LimitVariables;
 use crate::operation::limit_equations::OperatingExpressions;
 use crate::operation::limits::State;
@@ -886,12 +887,12 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 let law = &interval.positions[self.controls.gate_position[e][j]];
                 let limits = interval.flow(law);
                 let (mut lower, upper) = (limits.min / scale, limits.max / scale);
-                if let Some(passage) = tunnel.fall() {
+                if let PreparedTunnel::Fall(fall) = tunnel {
                     // The discharge rises with the level. If the highest feasible
                     // level is still dry, the slope above the crest would predict
                     // negative spill as the level falls.
-                    let highest = problem.node_head_bounds(tunnel.source, j).max;
-                    if passage.free_discharge(highest, law.range.max) == 0. {
+                    let highest = problem.node_head_bounds(fall.source, j).max;
+                    if fall.passage.free_discharge(highest, law.range.max) == 0. {
                         m.fix(tunnel_flow, 0.)?;
                         continue;
                     }
@@ -902,8 +903,8 @@ impl<'a, 'm> Formulation<'a, 'm> {
                 m.set_bounds(tunnel_flow, lower, upper)?;
                 let guess = self.start.map_or_else(
                     || {
-                        let [source, target] = tunnel.ends(|n| initial_head[n]);
-                        (tunnel.law(law.opening)).map_or(0., |law| law.discharge(source, target))
+                        (tunnel.law(law.opening))
+                            .map_or(0., |law| law.discharge(|n| initial_head[n]))
                     },
                     |p| p.tunnel_flow[e][t],
                 );
@@ -911,16 +912,14 @@ impl<'a, 'm> Formulation<'a, 'm> {
                     tunnel_flow,
                     (guess / scale).clamp(limits.min / scale, upper),
                 )?;
-                let [source, target] =
-                    tunnel.ends(|n| nlp::linear_form(m, head_at(n, mesh.grid[t])));
                 self.laws.extend(Equation::tunnel(
                     problem,
                     e,
                     law,
-                    [source?, target?],
+                    |n| nlp::linear_form(m, head_at(n, mesh.grid[t])),
                     VariableForm::variable(var_index(tunnel_flow), scale),
                     self.x.gate[e][j].map(|b| VariableForm::variable(var_index(b), 1.)),
-                ));
+                )?);
             }
         }
         Ok(())

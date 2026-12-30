@@ -20,6 +20,7 @@
 //! Each law is one method, which records its largest error in [`Validation`].
 
 use super::trajectory::{OperatingValues, any_running};
+use crate::model::PreparedTunnel;
 use crate::{
     Bounds, PreparedProblem, Schedule, ScheduleCase, Validation,
     hydraulics::machine::machine_excess,
@@ -212,12 +213,10 @@ impl Checks<'_> {
                 let q = self.schedule.tunnel_flow[e][t];
                 let head = |n: usize| self.schedule.head[n][layout.node(n).cell_at(mesh.grid[t])];
                 let law = prepared.law(opening);
-                let [source, target] = prepared.ends(head);
-                let error = (law.as_ref()).map_or(0., |law| law.residual(source, target, q));
-                if prepared.falls() {
-                    self.errors.balance(error);
-                } else {
-                    self.errors.pressure(error);
+                let error = law.as_ref().map_or(0., |law| law.residual(head, q));
+                match prepared {
+                    PreparedTunnel::Fall(_) => self.errors.balance(error),
+                    PreparedTunnel::Link(_) => self.errors.pressure(error),
                 }
                 // No water passes a closed gate.
                 let range = match law {

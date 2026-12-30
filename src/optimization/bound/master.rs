@@ -7,7 +7,9 @@ use super::{
     cuts::Cut,
     gates::{Gates, Position},
 };
+use crate::hydraulics::passage::PreparedPassage;
 use crate::hydraulics::physics::WATER_WEIGHT;
+use crate::model::PreparedTunnel;
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{
     Bounds, Controls, Error, Plant, PreparedProblem, Schedule, Tunnel, Unit,
@@ -20,6 +22,7 @@ use crate::{
     reserves::CapacityIds,
 };
 use oximo::prelude::*;
+use std::sync::Arc;
 
 impl<'m> Master<'m> {
     /// Linear limits on electrical power from the ranges of head.
@@ -97,23 +100,31 @@ impl<'m> Master<'m> {
         let mut result = Vec::new();
         for (e, steps) in gates.branches.iter().enumerate() {
             let tunnel = &problem.data.topology.tunnels[e];
-            let source = tunnel.source;
             for (j, cell) in problem.mesh.cells.iter().enumerate() {
                 for branch in &steps[cell.start] {
-                    let lake = problem
-                        .case()
-                        .system
-                        .reservoirs
-                        .get(source)
-                        .filter(|_| tunnel.falls());
-                    let ends = if let Some(lake) = lake {
-                        let storage = self.storage[[source, cell.start]].var_id().unwrap();
-                        Some(Ends::Level(storage, lake.storage, lake.level.clone()))
-                    } else {
-                        let energy = branch.loss.zip(branch.entering);
-                        energy.map(|(loss, (total, entering, datum))| {
-                            Ends::Energy(loss, total, entering, datum)
-                        })
+                    let ends = match tunnel {
+                        PreparedTunnel::Fall(fall) => {
+                            let lake = problem.case().system.reservoirs.get(fall.source);
+                            lake.map(|lake| {
+                                let storage = self.storage[[fall.source, cell.start]];
+                                Ends::Fall {
+                                    storage: storage.var_id().unwrap(),
+                                    range: lake.storage,
+                                    level: lake.level.clone(),
+                                    passage: fall.passage.clone(),
+                                }
+                            })
+                        }
+                        PreparedTunnel::Link(link) => {
+                            let energy = branch.loss.zip(branch.entering);
+                            energy.map(|(loss, (total, entering, datum))| Ends::Link {
+                                loss,
+                                total,
+                                entering,
+                                datum,
+                                law: link.loss.clone(),
+                            })
+                        }
                     };
                     let p = gates.positions[e][j][branch.position].range;
                     if let (Some(flow), Some(ends)) = (branch.flow.var_id(), ends)
@@ -125,7 +136,6 @@ impl<'m> Master<'m> {
                             position: branch.position,
                             flow,
                             ends,
-                            law: tunnel.loss.clone(),
                             range: p,
                             flow_scale: self.flow_scale,
                             energy_scale,
@@ -342,14 +352,26 @@ fn spread(branches: &[Vec<usize>]) -> Vec<usize> {
         .collect()
 }
 
-/// Where the heads at the ends of an adjustable gate are found.
+/// The law of an adjustable gate, and where the heads at its ends are found.
 #[derive(Clone)]
 enum Ends {
-    /// Lost energy flux, flow of all positions, and its energy flux at the
-    /// source above a datum.
-    Energy(VarId, VarId, VarId, f64),
+    Link {
+        /// Lost energy flux.
+        loss: VarId,
+        /// Flow of all positions.
+        total: VarId,
+        /// Energy flux of that flow at the source, above the datum.
+        entering: VarId,
+        datum: f64,
+        law: LossLaw,
+    },
     /// Storage of the reservoir from which water falls freely.
-    Level(VarId, Bounds, crate::StorageCurve),
+    Fall {
+        storage: VarId,
+        range: Bounds,
+        level: crate::StorageCurve,
+        passage: Arc<PreparedPassage>,
+    },
 }
 
 /// An adjustable tunnel gate. Its opening follows from discharge and heads.
@@ -360,7 +382,6 @@ struct Throttle {
     position: usize,
     flow: VarId,
     ends: Ends,
-    law: LossLaw,
     range: Bounds,
     flow_scale: f64,
     energy_scale: f64,
@@ -369,24 +390,34 @@ struct Throttle {
 impl Throttle {
     fn opening(&self, x: impl Fn(VarId) -> f64) -> f64 {
         let flow = x(self.flow) * self.flow_scale;
-        let (source, target) = match &self.ends {
-            &Ends::Energy(loss, total, entering, datum) => {
-                let total = x(total) * self.flow_scale;
+        match &self.ends {
+            Ends::Link {
+                loss,
+                total,
+                entering,
+                datum,
+                law,
+            } => {
+                let total = x(*total) * self.flow_scale;
                 // Without discharge any opening holds.
                 if flow.abs().min(total.abs()) < PHYSICAL * self.flow_scale {
                     return self.range.max;
                 }
                 // The energy Q (h_a − datum) enters, of which Q (h_a − h_b) is lost.
-                let source = datum + x(entering) * self.energy_scale / total;
-                (source, source - x(loss) * self.energy_scale / flow)
+                let source = datum + x(*entering) * self.energy_scale / total;
+                let target = source - x(*loss) * self.energy_scale / flow;
+                law.opening(self.range, [source, target], flow)
             }
-            Ends::Level(storage, range, level) => {
+            Ends::Fall {
+                storage,
+                range,
+                level,
+                passage,
+            } => {
                 let volume = range.min + x(*storage) * (range.max - range.min);
-                let level = level.trial_level(volume);
-                (level, level)
+                passage.fall_opening(self.range, level.trial_level(volume), flow)
             }
-        };
-        self.law.opening(self.range, source, target, flow)
+        }
     }
 }
 
@@ -604,7 +635,7 @@ fn interchangeable_units(problem: &PreparedProblem<'_>) -> Vec<Vec<Vec<usize>>> 
     let root = |g: usize| {
         let n = topology.unit_nodes[g].0;
         pipe(n)
-            .and_then(|e| topology.tunnels[e].across(n))
+            .and_then(|e| Some(topology.tunnels[e].link()?.across(n)))
             .unwrap_or(n)
     };
     let equal_pipes = |a: Option<usize>, b: Option<usize>| {

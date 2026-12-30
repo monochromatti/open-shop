@@ -65,11 +65,7 @@ impl<'m> Gates<'m> {
         domains: &[Vec<Bounds>],
     ) -> Result<Self, Error> {
         let case = problem.case();
-        let (topology, operating, mesh) = (
-            &problem.data.topology,
-            &problem.data.operating,
-            &problem.mesh,
-        );
+        let (operating, mesh) = (&problem.data.operating, &problem.mesh);
         let zero = master.zero;
         let scale = master.flow_scale;
         let binary = |used: bool| -> Option<Expr<'m>> {
@@ -89,7 +85,6 @@ impl<'m> Gates<'m> {
         let mut open_rows = Vec::new();
         for (e, intervals) in operating.tunnels.iter().enumerate() {
             let tunnel = &case.system.tunnels[e];
-            let prepared = &topology.tunnels[e];
             let mut positions = Vec::new();
             let mut branches = Vec::new();
             let mut open_row = Vec::new();
@@ -148,8 +143,7 @@ impl<'m> Gates<'m> {
                             discharge.into()
                         };
                         let discharge_range = |capacity| {
-                            let [a, b] = prepared.ends(|n| domains[t][n]);
-                            problem.tunnel_flow_range(e, gate, a, b, capacity)
+                            problem.tunnel_flow_range(e, gate, |n| domains[t][n], capacity)
                         };
                         let range = discharge_range(rated);
                         if let Some(w) = *chosen {

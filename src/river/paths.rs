@@ -85,7 +85,7 @@ pub(super) fn build(
                     }
                 }
                 for (e, tunnel) in topology.tunnels.iter().enumerate() {
-                    if tunnel.outfall == Some(i) {
+                    if tunnel.river() == Some(i) {
                         let k = columns.tunnel(e, layout.tunnel(e).cell_at(w[0]));
                         q.coefficients.insert(k, 1.);
                     }

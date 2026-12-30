@@ -38,8 +38,9 @@ impl PressureComponents {
             }
         };
         for tunnel in &topology.tunnels {
-            if let Some(b) = tunnel.target {
-                join(tunnel.source, b);
+            if let Some(link) = tunnel.link() {
+                let [a, b] = link.ends;
+                join(a, b);
             }
         }
         for (g, unit) in system.units.iter().enumerate() {
@@ -65,7 +66,7 @@ impl PressureComponents {
                 .copied()
                 .into_iter()
                 .collect();
-            for tunnel in topology.tunnels.iter().filter(|t| t.outfall == Some(i)) {
+            for tunnel in topology.tunnels.iter().filter(|t| t.river() == Some(i)) {
                 sources.extend(tunnel.nodes().find_map(|n| roots.get(n)));
             }
             for (g, &outfall) in topology.unit_outfalls.iter().enumerate() {
@@ -596,7 +597,7 @@ impl HydraulicLayout {
                         .tunnels
                         .iter()
                         .enumerate()
-                        .filter_map(|(e, t)| (t.outfall == Some(i)).then_some(tunnel_grid[e])),
+                        .filter_map(|(e, t)| (t.river() == Some(i)).then_some(tunnel_grid[e])),
                 );
                 sources.extend(upstream[i].iter().map(|&j| emission[j].unwrap()));
                 emission[i] = Some(intern(&mut grids, sources)?);

@@ -258,9 +258,8 @@ fn direct_tunnel_groups(tunnels: &[PreparedTunnel], reservoirs: usize) -> Vec<Ve
         x
     };
     for tunnel in tunnels {
-        let (a, Some(b)) = (tunnel.source, tunnel.target) else {
-            continue;
-        };
+        let Some(link) = tunnel.link() else { continue };
+        let [a, b] = link.ends;
         if a < reservoirs && b < reservoirs {
             let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
             parent[rb] = ra;
@@ -277,7 +276,7 @@ fn direct_tunnel_groups(tunnels: &[PreparedTunnel], reservoirs: usize) -> Vec<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hydraulics::passage::LossLaw;
+    use crate::{hydraulics::passage::LossLaw, model::Link};
     use oximo::prelude::*;
 
     #[test]
@@ -335,11 +334,12 @@ mod tests {
     fn direct_tunnel_groups_merges_only_directly_linked_reservoirs() {
         // Reservoirs 0, 1, 2, 3; junction 4; boundary (Sea) 5.
         // 0--1 directly linked; 2 and 3 both spill to Sea (5) and connect via junction 4.
-        let tunnels = [(0, 1), (2, 5), (3, 5), (2, 4), (3, 4)].map(|(a, b)| PreparedTunnel {
-            source: a,
-            target: Some(b),
-            outfall: None,
-            loss: LossLaw::Resistance(0.),
+        let tunnels = [(0, 1), (2, 5), (3, 5), (2, 4), (3, 4)].map(|(a, b)| {
+            PreparedTunnel::Link(Link {
+                ends: [a, b],
+                river: None,
+                loss: LossLaw::Pressurized(0.),
+            })
         });
         assert_eq!(direct_tunnel_groups(&tunnels, 4), vec![vec![0, 1]]);
     }

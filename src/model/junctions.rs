@@ -20,6 +20,7 @@
 //! its capacity `C` also gives `|H_a − H_b| ≤ R C²`.
 
 use super::{HydroSystem, ScheduleCase, Topology};
+use crate::model::PreparedTunnel;
 use crate::{
     Bounds, Error, UnitMode,
     hydraulics::passage::LossLaw,
@@ -64,14 +65,19 @@ pub(crate) fn head_ranges(
     // Least drop of the head from the first node to the second.
     let mut drops = Vec::new();
     for (tunnel, prepared) in s.tunnels.iter().zip(&topology.tunnels) {
-        let a = prepared.source;
-        if let Some(b) = prepared.target {
-            drops.extend([(a, b, 0.), (b, a, 0.)]);
-        } else if let Some(floor) = tunnel.passage.highest_floor()
-            && junctions.contains(&a)
-        {
-            // Water that falls into a river leaves above the last floor.
-            head[a].min = head[a].min.min(floor);
+        match prepared {
+            PreparedTunnel::Link(link) => {
+                let [a, b] = link.ends;
+                drops.extend([(a, b, 0.), (b, a, 0.)]);
+            }
+            PreparedTunnel::Fall(fall) => {
+                // Water that falls into a river leaves above the last floor.
+                if let Some(floor) = tunnel.passage.highest_floor()
+                    && junctions.contains(&fall.source)
+                {
+                    head[fall.source].min = head[fall.source].min.min(floor);
+                }
+            }
         }
     }
     for (u, &(a, b)) in s.units.iter().zip(&topology.unit_nodes) {
@@ -97,10 +103,13 @@ pub(crate) fn head_ranges(
     }
     for _ in junctions.clone() {
         for (tunnel, prepared) in s.tunnels.iter().zip(&topology.tunnels) {
-            let (LossLaw::Resistance(factor), None) = (&prepared.loss, &tunnel.gate) else {
+            let (Some(link), None) = (prepared.link(), &tunnel.gate) else {
                 continue;
             };
-            let [a, b] = prepared.ends(|n| n);
+            let LossLaw::Pressurized(factor) = link.loss else {
+                continue;
+            };
+            let [a, b] = link.ends;
             let loss = factor * tunnel.capacity.powi(2);
             for (n, other) in [(a, b), (b, a)] {
                 if junctions.contains(&n) {

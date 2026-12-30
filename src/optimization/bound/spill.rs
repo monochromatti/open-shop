@@ -31,6 +31,7 @@ use super::{
     hydraulics::Network,
 };
 use crate::hydraulics::passage::PreparedPassage;
+use crate::model::PreparedTunnel;
 use crate::{Bounds, PreparedProblem, StorageCurve, TableCurve, river::HeadRule};
 use oximo::prelude::*;
 
@@ -164,11 +165,13 @@ impl<'m> Network<'_, 'm> {
     pub(super) fn force_spill(&self, problem: &PreparedProblem<'_>, model: &'m Model) {
         let system = &problem.case().system;
         for (e, tunnel) in system.tunnels.iter().enumerate() {
-            let prepared = &problem.data.topology.tunnels[e];
-            let r = prepared.source;
-            let (Some(passage), true) = (prepared.fall(), r < system.reservoirs.len()) else {
+            let PreparedTunnel::Fall(fall) = &problem.data.topology.tunnels[e] else {
                 continue;
             };
+            let (r, passage) = (fall.source, &fall.passage);
+            if r >= system.reservoirs.len() {
+                continue;
+            }
             let unit = tunnel.capacity.max(1.).recip();
             let level = &system.reservoirs[r].level;
             let reachable = system.reservoirs[r].storage;

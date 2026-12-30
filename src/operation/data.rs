@@ -780,9 +780,9 @@ impl OperatingData {
                         continue;
                     }
                     // A passage has no resistance of its own.
-                    let factor = match prepared.loss {
-                        LossLaw::Resistance(factor) => factor,
-                        LossLaw::Passage(_) => 0.,
+                    let factor = match prepared.link().map(|link| &link.loss) {
+                        Some(LossLaw::Pressurized(factor)) => *factor,
+                        Some(LossLaw::MixedRegime(_)) | None => 0.,
                     };
                     let resistance = |opening: f64| match opening {
                         0. => factor,
@@ -809,11 +809,12 @@ impl OperatingData {
                 if let Some(law) = prepared.passage() {
                     // State the least resistance over all levels. Near the sill
                     // it has no greatest.
-                    let [source, target] = prepared.ends(|n| head[n]);
-                    let highest = source.max.max(target.max);
+                    let source = head[prepared.source()];
+                    let highest = prepared.nodes().map(|n| head[n].max);
+                    let highest = highest.fold(f64::NEG_INFINITY, f64::max);
                     if let Some(rated) = tunnel.passage.rated_levels()
-                        && prepared.falls()
-                        && !(rated.contains(source.min) && rated.contains(highest))
+                        && prepared.link().is_none()
+                        && !(rated.contains(source.min) && rated.contains(source.max))
                     {
                         return Err(invalid("every rating must cover the levels of the source"));
                     }
@@ -823,14 +824,14 @@ impl OperatingData {
                             position.resistance_max = f64::INFINITY;
                         }
                         // The levels at the two ends of a free fall are not linked.
-                        if position.open && !prepared.falls() {
+                        if position.open && prepared.link().is_some() {
                             position.resistance = law.law(position.opening).least_loss(highest);
                         }
                     }
                 }
                 intervals.push(TunnelInterval {
                     capacity: tunnel.capacity.min(flow.min.abs().max(flow.max.abs())),
-                    one_way: prepared.outfall.is_some(),
+                    one_way: prepared.river().is_some(),
                     positions,
                 });
             }

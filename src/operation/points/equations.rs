@@ -33,6 +33,7 @@
 //! ```
 
 use super::{OperatingPoint, OperatingPoints};
+use crate::hydraulics::passage::LossLaw;
 use crate::{
     Bounds, Error, PreparedProblem, Reservoir, StorageCurve, Unit,
     hydraulics::{
@@ -535,7 +536,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
     /// `Δh = r Q |Q|`, or the law of the passage and its gate.
     fn tunnels(&mut self, at: &Instant<'_>, head: &[Expr<'m>]) -> Result<(), Error> {
         let (p, m) = (self.problem, self.m);
-        for (e, tunnel) in p.data.topology.tunnels.iter().enumerate() {
+        for e in 0..p.data.topology.tunnels.len() {
             if !at.point.has_tunnel(p, e) {
                 continue;
             }
@@ -543,7 +544,7 @@ impl<'a, 'm> PointEquations<'a, 'm> {
             let position = &interval.positions[self.held.controls.gate_position[e][at.j]];
             let limits = interval.flow(position);
             let Some(flow) = self.x.tunnel_flow.get_at([at.k, e]) else {
-                self.tunnel_between_levels(at, e, position, limits, tunnel.ends(|n| head[n]))?;
+                self.tunnel_between_levels(at, e, position, limits, head)?;
                 continue;
             };
             let scale = p.case().system.tunnels[e].capacity.max(1.);
@@ -555,15 +556,14 @@ impl<'a, 'm> PointEquations<'a, 'm> {
                 0.,
             );
             self.bound(flow, limits, guess, scale)?;
-            let [source, target] = tunnel.ends(|n| nlp::linear_form(m, head[n]));
             self.laws.extend(Equation::tunnel(
                 p,
                 e,
                 position,
-                [source?, target?],
+                |n| nlp::linear_form(m, head[n]),
                 scaled(flow, scale),
                 self.opening(at, e)?,
-            ));
+            )?);
         }
         Ok(())
     }
@@ -582,16 +582,19 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         e: usize,
         position: &TunnelPosition,
         limits: Bounds,
-        [source, target]: [Expr<'m>; 2],
+        head: &[Expr<'m>],
     ) -> Result<(), Error> {
         let (p, m) = (self.problem, self.m);
         if !position.open {
             return Ok(());
         }
-        let tunnel = &p.data.topology.tunnels[e];
-        if tunnel.passage().is_none() && !position.continuous() {
+        if let Some(link) = p.data.topology.tunnels[e].link()
+            && let LossLaw::Pressurized(_) = link.loss
+            && !position.continuous()
+        {
             let drop = |q: f64| position.resistance * q * q.abs();
-            let difference = source - target;
+            let [source, target] = link.ends;
+            let difference = head[source] - head[target];
             if drop(limits.min).is_finite() {
                 constraint!(m, difference >= drop(limits.min));
             }
@@ -602,17 +605,16 @@ impl<'a, 'm> PointEquations<'a, 'm> {
         }
         // The residual of the law at a limit has the sign of the
         // flow in excess of it. Omit limits that no heads can reach.
-        let [from, to] = tunnel.ends(|n| p.node_head_bounds(n, at.j));
         let any = Bounds::new(f64::NEG_INFINITY, f64::INFINITY);
-        let flow = p.tunnel_flow_range(e, position, from, to, any);
+        let flow = p.tunnel_flow_range(e, position, |n| p.node_head_bounds(n, at.j), any);
         let below = (limits.max, Bounds::new(f64::NEG_INFINITY, 0.));
         let above = (limits.min, Bounds::new(0., f64::INFINITY));
         let below = (flow.max > limits.max).then_some(below);
         let above = (flow.min < limits.min).then_some(above);
         for (limit, bounds) in below.into_iter().chain(above) {
-            let heads = [nlp::linear_form(m, source)?, nlp::linear_form(m, target)?];
+            let heads = |n: usize| nlp::linear_form(m, head[n]);
             let limit = VariableForm::constant(limit);
-            let residual = Equation::tunnel(p, e, position, heads, limit, self.opening(at, e)?);
+            let residual = Equation::tunnel(p, e, position, heads, limit, self.opening(at, e)?)?;
             self.laws
                 .extend(residual.map(|law| Equation { bounds, ..law }));
         }

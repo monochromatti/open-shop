@@ -24,6 +24,7 @@
 
 use crate::hydraulics::passage::{LossLaw, PreparedPassage};
 use crate::hydraulics::physics::WATER_WEIGHT;
+use crate::model::PreparedTunnel;
 use crate::{
     Bounds, Error, TableCurve, TurbineTable, Unit, numerics::VariableForm,
     numerics::curve::Derivatives2,
@@ -327,42 +328,48 @@ impl Equation {
         problem: &crate::PreparedProblem<'_>,
         e: usize,
         position: &crate::operation::data::TunnelPosition,
-        [source, target]: [VariableForm; 2],
+        head: impl Fn(usize) -> Result<VariableForm, Error>,
         flow: VariableForm,
         opening: Option<VariableForm>,
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>, Error> {
         if !position.open {
-            return None;
+            return Ok(None);
         }
-        let tunnel = &problem.data.topology.tunnels[e];
-        Some(match &tunnel.loss {
-            LossLaw::Resistance(factor) => {
-                let mut difference = source;
-                difference.add_scaled(&target, -1.);
-                match opening {
-                    Some(b) => Self::gate_pressure(difference, flow, b, *factor),
-                    None => Self::tunnel_pressure(difference, flow, position.resistance),
-                }
-            }
-            LossLaw::Passage(passage) => {
-                let passage = Arc::clone(passage);
-                let opening = opening.unwrap_or_else(|| VariableForm::constant(position.opening));
-                if tunnel.falls() {
-                    // Q = D(H_a, b)
-                    Self {
-                        linear: flow.scaled(-1.),
-                        terms: vec![Term {
-                            function: PhysicalFunction::Outfall(passage),
-                            inputs: [source, opening, Default::default()],
-                            weight: 1.,
-                        }],
-                        bounds: Bounds::new(0., 0.),
+        let fixed = || VariableForm::constant(position.opening);
+        Ok(Some(match &problem.data.topology.tunnels[e] {
+            // Q = D(H_a, b)
+            PreparedTunnel::Fall(fall) => Self {
+                linear: flow.scaled(-1.),
+                terms: vec![Term {
+                    function: PhysicalFunction::Outfall(Arc::clone(&fall.passage)),
+                    inputs: [
+                        head(fall.source)?,
+                        opening.unwrap_or_else(fixed),
+                        Default::default(),
+                    ],
+                    weight: 1.,
+                }],
+                bounds: Bounds::new(0., 0.),
+            },
+            PreparedTunnel::Link(link) => {
+                let [source, target] = link.ends.map(head);
+                let (source, target) = (source?, target?);
+                match &link.loss {
+                    LossLaw::Pressurized(factor) => {
+                        let mut difference = source;
+                        difference.add_scaled(&target, -1.);
+                        match opening {
+                            Some(b) => Self::gate_pressure(difference, flow, b, *factor),
+                            None => Self::tunnel_pressure(difference, flow, position.resistance),
+                        }
                     }
-                } else {
-                    Self::passage_pressure(source, target, flow, opening, passage)
+                    LossLaw::MixedRegime(passage) => {
+                        let opening = opening.unwrap_or_else(fixed);
+                        Self::passage_pressure(source, target, flow, opening, Arc::clone(passage))
+                    }
                 }
             }
-        })
+        }))
     }
 
     /// `S(H_a, Q, b) = D(H_b, Q, b)` for a passage, see `hydraulics::passage`.

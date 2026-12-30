@@ -416,11 +416,10 @@ impl HydraulicStep<'_, '_> {
                 f[row] = -net / self.rows[row];
             }
         }
-        for (k, &e) in domain.tunnels.iter().enumerate() {
-            let [source, target] = topology.tunnels[e].ends(|n| w.head[n]);
+        for k in 0..domain.tunnels.len() {
             let q = x[at.tunnels + k] * self.scales[at.tunnels + k];
             f[at.tunnels + k] = if let Some(law) = &self.laws[k] {
-                law.residual(source, target, q) / self.rows[at.tunnels + k]
+                law.residual(|n| w.head[n], q) / self.rows[at.tunnels + k]
             } else {
                 q / self.rows[at.tunnels + k]
             };
@@ -578,7 +577,8 @@ fn pressure_references(
         if opening[j] == 0. {
             continue;
         }
-        let [a, b] = tunnel.ends(|n| component[n]);
+        let Some(link) = tunnel.link() else { continue };
+        let [a, b] = link.ends.map(|n| component[n]);
         for root in &mut component {
             if *root == b {
                 *root = a;
@@ -707,10 +707,9 @@ impl<'a> PressureSystems<'a> {
             for &e in &pressure.explicit_tunnels {
                 let tunnel = &topology.tunnels[e];
                 if let Some(law) = tunnel.law(controls.tunnel_opening[e][j]) {
-                    let [source, target] = tunnel.ends(|n| state.head[n]);
                     // Invert the head loss without clipping capacity or
                     // direction; operating-limit residuals test those bounds.
-                    state.tunnel_flow[e] = law.discharge(source, target);
+                    state.tunnel_flow[e] = law.discharge(|n| state.head[n]);
                 }
             }
             if domain.junctions.is_empty()
@@ -836,11 +835,10 @@ fn hydraulic_step_in_domain(
     let mut nonnegative = Vec::new();
     for (k, &e) in domain.tunnels.iter().enumerate() {
         let tunnel = &topology.tunnels[e];
-        let [source, target] = tunnel.ends(|n| head[n]);
         let scale = s.tunnels[e].capacity.max(1.);
         let q = laws[k].as_ref().map_or(0., |law| {
-            let dh = law.residual(source, target, 0.);
-            let physical = law.discharge(source, target);
+            let dh = law.residual(|n| head[n], 0.);
+            let physical = law.discharge(|n| head[n]);
             reference.map_or(physical, |v| {
                 let q = v.tunnel_flow[e];
                 if q.signum() == dh.signum() && q != 0. {
@@ -856,7 +854,7 @@ fn hydraulic_step_in_domain(
             None | Some(TunnelLaw::Fall(..)) => scale,
             Some(_) => HEAD,
         });
-        if tunnel.outfall.is_some() {
+        if tunnel.river().is_some() {
             nonnegative.push(at.tunnels + k);
         }
     }
@@ -1037,7 +1035,7 @@ impl PreparedProblem<'_> {
                 };
                 for &e in &domain.tunnels {
                     let q = state.tunnel_flow[e];
-                    d = d.max(if self.data.topology.tunnels[e].outfall.is_some() {
+                    d = d.max(if self.data.topology.tunnels[e].river().is_some() {
                         course(&fine.tunnel_flow[e], q)
                     } else {
                         let mean = columns[discharges.tunnel(e, t)];

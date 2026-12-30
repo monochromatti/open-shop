@@ -1,5 +1,6 @@
 //! Linear pressure and power envelopes shared by both stages of global search.
 
+use crate::hydraulics::passage::LossLaw;
 use crate::numerics::accuracy::EQUATION;
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve,
@@ -87,14 +88,15 @@ impl<'m> Network<'_, 'm> {
                         let tunnel = &problem.data.operating.tunnels[e][j];
                         let spec = &problem.case().system.tunnels[e];
                         // A shut gate and a free fall leave the ends unlinked.
-                        let (a, Some(b)) = (prepared.source, prepared.target) else {
+                        let Some(link) = prepared.link() else {
                             continue;
                         };
+                        let [a, b] = link.ends;
                         if tunnel.positions.iter().any(|p| !p.open) {
                             continue;
                         }
                         // A dry passage lets the lower level fall freely.
-                        if let Some(passage) = prepared.passage() {
+                        if let LossLaw::MixedRegime(passage) = &link.loss {
                             let narrowest = tunnel.positions.iter().map(|p| p.range.min);
                             let law = passage.law(narrowest.fold(1., f64::min));
                             for (from, to, sign) in [(a, b, -1.), (b, a, 1.)] {
@@ -119,14 +121,7 @@ impl<'m> Network<'_, 'm> {
                             .fold(0., f64::max);
                         let loss =
                             ((resistance * tunnel.capacity).next_up() * tunnel.capacity).next_up();
-                        let drop = Bounds::new(
-                            if prepared.outfall.is_some() {
-                                0.
-                            } else {
-                                -loss
-                            },
-                            loss,
-                        );
+                        let drop = Bounds::new(if link.river.is_some() { 0. } else { -loss }, loss);
                         for (from, to, sign) in [(a, b, -1.), (b, a, 1.)] {
                             let limit = heads[from].add_scaled(sign, drop);
                             let h = &mut heads[to];
@@ -248,21 +243,23 @@ impl<'m> Network<'_, 'm> {
         }
 
         for (e, intervals) in problem.data.operating.tunnels.iter().enumerate() {
-            let tunnel = &problem.data.topology.tunnels[e];
-            // The drop envelopes below assume submerged ends. The planes
-            // around a passage are already in the model.
-            if tunnel.passage().is_some() {
+            // The drop envelopes below assume a full tunnel. The planes around a
+            // passage are already in the model.
+            let Some(link) = problem.data.topology.tunnels[e].link() else {
                 continue;
-            }
+            };
+            let LossLaw::Pressurized(_) = link.loss else {
+                continue;
+            };
             for (t, &j) in mesh.interval.iter().enumerate() {
                 let interval = &intervals[j];
-                let [source, target] = tunnel.ends(|n| domains[t][n]);
+                let [source, target] = link.ends.map(|n| domains[t][n]);
                 let drop = Bounds::new(source.min - target.max, source.max - target.min);
                 let capacity = interval.flows();
                 let flows: Vec<_> = interval
                     .positions
                     .iter()
-                    .map(|gate| problem.tunnel_flow_range(e, gate, source, target, capacity))
+                    .map(|gate| problem.tunnel_flow_range(e, gate, |n| domains[t][n], capacity))
                     .collect();
                 // Support lines bound all allowed gate positions. At a closed
                 // gate any head drop in the physical box is allowed.
@@ -290,7 +287,7 @@ impl<'m> Network<'_, 'm> {
                         range.min = range.min.min(b.min);
                         range.max = range.max.max(b.max);
                     }
-                    let [a, b] = tunnel.ends(|n| head[n][t]);
+                    let [a, b] = link.ends.map(|n| head[n][t]);
                     let residual = (a - b - self.tunnel[e][t] * slope) / self.head_unit;
                     constraint!(model, residual >= range.min / self.head_unit);
                     constraint!(model, residual <= range.max / self.head_unit);
@@ -521,9 +518,10 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
     }
     let mut supplies = Vec::new();
     for &(e, _) in &topology.tunnel_incidence[n] {
-        let tunnel = &topology.tunnels[e];
-        let (Some(_), None, Some(far)) = (tunnel.receiver(), tunnel.passage(), tunnel.across(n))
-        else {
+        let Some(link) = topology.tunnels[e].receiving_link() else {
+            return heads[n];
+        };
+        let LossLaw::Pressurized(_) = link.loss else {
             return heads[n];
         };
         let positions = &problem.data.operating.tunnels[e][j].positions;
@@ -538,7 +536,7 @@ fn junction_heads(problem: &PreparedProblem<'_>, n: usize, j: usize, heads: &[Bo
             })
             .fold(0., f64::max);
         let capacity = problem.data.operating.tunnels[e][j].capacity;
-        supplies.push((heads[far], [least, greatest], capacity));
+        supplies.push((heads[link.across(n)], [least, greatest], capacity));
     }
     let flow = |drop: f64, resistance: f64| match drop {
         0. => 0.,
@@ -624,15 +622,14 @@ impl TunnelInflow<'_> {
         for &(e, sign) in &topology.tunnel_incidence[self.r] {
             let mut range = self.flow[problem.routing.columns.tunnel(e, self.t)];
             if let Some(level) = level {
-                let end = |n: usize| {
+                let head = |n: usize| {
                     if n == self.r {
                         Bounds::new(level, level)
                     } else {
                         self.heads[n]
                     }
                 };
-                let [source, target] = topology.tunnels[e].ends(end);
-                range = problem.tunnel_flows(e, j, source, target, range);
+                range = problem.tunnel_flows(e, j, head, range);
             }
             net = net.add_scaled(sign, range);
         }

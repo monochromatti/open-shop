@@ -17,6 +17,7 @@
 
 use crate::hydraulics::passage::{LossLaw, OutletStage, PreparedPassage};
 use crate::hydraulics::physics::WATER_WEIGHT;
+use crate::model::{Fall, PreparedTunnel};
 use crate::numerics::{LinearForm, accuracy::LINEAR};
 use crate::river::{TransferEquation, transport::ReleaseFraction};
 use crate::{
@@ -294,13 +295,14 @@ impl<'m> Network<'_, 'm> {
                 let k = next_continuous.replace(next_continuous.get() + 1);
                 let (b, r) = (gate_b[[k]], gate_r[[k]]);
                 model.set_bounds(b, gate.range.min, gate.range.max)?;
-                let LossLaw::Resistance(loss_factor) = prepared.loss else {
+                let Some(LossLaw::Pressurized(loss_factor)) = prepared.link().map(|link| &link.loss)
+                else {
                     // Its opening stays free within the range.
                     model.fix(r, gate.resistance)?;
                     return Ok((b.into(), self.zero + gate.resistance));
                 };
                 model.set_bounds(r, gate.resistance, gate.resistance_max)?;
-                equation(model, (r * b - loss_factor).into());
+                equation(model, (r * b - *loss_factor).into());
                 Ok((b.into(), r.into()))
             };
             let mut positions = Vec::new();
@@ -335,17 +337,17 @@ impl<'m> Network<'_, 'm> {
                     cost = cost + (opening - previous).abs() * price;
                 }
                 previous = Some(opening);
-                if prepared.falls() {
+                let Some(link) = prepared.link() else {
                     continue;
-                }
+                };
                 let scale = interval.capacity.max(1.);
                 for t in mesh.cells[j].clone() {
                     let q = self.tunnel[e][t] / scale;
                     constraint!(model, q <= open * (interval.capacity / scale));
                     constraint!(model, -q <= open * (interval.capacity / scale));
-                    if prepared.passage().is_some() {
+                    if link.loss.passage().is_some() {
                         let cube = q.square() * q.abs() * resistance;
-                        let [a, b] = prepared.ends(|n| head[n][t]);
+                        let [a, b] = link.ends.map(|n| head[n][t]);
                         let drop = (a - b) / self.head_unit;
                         constraint!(
                             model,
@@ -353,7 +355,7 @@ impl<'m> Network<'_, 'm> {
                         );
                         continue;
                     }
-                    let [a, b] = prepared.ends(|n| head[n][t]);
+                    let [a, b] = link.ends.map(|n| head[n][t]);
                     let drop = (a - b) / self.head_unit;
                     let signed_square = q * q.abs();
                     equation(
@@ -363,8 +365,8 @@ impl<'m> Network<'_, 'm> {
                     );
                 }
             }
-            if let Some(passage) = prepared.fall() {
-                self.constrain_fall(problem, model, e, passage, head, &positions);
+            if let PreparedTunnel::Fall(fall) = prepared {
+                self.constrain_fall(problem, model, e, fall, head, &positions);
             }
         }
         Ok(cost)
@@ -712,11 +714,11 @@ impl<'m> Network<'_, 'm> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         e: usize,
-        passage: &PreparedPassage,
+        fall: &Fall,
         head: &[Vec<Expr<'m>>],
         positions: &[Vec<(Expr<'m>, Expr<'m>)>],
     ) {
-        let source = problem.data.topology.tunnels[e].source;
+        let (source, passage) = (fall.source, &fall.passage);
         let scale = problem.case().system.tunnels[e].capacity.max(1.);
         let reachable = |j| problem.node_head_bounds(source, j);
         let widest = (0..positions.len())

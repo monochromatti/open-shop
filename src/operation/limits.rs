@@ -1084,7 +1084,7 @@ impl FlowOrPower {
                     Part::Machine(machine) => most(machine, |u| u.flow.max),
                     Part::Tunnel(e) => {
                         let capacity = system.tunnels[*e].capacity;
-                        let one_way = topology.tunnels[*e].outfall.is_some();
+                        let one_way = topology.tunnels[*e].river().is_some();
                         Bounds::new(if one_way { 0. } else { -capacity }, capacity)
                     }
                     Part::River(r) => Bounds::new(0., system.rivers[*r].capacity),
