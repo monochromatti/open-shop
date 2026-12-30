@@ -74,8 +74,7 @@ One `solve` call chooses commitments, restores hydraulic feasibility and
 refines income. One search tree covers unit states, listed gate positions and
 river operating states, and every operating interval is available for
 switching. Nonlinear dispatch and replay value complete plans in parallel, and
-a saved schedule sets the value to exceed. A plan that is the best so far is
-dispatched once more, as accurately as possible, while the search goes on. The search stops at a gap of
+a saved schedule sets the value to exceed. The search stops at a gap of
 `time_accuracy.relative_objective`, since time steps resolve income no further,
 and gives no optimality guarantee; use [objective bounds](#objective-bounds) to
 enforce one. Call `refine` only when the supplied discrete decisions must stay
@@ -238,64 +237,3 @@ downstream_value)?` converts a reference energy value to currency per m³.
 Use zero downstream value when the conversion already covers the full path.
 
 `schedule.limits` lists the cost of each [limit](watercourse.md#limits) that was exceeded.
-
-### Local inflow values
-
-To ask what an extra cubic metre would earn at a particular reservoir and
-time, analyze a solved schedule from the same case.
-
-```rust
-let values = problem.inflow_values(&schedule, &options)?;
-if let Some(prices) = values.prices() {
-    let shadow_price = prices[0][0];
-    let (loss, gain) = values.directions(0, 0)?;
-    println!("shadow price {shadow_price}, loss {loss}, gain {gain}");
-}
-```
-
-Rows follow reservoir order and columns follow the original operating
-intervals. Each entry uses currency per m³ of physical inflow spread uniformly
-across that interval. The calculation holds initial storage, the external
-terminal valuation, the hydraulic mesh and discrete decisions fixed. It uses
-the derivatives of the nonlinear dispatch at the supplied schedule. It does
-not rerun the commitment search or change the saved schedule.
-
-One sparse linear program estimates all shadow prices. At the onset of spill,
-adding water can earn nothing while losing water reduces future income.
-The single price can lie anywhere between those values. Use `directions`
-to distinguish removal from addition. It solves a linear program for each,
-and a few more where their slopes differ.
-
-A feasible plan can still have profitable changes to its continuous controls.
-The stationarity residual measures first-order improvement in scaled
-dispatch coordinates. A nearly binding limit can hide profitable movement
-if its multiplier is large. The complementarity residual sums the products of
-the multipliers and the slacks, relative to the most that the largest machine
-earns in one interval. If the first exceeds a hundred
-times `options.tolerance`, or that tolerance itself where a loss and a gain can
-differ, or if the second exceeds it, `prices()` returns `None`,
-and `directions` fails if the controls do have a profitable change. Each directional solve also checks its
-own stationarity and complementary slackness.
-
-At an interior discharge knot of a linearly interpolated turbine efficiency
-curve, the marginal output for decreasing flow can differ from that for
-increasing flow. The same holds where a reservoir crosses a knot of its level
-table, or the sill of an outlet, at the time of a step or a change in the
-filling rate of another reservoir. The two count as simultaneous when the net
-head differs so little between them that a limit binds at both.
-`directions` compares the slopes on both sides and reports the best actual
-change in each direction. A gain can then be worth more than a loss. No single
-price exists in that case, and `prices()` returns `None`.
-Discharge must lie exactly on its knot. Nearby points use their current
-segment, and other table coordinates retain their usual derivatives. Values are
-unreliable where a reservoir crosses a knot within about 10⁻⁶ hours of the end
-of the horizon or of a change in its own filling rate.
-
-A schedule whose storage or heads do not follow from its controls, or that
-exceeds a limit in replay, returns an error, and so does a failed numerical solve.
-These checks apply to the entire dispatch. They cannot establish local
-uniqueness, global optimality or accuracy across changes in commitment.
-
-Run `cargo run --release --example inflow_values -- CASE.json SCHEDULE.json`
-to print both residuals and the price matrix as JSON. A null matrix means
-the schedule failed at least one check.

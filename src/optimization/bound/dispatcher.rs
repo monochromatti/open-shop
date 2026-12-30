@@ -18,9 +18,8 @@ use std::{
     },
 };
 
-/// Dispatch of a plan. It reports the income of each verified schedule, in
-/// currency, as soon as it has one.
-pub(crate) type Dispatch<'a> = dyn Fn(&Candidate, &dyn Fn(f64)) + Sync + 'a;
+/// Value of a plan's verified schedule in currency.
+pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
 
 /// Tunnel and unit laws near the trajectory that follows from controls.
 pub(super) type Laws<'a> = dyn Fn(&Controls) -> Option<Linearization> + Sync + 'a;
@@ -137,15 +136,13 @@ impl Dispatcher {
             let found = Arc::clone(&found);
             scope.spawn(move || {
                 let work = &worker.0;
-                let report = |income: f64| {
-                    found.store(true, Ordering::Relaxed);
-                    // The receiver is gone only when the search has ended.
-                    let _ = answer.send(Answer::Income(income / scale));
-                };
-                // Dispatch a plan that is new.
+                // Dispatch a plan that is new and report its income at once.
                 let value = |c: Candidate| {
-                    if dispatched.lock().unwrap().insert(c.plan.clone()) {
-                        dispatch(&c, &report);
+                    let new = dispatched.lock().unwrap().insert(c.plan.clone());
+                    if let Some(income) = new.then(|| dispatch(&c)).flatten() {
+                        found.store(true, Ordering::Relaxed);
+                        // The receiver is gone only when the search has ended.
+                        let _ = answer.send(Answer::Income(income / scale));
                     }
                 };
                 while let Some(request) = work.take() {

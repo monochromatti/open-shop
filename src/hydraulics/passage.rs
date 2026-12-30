@@ -1483,16 +1483,12 @@ impl PreparedPassage {
     fn least_slope(&self) -> f64 {
         2. * LEAST_FLOW / self.full.sqrt()
     }
-    /// The exact `gradient` of a level needed, `T(N(H, Q, b))`, at the flow `q`,
-    /// with a loss that is linear in a small flow. In a dry passage `Q = 0`, but
-    /// all slopes of the equation vanish and would leave `Q` open.
-    pub fn determined_slopes(&self, gradient: [f64; 3], q: f64) -> [f64; 3] {
-        let sign = if q < 0. { -1. } else { 1. };
-        let loss = (sign * gradient[1]).max(self.least_slope());
-        [gradient[0], sign * loss, gradient[2]]
-    }
     /// Slopes with which an optimization takes its steps, from the exact
-    /// `gradient` at `[H, Q, b]`. The equation stays exact.
+    /// `gradient` of a level needed, `T(N(H, Q, b))`, at `[H, Q, b]`. The equation
+    /// stays exact.
+    ///
+    /// The loss is linear in a small flow. In a dry passage `Q = 0`, but all
+    /// slopes of the equation vanish and would leave `Q` open.
     ///
     /// An edge above the water has no influence and, on contact, zero slope,
     /// so a search that starts there would never lower the gate. Let the flow
@@ -1503,7 +1499,9 @@ impl PreparedPassage {
     /// This is approximate where one opening holds for several steps or its
     /// changes cost money.
     pub fn step_slopes(&self, gradient: [f64; 3], [_, q, b]: [f64; 3]) -> [f64; 3] {
-        let [level, loss, opening] = self.determined_slopes(gradient, q);
+        let [level, loss, opening] = gradient;
+        let sign = if q < 0. { -1. } else { 1. };
+        let loss = sign * (sign * loss).max(self.least_slope());
         [level, loss, opening.min(-(loss * q).abs() / b)]
     }
     /// `step_slopes` for the discharge of a free outfall, at the level and the

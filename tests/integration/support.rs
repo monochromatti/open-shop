@@ -96,30 +96,11 @@ pub fn rejected(case: &ScheduleCase) -> bool {
     matches!(SchedulingProblem::new(case), Err(Error::Input(_)))
 }
 
-/// Let the water of river `r` fall into it from its reservoir through a passage.
-pub fn let_fall(case: &mut ScheduleCase, r: usize, elements: Vec<Element>) {
-    let river = &mut case.system.rivers[r];
-    let source = std::mem::replace(&mut river.source, format!("Below {}", river.name));
-    let (name, passage) = (format!("Into {}", river.name), Passage::new(elements));
-    let tunnel = Tunnel::new(name, source, river.name.clone(), river.capacity, passage);
-    case.system.tunnels.push(tunnel);
-}
-
 /// Give a reservoir one inflow (m³/s) for each operating interval.
 pub fn set_inflow(case: &mut ScheduleCase, name: &str, rates: Vec<f64>) {
     let mut lakes = case.system.reservoirs.iter_mut();
     let lake = lakes.find(|r| r.name == name).unwrap();
     lake.inflow = Series::on_grid(&case.grid, rates);
-}
-
-/// Raise the inflow of a reservoir by `extra` m³/s in one operating interval.
-pub fn add_inflow(case: &mut ScheduleCase, name: &str, interval: usize, extra: f64) {
-    let lake = case.system.reservoirs.iter().find(|r| r.name == name);
-    let inflow = &lake.unwrap().inflow;
-    let hours = &case.grid[..case.grid.len() - 1];
-    let mut rates: Vec<_> = hours.iter().map(|&t| inflow.at(t).unwrap()).collect();
-    rates[interval] += extra;
-    set_inflow(case, name, rates);
 }
 
 /// Keep a unit running, or stopped, throughout.

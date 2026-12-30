@@ -649,7 +649,6 @@ In JSON, `passage` is a list of elements:
 `solve` chooses commitments and gate positions, and `objective_bound`
 holds for every level and opening. Expect a wider gap for a partly full passage
 than for a full one, because its flow depends more strongly on the levels.
-`inflow_values` prices water on both sides, also of a passage that is still dry.
 
 From a starting plan, `refine` improves flows and the positions of a continuous
 gate, also where the passage runs dry, fills or reverses. Fixed and listed

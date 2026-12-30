@@ -78,16 +78,6 @@ def test_a_study_adds_limits_to_a_problem(schedule: op.Schedule) -> None:
     assert schedule.objective > 0
 
 
-def test_inflow_is_worth_what_one_more_unit_earns(schedule: op.Schedule) -> None:
-    value = schedule.inflow_value(lake)
-    assert len(value) == 24
-    for hour in (0, 12):
-        inflow = [6.0 + (h == hour) for h in range(24)]
-        wetter = base.expect({lake.inflow: inflow}).continue_from(schedule).solve(time_limit="5s")
-        earned = (wetter.objective - schedule.objective) / 3600
-        assert earned == pytest.approx(value[hour], rel=1e-3)
-
-
 def test_infeasible_limits_are_an_error() -> None:
     full = base.limit(full=lake.storage.at(example.start + timedelta(hours=2)) >= 4e6)
     with pytest.raises(op.InfeasibleError):

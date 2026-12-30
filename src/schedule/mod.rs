@@ -2,8 +2,6 @@
 
 mod bounded;
 mod dispatch;
-mod inflow;
-pub use inflow::InflowValues;
 mod observe;
 pub(crate) mod refinement;
 mod state;

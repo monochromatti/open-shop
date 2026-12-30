@@ -68,7 +68,7 @@ in transit.
 Starting from the water balance in @sec:water, we derive the hydraulic
 equations, operating constraints and economic objective. @sec:solution
 describes how Straum searches over unit commitments and optimizes
-dispatch. @sec:examples examines feasibility and marginal water values.
+dispatch. @sec:examples checks feasibility on a case with a known answer.
 The appendix derives bounds on the objective of the discretized model.
 
 #pagebreak(weak: true)
@@ -378,8 +378,7 @@ side, the step solves $x = H_k + ell(Q, x)$. We require
 $abs(ell(Q, h_(i+1)) - ell(Q, h_i)) < h_(i+1) - h_i$ between measured levels, so
 there is one solution and the level needed rises with $H_k$.
 Passages enter reconstruction, replay, dispatch (@sec:passage-steps), the
-commitment search, the global bounds (@sec:passage-bounds) and the local values of
-inflow (@sec:inflow).
+commitment search and the global bounds (@sec:passage-bounds).
 
 Water on both sides requires more of a rating than a free fall. Its inverse exists
 only if $D$ rises strictly once water passes, and $G = dif D^2 \/ dif h$ states the
@@ -1273,160 +1272,6 @@ A reach can use its destination's slope on the initially binding cut
 at each price, averaged with the same weights. The first binding cut
 breaks ties. Reach inventory remains separate from reservoir volume.
 
-== Marginal value of inflow
-<sec:inflow>
-
-The terminal function values the stock left at the horizon. An additional
-cubic metre arriving today may also raise the head, displace a later
-release or spill before it can be used. We estimate this local change in
-income from the multipliers of the linearized dispatch, following the
-sensitivity interpretation of dual variables~@boyd[§ 5.6].
-
-Hold the discrete controls, hydraulic mesh and terminal valuation data fixed.
-We evaluate the water balance at the replayed storage volumes. Projecting
-a volume onto its bound first would change the implied net flow by the
-volume correction divided by the hydraulic step length.
-For each reservoir and operating interval introduce a rate perturbation $u$
-held at zero in the dispatch, repeated on each hydraulic substep. Let $f$
-denote the minimized negative income in units of $m$ from @eq:units-of-dispatch, with direct linear
-inflow income excluded. At the supplied feasible point let $A$ collect the
-equality gradients, including the rows fixing $u$, and let $G$ collect
-outward gradients of binding inequalities and variable bounds.
-
-A power limit can bind between hydraulic vertices. For example, a
-falling downstream level may expose the sill of the outlet. If the upstream
-level is also falling, net head can reach its maximum at that instant.
-An inflow perturbation moves the maximum in time. Following the
-event-time sensitivity argument of @hiskens-pai, let $C(tau) = K$
-locate a strict crossing on a storage chord of nonzero slope. Write
-$delta$ for a variation at fixed time. The changes in crossing time and
-in the volume observed at reservoir $r$ are
-$
-  d tau = - (delta C(tau)) / (dot(C)(tau)), quad
-  d V_r = delta V_r(tau) + dot(V)_r(tau) d tau.
-$
-A strict crossing requires admissible volumes on both sides of $K$.
-Roundoff alone can make a full or empty reservoir appear to cross a
-bound. In that case we retain the pressure observation at its replay
-time and assign no event-time derivative.
-Pricing uses the sampled chord to locate the same event as replay.
-The second equation uses the instantaneous arrival rate from river
-routing. These derivatives describe a crossing while the order of the
-events in its own pressure system is unchanged. They do not cover
-tangencies or changes in that order. The end of the horizon counts as such an event.
-
-With dispersed arrivals, the volume of a reservoir can turn within a hydraulic
-step, more than once, and limits can bind at each peak and trough. These instants
-move as well, but the level does not change at them, so their motion has no
-first-order effect. We observe the limits at the instants of the supplied schedule.
-They are the ones at which replay judges it.
-
-An interior discharge knot in a linear efficiency table needs two
-slopes. Let $a_-$ and $a_+$ denote the slopes from the left and right,
-interpolated in head as in @eq:headwiseefficiency. The contribution from
-a change $d_q$ in discharge is
-$
-  a_+ d_q + (a_- - a_+) min(d_q, 0).
-$ <eq:onesided>
-A crossing can also coincide with an event of another pressure system. Two
-quantities then have different slopes for a loss and a gain. First, the rate
-$dot(V)_r$ may change at $tau$. An earlier crossing sees the rate before it,
-and a later one the rate after it. A gain in $C$ makes a rising crossing earlier
-and a falling one later. With $dot(V)_r^+$ and $dot(V)_r^-$ the rates that a gain
-and a loss see,
-$
-  d V_r = delta V_r - dot(V)_r^+ / dot(C) delta C
-    + (dot(V)_r^+ - dot(V)_r^-) / dot(C) min(delta C, 0).
-$
-Second, a limit is also observed at
-the time of the other event, which does not move. The crossing reservoir is
-then at its knot, and its level has the slope of either side. The same holds
-for an outlet whose sill it reaches: below the sill the level behind the
-machines does not follow the water outside.
-Events need not coincide exactly. We treat a limit as binding when its slack is
-below the dispatch tolerance $epsilon$. If the net head $h$ of a machine
-differs by less than
-$
-  epsilon max(w_h, w_q h \/ q)
-$
-between the two events, where $w_h$ and $w_q$ are the ranges of its head and
-discharge, a limit on its power or head binds at both. The events then count as
-simultaneous. The values describe changes in inflow large enough to move one
-event past the other.
-
-All hydraulic cells sharing a discharge decision must take the same
-side of the knot. Let $d_s$ be the change that selects the side: $d_q$ for a
-decision, $delta C$ at a crossing, or $d V_r$ of a reservoir at its knot where
-the instant moves with another crossing. We introduce one variable $w$ for each $d_s$, substitute it for
-$min(d_s,0)$ throughout, and impose $w<=0$ and $w<=d_s$. This relaxation contains every physical first-order direction.
-It uses two linear inequalities per knot regardless of how many cells
-share the decision.
-
-With these extra columns and rows included when needed, linear programming
-duality gives the largest improvement in the resulting unit box,
-$
-  - min_(A d = 0, G d <= 0, norm(d)_infinity <= 1)
-    nabla f^top d
-  = min_(y in RR^m, z >= 0) norm(nabla f + A^top y + G^top z)_1 ,
-$
-where $m$ counts equalities. The right side measures stationarity in
-scaled dispatch coordinates. We eliminate dependent variables as in
-the dispatch solve, keeping the unit bounds on every original component
-of $d$. For example, if $d_2 = 100 d_1$, eliminating $d_2$ leaves
-$abs(d_1) <= 0.01$. Dropping that bound would overstate the available
-improvement by a factor of 100 for an objective proportional to $d_1$.
-We evaluate the residual after recovering the multipliers of the eliminated
-equations.
-With one-sided slopes it bounds first-order improvement from above, since
-$abs(min(d_s,0)) <= abs(d_s)$ and every physical direction in the box
-remains admissible.
-
-A nearly binding limit with slack $s_j$
-can carry a large multiplier. In the stationarity check we include each
-active inequality's nonnegative feasibility slack on the right-hand side so
-the dual linear program minimizes stationarity plus complementarity instead of
-splitting multipliers across strictly inactive parallel rows. We withhold
-prices if this residual exceeds a hundred times the dispatch tolerance, or that
-tolerance itself where there are one-sided slopes, or if the
-complementarity error $sum_j z_j max(s_j, 0)$ at the supplied point exceeds that
-tolerance. A limit exceeded by what replay accepts has no slack to gain from.
-This also withholds prices where
-a gain is worth more than a loss, since no single price then exists.
-
-The dispatch can stop further than $epsilon$ from a limit whose multiplier is so
-small that little income is at stake. If the limits within $epsilon$ leave too large
-a residual, and there are no one-sided slopes, we solve the linear program again with
-those within $10^(-4)$. Of these, a limit binds if $z_j > s_j$. We drop the others
-before computing the values of a loss and a gain.
-
-For a rate held over $Delta_t$ hours, the multiplier $y_u$ of its fixing
-equation gives the price per cubic metre
-$ v_i / 10^6 + (m y_u) / (3600 Delta_t). $
-The first term restores direct income from @eq:objective and vanishes
-for reservoirs valued by cuts. The second converts income per unit rate
-to currency per cubic metre.
-
-At a kink, multipliers can be nonunique. Removing the unit box and
-setting the rate equation's right side to $+1$ and $-1$ in turn yields
-the lower and upper supporting prices. Without the box, a direction that
-gains the least residual $r = nabla f + A^top y + G^top z$ could be followed
-forever. We therefore use $nabla f - r$, for which the multipliers $y$ and $z$ are
-exact. This changes the derivatives by $r$, whose absolute sum is the residual.
-For each direction we check
-stationarity and complementary slackness.
-
-With one-sided slopes the linear program only bounds the value from above, since
-$w$ may lie below $min(d_s,0)$. The actual directions form a union of cones, one
-for each choice of $w=0$ or $w=d_s$ for every $s$. We compare them by branch and
-bound. First we solve with every $w$ on the side of the relaxed direction, which
-usually attains the bound. Otherwise we fix the side with the largest
-$min(d_s,0)-w$ in both ways and repeat. Where the relaxed residual is too large,
-the same search in the unit box, without a change in inflow, decides whether the
-dispatch is stationary.
-Under local regularity
-these prices estimate the gain from addition and loss from removal at
-fixed commitment. Neither enters search pruning.
-
 = Solving the model and checking a schedule
 <sec:solution>
 
@@ -2012,8 +1857,7 @@ approximately.
 _A dry passage._ All slopes of @eq:passage-residual vanish at $Q = 0$ between
 levels below the sill, and the linearized equation would leave $Q$ free. We
 take the loss as linear below a thousandth of the flow that loses 1 m in the full
-passage. The local inflow prices of @sec:inflow use this rule as well, but the
-exact influence of the gate. The solver scales this equation by at least 1 m. In units of the
+passage. The solver scales this equation by at least 1 m. In units of the
 vanishing slopes it would ask for more than the $10^(-9)$ m to which
 reconstruction solves it.
 
@@ -2527,13 +2371,9 @@ when this bound falls to a requested share of income. It bounds the gain of the
 local model, not of the nonlinear problem. During the search over commitments,
 a plan is first solved to the accuracy required of the time steps. If finer
 steps then show a smaller error, a second solve goes to that error. Below it,
-two plans cannot be told apart. A plan that is the best so far is solved to the
-first-order conditions at once, while the search goes on. Left to the end, this
-solve would have no time whenever the search uses all of it. A repair can cost
-income, so we repeat it and the solve while that raises income. When a repair
-changed the time steps or added an instant at which a limit binds, the best plan is
-also solved for income once more, since the previous solve did not know of that
-limit.
+two plans cannot be told apart. The best plan found is last solved to the
+first-order conditions. A repair can cost income, so we repeat it and the solve
+while that raises income.
 
 A solve can use at most half of the remaining time, so that a time limit leaves
 room to check and repair its result. This coordination of restoration and mesh refinement is related to the
@@ -2625,15 +2465,12 @@ rules and finite gate sets. Prescribing commitments further restricts
 its scope. The bound uses floating-point arithmetic and solver tolerances.
 Neither the bound nor finer replay establishes continuous-time optimality.
 
-= Numerical checks
+= A forebay with a delayed inflow
 <sec:examples>
 
 A known answer separates an error of the method from an error in the data.
-We therefore use small instances with analytical solutions to check the storage
-constraints and the one-sided prices in @sec:inflow. We then compare
-the prices with independent changes in income for a tabulated cascade.
-
-== A forebay with a delayed inflow
+We therefore check the storage constraints on a small instance that can be
+solved by hand.
 
 Consider a small regulating reservoir, or forebay, feeding a downstream
 plant. The forebay has $1000 thin "m"^3$ of usable storage and starts
@@ -2653,47 +2490,8 @@ a misleading result. Discharges of 20 and 0 in successive half-hours
 would keep the volume constant. That schedule requires a change of
 command that the hourly operator cannot make.
 
-== Inflow at the onset of spill
-
-Consider one hour of generation at 100 currency units per MWh. A reservoir
-initially holds $50 thin 000 thin "m"^3$ and fills to its capacity of
-$100 thin 000 thin "m"^3$ while the turbine runs at its maximum discharge of
-$10 thin "m"^3"/s"$. The efficiency is 0.9. The level rises by $0.0002 thin "m"$
-per cubic metre, and the terminal income has slope 0.01 per cubic metre
-near capacity.
-
-An additional cubic metre must spill. Removing a cubic metre reduces
-terminal income and also lowers the volume-averaged head by $0.0001 thin "m"$.
-The marginal loss is therefore
-$ 0.01 + 100 times 0.00981 times 0.9 times 10 times 0.0001 = 0.0108829. $
-A single multiplier anywhere between zero and this loss is consistent
-with stationarity. The two directional programs in @sec:inflow recover
-the gain and loss separately to within $10^(-7)$ per cubic metre.
-
-We checked both slopes by reoptimizing after adding and removing
-$100$, $10$ and $1 thin "m"^3$. For each direction, if $s(h)$ denotes the
-income change divided by the signed volume change, then
-$(10 s(h/10)-s(h))/9$ cancels the linear error of the secant slope.
-Both successive pairs agree with the analytical slopes within $10^(-8)$.
-
-== Delayed delivery in a cascade
-
-Suppose instead that the upstream reservoir is full, generation is off
-and the entire additional inflow spills into a reach with a 15-minute
-delay. For a uniform inflow over one hour, three quarters of the extra
-volume reach the downstream reservoir. The rest remains in transit.
-With respective terminal values of 0.03 and 0.01 per cubic metre, the
-marginal income is $0.75 times 0.03 + 0.25 times 0.01 = 0.025$.
-The directional programs recover this value from both sides.
-
-We also perturbed the tabulated cascade distributed with Straum.
-For each of three reservoirs and four operating intervals, we added
-one cubic metre uniformly over the interval and reoptimized with the
-original unit commitment. In all twelve cases the change in income
-agreed with the local price to within $10^(-6)$ currency units.
-The forebay and inflow experiments are reproducible with the
-#link("https://github.com/monochromatti/straum/blob/930583d1c803dc03c0e5ccdd2b37dcc0c3a95ca6/src/schedule/tests.rs")[schedule tests]
-and the #link("https://github.com/monochromatti/straum/blob/930583d1c803dc03c0e5ccdd2b37dcc0c3a95ca6/tests/inflow_values.rs")[inflow tests].
+The experiment is reproducible with the
+#link("https://github.com/monochromatti/straum/blob/930583d1c803dc03c0e5ccdd2b37dcc0c3a95ca6/src/schedule/tests.rs")[schedule tests].
 
 = Discussion
 
@@ -2711,12 +2509,10 @@ receiving reservoir and its pressure system. Keeping the operating
 decisions fixed during refinement lets us assess both effects for the
 same proposed schedule.
 
-Three limitations govern the interpretation of a result. Replay tests
+Two limitations govern the interpretation of a result. Replay tests
 the time discretization under the supplied equipment curves and river
-responses. It cannot detect errors in those inputs. Marginal prices
-describe a locally stationary dispatch and may change discontinuously
-when a unit switches. Finally, a verified schedule can remain far from
-the best commitment. A numerical gap requires an enclosing bound on the
+responses. It cannot detect errors in those inputs. And a verified
+schedule can remain far from the best commitment. A numerical gap requires an enclosing bound on the
 same finite grid, and closing that gap can dominate the computation.
 
 #block(above: 1.6em, below: 0pt, sticky: true)[

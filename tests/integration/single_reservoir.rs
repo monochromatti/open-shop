@@ -228,6 +228,29 @@ fn measured_storage_curve_handles_no_volume_change_at_a_knot() {
 }
 
 #[test]
+fn discharge_lands_exactly_on_the_best_point_of_a_turbine_table() {
+    let mut case = reservoir_case();
+    case.system.reservoirs[0].level = flat(100.);
+    let unit = &mut case.system.units[0];
+    let heads = vec![unit.head.min, unit.head.max];
+    let efficiency = TableCurve::new(vec![0., 12., 40.], vec![0.9, 0.9, 0.5]).unwrap();
+    unit.flow = Bounds::new(0., 40.);
+    unit.efficiency = Efficiency::Table(
+        TurbineTable::new(
+            heads,
+            vec![efficiency; 2],
+            vec![unit.flow; 2],
+            TurbineOptions::default(),
+        )
+        .unwrap(),
+    );
+    // Below 12 m³/s, water earns 100 · 0.00981 · 80 · 0.9 / 3600 per m³. Just above
+    // it, 0.73 / 0.9 of that.
+    case.system.reservoirs[0].water_value = 0.0177;
+    assert_eq!(solve(&case).unit_flow[0][0], 12.);
+}
+
+#[test]
 fn a_table_flat_over_the_operating_range_has_the_correct_constant_head() {
     let mut case = reservoir_case();
     case.system.reservoirs[0].level = StorageCurve::Table(

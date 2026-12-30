@@ -12,68 +12,13 @@ use crate::{
 use std::sync::Arc;
 
 mod equations;
-mod sensitivity;
 pub(crate) use equations::HeldDispatch;
-use sensitivity::{CrossingDerivative, OneSidedLevel};
-
-struct LevelCrossing<'a> {
-    interval: usize,
-    fraction: f64,
-    reservoir: usize,
-    volume: f64,
-    segment: &'a [(f64, LinearForm)],
-    alpha: f64,
-    speed: f64, // signed storage change on this segment in m³/h
-}
-
-/// What a schedule adds to the instants of the time steps. Replay judges a schedule
-/// at every one of them, so pricing has to hold its limits there as well, and to
-/// know how each kind moves with the water.
-enum StorageEvent<'a> {
-    /// A level passes a knot of its table or an outlet sill.
-    Crossing(LevelCrossing<'a>),
-    /// A reservoir stops filling or emptying within a hydraulic step. A limit can
-    /// bind at several such times in one step.
-    Extremum {
-        interval: usize,
-        fraction: f64,
-        reservoir: usize,
-    },
-}
-
-impl StorageEvent<'_> {
-    /// Interval, fraction of it and reservoir.
-    fn location(&self) -> (usize, f64, usize) {
-        match *self {
-            Self::Crossing(LevelCrossing {
-                interval,
-                fraction,
-                reservoir,
-                ..
-            })
-            | Self::Extremum {
-                interval,
-                fraction,
-                reservoir,
-            } => (interval, fraction, reservoir),
-        }
-    }
-}
-
-/// Interval of the operating mesh that holds a time, and the fraction of it.
-fn locate(p: &PreparedProblem<'_>, time: f64) -> (usize, f64) {
-    let t = p.mesh.cell_at(time);
-    (t, ((time - p.mesh.grid[t]) / p.mesh.dt[t]).clamp(0., 1.))
-}
 
 #[derive(Clone)]
 pub(crate) struct OperatingPoint {
     pub interval: usize,
     pub fraction: f64,
     time: f64,
-    /// Motion with a level crossing and levels with two slopes, for pricing.
-    crossing: Option<Arc<CrossingDerivative>>,
-    one_sided: Vec<OneSidedLevel>,
     owners: Vec<bool>,
     groups: Vec<bool>,
     plants: Vec<bool>,
@@ -231,8 +176,6 @@ impl OperatingPoint {
             interval,
             fraction,
             time,
-            crossing: None,
-            one_sided: Vec::new(),
             storage,
             owners,
             groups,
@@ -251,8 +194,6 @@ impl OperatingPoint {
             interval: self.interval,
             fraction: self.fraction,
             time: self.time,
-            crossing: self.crossing.clone(),
-            one_sided: self.one_sided.clone(),
             owners,
             groups,
             plants,
@@ -318,17 +259,6 @@ impl OperatingPoint {
             1. => Some(*cell + 1),
             _ => None,
         }
-    }
-    /// Vertex whose head the point shares with others. A point that moves with a
-    /// level crossing leaves the vertex, so it needs its own head.
-    fn shared_vertex(&self, node: usize) -> Option<usize> {
-        match self.crossing {
-            Some(_) => None,
-            None => self.storage_vertex(node),
-        }
-    }
-    fn one_sided_level(&self, node: usize) -> Option<&OneSidedLevel> {
-        self.one_sided.iter().find(|level| level.reservoir == node)
     }
     /// Whether the point lies within a step over which dispersed arrivals bend
     /// the storage path. Its extremes then move with the flows, while those of
@@ -441,19 +371,6 @@ impl OperatingPoints {
         columns: &[f64],
     ) -> Option<Self> {
         let mut events = vec![Vec::new(); p.mesh.dt.len()];
-        self.level_crossings(p, storage, columns, |event| {
-            events[event.interval].push((event.fraction, p.layout.component(event.reservoir)));
-        });
-        self.with_events(p, events)
-    }
-
-    fn level_crossings(
-        &self,
-        p: &PreparedProblem<'_>,
-        storage: &[Vec<f64>],
-        columns: &[f64],
-        mut visit: impl FnMut(LevelCrossing<'_>),
-    ) {
         for (r, cuts) in self.cuts.iter().enumerate() {
             if cuts.is_empty() {
                 continue;
@@ -471,56 +388,22 @@ impl OperatingPoints {
                     for &knot in cuts {
                         if lo < knot && knot < hi {
                             let width = segment[1].0 - segment[0].0;
-                            let alpha = (knot - a) / (b - a);
-                            let f = segment[0].0 + width * alpha;
+                            let f = segment[0].0 + width * ((knot - a) / (b - a));
                             let time = grid.grid[t] + f * grid.dt[t];
-                            let (interval, fraction) = locate(p, time);
-                            visit(LevelCrossing {
-                                interval,
-                                fraction,
-                                reservoir: r,
-                                volume: knot,
-                                segment,
-                                alpha,
-                                speed: (b - a) / (width * grid.dt[t]),
-                            });
+                            let k = p.mesh.cell_at(time);
+                            let fraction = (time - p.mesh.grid[k]) / p.mesh.dt[k];
+                            events[k].push((fraction.clamp(0., 1.), p.layout.component(r)));
                         }
                     }
                 }
             }
         }
+        self.with_events(p, events)
     }
 
-    /// Visit every instant that a schedule adds to those of the time steps.
-    fn storage_events(
-        &self,
-        p: &PreparedProblem<'_>,
-        schedule: &Schedule,
-        columns: &[f64],
-        paths: &[crate::river::StoragePath],
-        mut visit: impl FnMut(StorageEvent<'_>),
-    ) {
-        self.level_crossings(p, &schedule.storage, columns, |crossing| {
-            visit(StorageEvent::Crossing(crossing));
-        });
-        for (reservoir, path) in paths.iter().enumerate() {
-            let grid = &p.layout.node(reservoir).grid;
-            for time in path.turning_points() {
-                // The instants of the time steps include those at their ends.
-                if grid.binary_search_by(|t| t.total_cmp(&time)).is_err() {
-                    let (interval, fraction) = locate(p, time);
-                    visit(StorageEvent::Extremum {
-                        interval,
-                        fraction,
-                        reservoir,
-                    });
-                }
-            }
-        }
-    }
-
-    /// The instants at which replay judges a schedule. They insert no hydraulic
-    /// vertex and do not change the transport grid.
+    /// Pressure observations at the extrema of the reconstructed water path.
+    /// Moving an observation does not insert a hydraulic vertex or change
+    /// the transport grid.
     pub fn with_trajectory(
         &self,
         p: &PreparedProblem<'_>,
@@ -528,25 +411,27 @@ impl OperatingPoints {
         columns: &[f64],
         paths: &[crate::river::StoragePath],
     ) -> Option<Self> {
-        let mut events = vec![Vec::new(); p.mesh.dt.len()];
-        self.storage_events(p, schedule, columns, paths, |event| {
-            let (interval, fraction, reservoir) = event.location();
-            events[interval].push((fraction, p.layout.component(reservoir)));
-        });
-        self.with_events(p, events)
-    }
-
-    /// Volumes within the hydraulic steps, where rivers disperse their flow.
-    fn storage_paths(
-        p: &PreparedProblem<'_>,
-        schedule: &Schedule,
-        deadline: crate::deadline::Deadline,
-    ) -> Result<Vec<crate::river::StoragePath>, Error> {
-        if p.routing.has_dispersion {
-            p.routing.storage_paths(&p.layout, schedule, deadline)
-        } else {
-            Ok(vec![])
+        let crossings = self.with_level_crossings(p, &schedule.storage, columns);
+        if paths.is_empty() {
+            return crossings;
         }
+        let mut events = vec![Vec::new(); p.mesh.dt.len()];
+        for (r, path) in paths.iter().enumerate() {
+            let grid = &p.layout.node(r).grid;
+            for (cell, w) in path.cells.iter().zip(grid.windows(2)) {
+                for time in [cell.minimum.0, cell.maximum.0] {
+                    if w[0] < time && time < w[1] {
+                        let t = p.mesh.cell_at(time);
+                        events[t].push((
+                            ((time - p.mesh.grid[t]) / p.mesh.dt[t]).clamp(0., 1.),
+                            p.layout.component(r),
+                        ));
+                    }
+                }
+            }
+        }
+        let full = crossings.as_ref().unwrap_or(self);
+        full.with_events(p, events).or(crossings)
     }
 
     /// Every operating point of a schedule, with its flows.
@@ -556,7 +441,11 @@ impl OperatingPoints {
         deadline: crate::deadline::Deadline,
     ) -> Result<(Self, Vec<f64>), Error> {
         let columns = p.routing.physical_columns(schedule);
-        let paths = Self::storage_paths(p, schedule, deadline)?;
+        let paths = if p.routing.has_dispersion {
+            p.routing.storage_paths(&p.layout, schedule, deadline)?
+        } else {
+            vec![]
+        };
         let points = p
             .operating_points
             .with_trajectory(p, schedule, &columns, &paths)

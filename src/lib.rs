@@ -48,7 +48,7 @@ pub use river::transport::{DelayCurve, RiverTransport, TimeSide};
 pub use river::wave::RiverWave;
 pub use schedule::refinement::{TimeAccuracy, TimeIntegrationError};
 pub use schedule::solution::{Controls, HeadGuess, Schedule, Validation};
-pub use schedule::{InflowValues, SchedulingProblem, SearchEvent, SearchStep, SolveReport, Trial};
+pub use schedule::{SchedulingProblem, SearchEvent, SearchStep, SolveReport, Trial};
 
 use serde::{Deserialize, Serialize};
 
