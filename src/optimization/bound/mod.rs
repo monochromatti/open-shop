@@ -5,6 +5,7 @@
 //! 1. relaxation   linear master (water balance, routing, commitment)
 //!                 + power per discharge over reachable heads   (master.rs)
 //!                 + priced target levels and economics          (relaxation.rs)
+//!                 + least flows that whole units meet           (minimums.rs)
 //! 2. dual bound   with a verified value v: price the rows with PIQP
 //!                 multipliers and evaluate the support function  (dual.rs);
 //!                 stop if (U − v) / max(1, |v|) meets the target
@@ -41,6 +42,7 @@ mod hydraulics;
 mod linearized;
 mod local;
 mod master;
+mod minimums;
 mod model;
 mod passages;
 mod program;

@@ -126,8 +126,11 @@ impl PreparedProblem<'_> {
         network.force_spill(self, &model);
         let target_levels = network.constrain_target_levels(self, &model, &storage)?;
         let volumes = master.vertex_volumes(self);
+        let first = model.constraints().algebraic().len();
         let (limit_cost, river_on) =
             network.constrain_limits(self, &model, &volumes, &target_levels)?;
+        let limits = first..model.constraints().algebraic().len();
+        master.cover_minimums(self, &model, limits, &generation.implied_upper);
         value = value - limit_cost;
         objective!(model, Max, (value - gates.cost) / income_unit);
 

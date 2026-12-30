@@ -2854,6 +2854,27 @@ $V_max$ then stays above $2V_0-V_max$, and its mean distance from
 $macron(V)$ is a quarter of its length. The level curve is nearly straight
 there, so $delta$ is small.
 
+=== Least flows met by running units
+
+A river below a plant often needs a least flow. The plant provides it while it
+runs, and water must pass the turbines unused while it stands still. The linear
+program avoids this loss by running a unit for a fraction of every hour. Write
+such a limit with nonnegative parts as
+
+$ sum_g a_g x_g + sum_j b_j z_j >= r, quad 0 <= x_g <= X_g u_g, quad r > 0, $
+
+where $x_g$ is the discharge or power of a unit with state $u_g$, and $z_j$
+stands for other flows and for a deviation that is paid for. If a unit with
+$a_g X_g >= r$ runs, its term below is already $r$. Otherwise
+$a_g x_g <= a_g X_g u_g$ holds for each of the others. Hence every schedule obeys
+
+$ sum_g min(a_g X_g, r) u_g + sum_j b_j z_j >= r. $
+
+For one unit and a bypass $z$ this is $z >= r (1-u)$. Terms with a negative
+coefficient are first replaced by their greatest value, which is zero here. This
+row is the coefficient tightening of integer programming, applied after the
+bounds $x_g <= X_g u_g$ are inserted.
+
 === Generation from the energy a unit removes
 
 A unit draws $q$ from a node whose head above its lowest outlet head is $z$,

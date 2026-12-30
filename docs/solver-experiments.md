@@ -211,6 +211,56 @@ Better prices would need a method that compares the volumes the days choose at
 their common ends and corrects the prices, which costs a full round of searches
 per step.
 
+### Least flows met by whole units
+
+A river below a plant often needs a least flow, which a running unit supplies and
+a bypass must supply otherwise. The linear programs avoided the bypass by running
+the unit for a fraction of every hour. One row per limit now forbids it
+(`minimums.rs`): `bypass ≥ r (1 − on)` for one unit and a least flow `r`.
+
+One day of Tokke–Vinje showed the cause. For 10 October 2022 the gap was 0.14%, but
+0.008% with the schedule's on/off plan kept, so the physics was not to blame. Lio
+ran at about 0.6 for ten hours to help supply the 14 m³/s that Vest-Vassdraget needs. The added
+rows lower the first linear program's bound by 0.09%.
+
+`check_gap` without a known schedule, old and new version side by side on two
+cores each. The three spring weeks ran twice with the same results:
+
+| Tokke–Vinje case | Allowance (s) | Gap before | Gap now | Income |
+| --- | ---: | ---: | ---: | ---: |
+| 15 April 2020, 7 days | 60 | 16.2% | 13.6% | +0.5% |
+| 15 March 2024, 7 days | 60 | 11.0% | 8.1% | +2.2% |
+| 15 April 2021, 7 days | 60 | 8.2% | 4.9% | +2.3% |
+| 16 January 2023, 1 day | 25 | 3.3% | 2.2% | +0.08% |
+| 10 October 2022, 1 day | 40 | 0.126% | 0.023–0.027% | +0.004% |
+| 16 October 2023, 1 day | 25 | 0.31% | 0.29% | equal |
+| 11 July 2022, 1 day | 25 | 0.35% | 0.35% | equal |
+| 5 June 2023, 1 day | 25 | 0.16% | 0.16% | equal |
+
+- The gain is largest where little water flows. In June 2023 the week's bound did
+  not change at all.
+- For the week of 10 October 2022, `objective_bound` with 60 seconds gives 0.327%
+  instead of 0.357% for a saved schedule. `check_gap` gave a 0.03% lower bound,
+  but 0.07% less income in its single run.
+- The one day still does not close: 0.018% after 420 seconds. The units of Vinje,
+  Songa and Kjela remain fractional in the hours of highest price.
+- The synthetic 24-hour cases have no such limits and did not change.
+
+SCIP's own cuts lead to the same rows, but only if its presolve may replace
+columns by sums of others (`presolving/donotaggr` off). The search forbids that
+so that it can read the ranges of volumes. With it forbidden, SCIP found no cuts at any
+separation setting, and the gap stayed at 0.12–0.14%. Adding the rows to the model
+serves the linear programs before the search too.
+
+Also tried on that day, without a clear gain: no narrowing of ranges at the root
+(0.126%), and SCIP's fast (0.124%), default (0.132%) and aggressive (0.31%, still
+at the root after 40 seconds) separation. HiGHS on the root's linear rows left
+0.09% after 50 seconds, before the new rows.
+
+The bound stayed above known income in 111 runs with targets below that income. Of
+these, 54 were random cases with a least flow or power, with and without a price,
+and all of them used the new rows.
+
 ## Robustness
 
 **Settings.** Each of nine internal constants of the dispatch was multiplied

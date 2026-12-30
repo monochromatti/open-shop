@@ -1119,3 +1119,49 @@ fn single_days_bound_the_income_of_two() {
     assert!(bound.upper_bound >= exact * (1. - 1e-6), "{bound:?}");
     assert!(bound.upper_bound <= exact * (1. + 1e-3), "{bound:?}");
 }
+
+/// A river below the plant needs 3 m³/s, which a running unit releases and a
+/// bypass must supply while it stands still. Running costs `4 (40 − 0.8829 p)`
+/// per hour more in water than it earns, and the bypass costs 3 · 40, so every
+/// hour has its own best choice. Running for part of an hour would seem better.
+#[test]
+fn a_least_river_flow_is_met_by_a_whole_unit_or_a_bypass() {
+    let hours = 48;
+    let (grid, prices) = hourly(hours, |t| 11. + (1.7 * t).sin());
+    let price = prices.clone();
+    let mut case = penstock_case();
+    case.grid = grid;
+    case.prices = prices;
+    case.system.tunnels.clear();
+    case.system.plants[0].source = "Lake".into();
+    case.system.units[0].flow.min = 4.;
+    let lake = &mut case.system.reservoirs[0];
+    lake.storage = Bounds::new(0., 800_000.);
+    lake.initial_storage = lake.storage.max;
+    lake.water_value = 40. / 3600.;
+    case.system.rivers = vec![river("Bypass", "Lake", "Sea", 10.)];
+    case.limits = vec![Limit::new("River", Quantity::flows(["Unit", "Bypass"])).min(3.)];
+    let running = |t: usize| 4. * (40. - 0.8829 * price.at(t as f64).unwrap()) < 120.;
+    let on: Vec<bool> = (0..usize::from(hours)).map(running).collect();
+    assert!(on.iter().any(|&on| on) && !on.iter().all(|&on| on));
+    let problem = Problem::new(&case).unwrap();
+    let schedule = |on: &[bool]| {
+        let choose = |yes: f64, no: f64| on.iter().map(|&on| if on { yes } else { no }).collect();
+        let controls = Controls {
+            commitment: vec![on.to_vec()],
+            unit_flow: vec![choose(4., 0.)],
+            river_withdrawal: vec![choose(0., 3.)],
+            ..Default::default()
+        };
+        problem.reconstruct(&controls).unwrap()
+    };
+    let exact = schedule(&on).objective;
+    // Compared with a worse schedule, a bound that is too low would show.
+    let worse = schedule(&vec![false; on.len()]);
+    assert!(worse.objective < exact - 20., "{exact}");
+    let bound = problem
+        .objective_bound(&worse, BoundScope::Case, 5.)
+        .unwrap();
+    assert!(bound.upper_bound >= exact - 0.01, "{exact} {bound:?}");
+    assert!(bound.upper_bound <= exact + 1., "{exact} {bound:?}");
+}
