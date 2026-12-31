@@ -505,3 +505,19 @@ One known weakness remains. A dispatch can end where every small change raises
 the violation, although a schedule exists elsewhere, for example for a lake whose
 level falls 50 m over 18,000 m³ within an hour, where only the lowest flows obey
 the power limit.
+
+## Transition probabilities from forecasts
+
+A small exact dynamic program, not Straum itself, tested how to obtain day-to-day
+probabilities from separate forecasts for each day. The method and results are in
+the paper under "From forecasts to transition probabilities". What it does not say:
+
+- Estimating persistence from the size of forecast updates against the surprise of
+  the day fails on short archives. The surprise is small when forecasts are good, so
+  the slope is noise: 60 days lost 0.67% where ignoring the forecast lost 0.10%.
+  Regressing tomorrow's forecast median on today's outcome lost 0.07%.
+- An error of 0.1 in a day-to-day correlation of 0.8 cost at most 0.3%. Assuming independent
+  days cost up to 1.5%, and 4.7% at a true correlation of 0.95, with floods seen
+  only on the day.
+- More sampled futures do not cure their foresight. In a reservoir that empties
+  in two days, 30 lost 3.4% and 300 lost 3.8%.

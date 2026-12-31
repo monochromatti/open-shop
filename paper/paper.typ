@@ -2558,6 +2558,77 @@ for the next day call for stages from noon to noon, and the prices already known
 a stage belong to $omega$. The recursion plans production for known prices. It does not choose
 bids that must be submitted before the prices are known, since a bid fixes a curve and not a schedule.
 
+== From forecasts to transition probabilities
+<sec:transitions>
+
+A forecast gives a distribution of price or inflow for each later day. It does not
+give $bb(P)_d$, which also says how one day follows from another, and what the next forecast will
+reveal. An archive of forecasts and outcomes supplies both.
+
+*One scale for all forecasts.* Let $F_k$ be the distribution that this morning's forecast gives for day $k$,
+and $Phi$ the standard normal distribution. A value $y$ on day $k$ has the _score_ $x_k = Phi^(-1) (F_k (y))$: zero at the
+median, and about 1.3 at the 90th percentile. If the forecasts are reliable, scores are standard normal on every
+day. Percentiles give $F_k$ by interpolation, with an assumption about the tails. An ensemble gives it from its
+sorted members, after correction of systematic errors. From here on the two are treated alike.
+Such scores are the usual way to join separate forecasts by a correlation @schefzik2013 @grothe2023.
+
+*How forecasts change.* We describe the scores by two numbers, the outcome $x_k$ of the day and the
+median $m_k$ of the forecast for the next day:
+
+$ x_(k+1) = m_k + b_(k+1), quad m_k = phi_k x_k + a_k, quad
+  "Var" a_k + "Var" b_(k+1) = 1 - phi_k^2. $ <eq:update>
+
+The terms $a_k$ and $b_(k+1)$ are independent normal variables with mean zero. The first is what the
+forecast on day $k$ already knows about the next day beyond persistence, such as a flood
+warning. The second is the surprise on the day. This is a small case of the model of forecast evolution
+by Heath and Jackson @heath1994. The condition on the variances keeps every $x_k$ standard normal. Hence each later day keeps
+exactly the distribution of this morning's forecast, whatever $phi_k$ is. This morning's
+forecast for day 2 already contains $m_1$, so $x_2$ starts as standard normal.
+
+*Estimation.* For each archived morning, calculate the scores of the later outcomes and forecast
+medians in the distributions issued on that morning. A regression of $m_k$ on $x_k$ gives $phi_k$, and its residual the variance of
+$a_k$. Mornings may be pooled, and seasons separated if the archive is long. For price and inflow together,
+$x$, $m$, $a$ and $b$ are vectors, $phi_k$ is a matrix, and the variances are covariances. The paths of an ensemble also
+contain a correlation between days, but they do not say how much of it is known a day
+ahead. Neither do percentiles. That information comes only from successive forecasts.
+
+*Transitions.* Divide the scores into bands of equal probability. The probability from one band to
+another follows from @eq:update by integration, and $F_k^(-1)$ returns prices and inflows. The state is
+$omega_k = (x_k, m_k)$. With $B$ bands for each number it has $B^2$ values, and $B^4$ with price and inflow, so
+the second number should be kept only where it earns its cost. For a detailed day, the band also needs a course
+over the hours. A typical ensemble member in the band supplies one, or an archived day of similar score.
+
+*Less and more information.* Without archived forecasts, one can set $a_k = 0$ and let the state be the
+outcome alone. A planner then ignores warnings. At the other extreme, sampled futures know everything from
+the second day. If all use the same probabilities of prices and inflows, solve exactly and average over all futures,
+the value of a given storage lies between these two results, because more information cannot reduce the
+optimal income. Their distance shows what the description of information can matter.
+
+We tested this in a model that dynamic programming solves exactly. The price has $phi = 0.8$, and a flood
+is announced one day ahead with a probability of 10% a day. "Announced" is the share $"Var" a \/ (1 - phi^2)$.
+
+#figure(
+  table(
+    columns: 6,
+    align: (left, right, right, right, right, right),
+    table.header([Time to empty], [Announced], [Outcome only], [50 futures], [60 days], [365 days]),
+    [2 days], [30%], [0.34%], [1.34%], [0.00%], [0.00%],
+    [2 days], [60%], [0.43%], [1.02%], [0.02%], [0.00%],
+    [2 days], [90%], [0.48%], [0.83%], [0.04%], [0.01%],
+    [6 days], [30%], [0.07%], [0.38%], [0.01%], [0.00%],
+    [6 days], [60%], [0.09%], [0.34%], [0.02%], [0.01%],
+    [6 days], [90%], [0.10%], [0.33%], [0.07%], [0.01%],
+  ),
+  caption: [Income lost against the optimum. The last two columns use @eq:update with the price parameters estimated
+    from an archive of that length, as the mean of twelve archives. The other columns use the true probabilities.],
+) <tab:transitions>
+
+Following the forecast is worth up to 0.5% here, and two months of archive suffice for most of it. With $phi = 0.95$,
+an announced share of 90% and the larger reservoir, however, 60 days lost 0.17% on average and 0.52% at worst, against 0.10% for the outcome alone.
+A short archive should therefore be compared with the simpler state. The test favours
+the method, because its data follow @eq:update and its forecasts are reliable. Real forecasts can be biased, and real floods last
+for days and are not normal. The flood probabilities were not estimated.
+
 == Cuts from sampled volumes
 
 Working backwards from day $D$, we solve a day from volumes $V^1, dots, V^N$ for
@@ -2676,19 +2747,16 @@ nonconcave. Straum's bound holds the initial volumes fixed, so it does not yet p
 
 == Simpler treatments of the future
 
-Two simpler methods replace @eq:recursion by deterministic futures.
-
-*A mean forecast* replaces every later day by its mean price and inflow. In a linear model of
-one day with a fixed terminal income, optimal income is convex in price and concave in inflow. Jensen's inequality
-then says that a mean price taken by itself understates income, whereas a mean inflow overstates
-it. If both are uncertain the sign is open. The slopes at a nearly full reservoir are typically too high, because the mean flood does
-not spill.
-
 *Sampled futures* draw sequences of information, solve each to the end of the
 horizon as if it were known, and average the results. This is the familiar two-stage model. From the second
 day on, every plan sees its own future. With exact solutions and in expectation over the
 draws, the average is an upper bound on $W_1$, because foresight cannot reduce income.
-Its slopes can be too high or too low.
+Its slopes can be too high or too low. More draws remove the noise, but not the foresight. The draws also need a
+dependence between days. An ensemble of whole paths has one, while percentiles need @eq:update.
+
+*A mean forecast* replaces every later day by its mean price and inflow. It serves here only as a baseline.
+It ignores the option to wait for a better price, and its slopes at a nearly full reservoir are typically too high, because the
+mean flood does not spill.
 
 We compared the methods on a lake of half a year above
 a pond with a spillway. Each morning reveals one of three price levels
