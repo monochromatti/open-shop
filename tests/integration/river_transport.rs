@@ -975,3 +975,57 @@ fn a_pond_too_small_for_an_arrival_that_stops_makes_the_case_infeasible() {
     case.grid = vec![0., 0.5, 1., 1.5, 1.75, 2., 3.];
     assert!(solve(&case, 1000.).is_ok());
 }
+
+/// With unit A out of service, a pond of 200 m³ cannot take what still arrives.
+/// Dispatch tries to repair the start until its time is up, long after the proof.
+#[test]
+fn a_start_does_not_hide_that_a_case_is_infeasible() {
+    let mut case = dispersed_cascade();
+    let start = solve(&case);
+    case.limits.push(held("A", false));
+    let pond = &mut case.system.reservoirs[2];
+    pond.storage = Bounds::new(0., 200.);
+    pond.initial_storage = 100.;
+    let options = SolveOptions {
+        time_limit: 3.,
+        ..Default::default()
+    };
+    let problem = Problem::new(&case).unwrap();
+    let error = (problem.search(&options).start(&start).run()).unwrap_err();
+    assert!(matches!(error, SolveError::Infeasible { .. }), "{error}");
+}
+
+/// An inflow of 10 m³/s stops at 0.5 h. A tunnel to a lake passes it on, but
+/// with one flow for the whole hour the pond would have to store 9000 m³.
+#[test]
+fn a_start_can_lead_to_a_schedule_that_needs_finer_time_steps_than_the_case() {
+    let mut case = reservoir_case();
+    free_units(&mut case);
+    let system = &mut case.system;
+    system.reservoirs.extend([
+        Reservoir {
+            storage: Bounds::new(0., 1000.),
+            initial_storage: 500.,
+            ..lake("Pond", sloping(100., 2e-3))
+        },
+        lake("Side lake", flat(101.)),
+    ]);
+    let link = Tunnel::new("Link", "Pond", "Side lake", 60., Element::loss(0.001));
+    system.tunnels = vec![link];
+    let delay = RiverTransport::Fixed { delay: 1. };
+    let mut inflow = reach("Inflow", "Lake", "Pond", delay);
+    inflow.history = History::steps(vec![-1., -0.5, 0.], vec![10., 0.]);
+    system.rivers = vec![inflow];
+    let start = Controls {
+        commitment: vec![vec![false]],
+        unit_flow: vec![vec![0.]],
+        river_withdrawal: vec![vec![0.]],
+        tunnel_opening: vec![vec![1.]],
+        ..Default::default()
+    };
+    let problem = Problem::new(&case).unwrap();
+    let options = SolveOptions::default();
+    let solution = problem.search(&options).start(start).run().unwrap();
+    let reason = solution.bound.unwrap_err();
+    assert!(reason.contains("on the time steps of the case"), "{reason}");
+}

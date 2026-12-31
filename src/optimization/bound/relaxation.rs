@@ -852,7 +852,12 @@ impl StorageDomains {
                 volume[t].max = volume[t].max.min((next.max - by.min).next_up());
             }
             for range in volume.iter() {
-                range.validate(&reservoir.name)?;
+                if range.min > range.max {
+                    let name = &reservoir.name;
+                    return Err(Error::Infeasible(format!(
+                        "no volume of {name} is reachable"
+                    )));
+                }
             }
             cell.push((0..nt).map(|t| during(r, t, volume)).collect());
             // It rises with the volume before and with the volume after.

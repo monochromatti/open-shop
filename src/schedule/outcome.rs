@@ -192,8 +192,8 @@ pub struct FailedSearch {
 pub enum SolveError {
     /// The case, the options or the start are invalid.
     Input(String),
-    /// Proven: no schedule keeps every limit of the case on its operating grid
-    /// and time steps. Relax a limit.
+    /// Proven: no schedule keeps every limit on the operating grid and time steps
+    /// of the case. Relax a limit, or divide the intervals of the grid.
     Infeasible {
         reason: String,
         search: Box<FailedSearch>,
@@ -234,7 +234,10 @@ impl fmt::Display for SolveError {
         match self {
             Self::Input(message) => write!(f, "invalid input: {message}"),
             Self::Infeasible { reason, search } => {
-                write!(f, "no schedule can satisfy the case: {reason}")?;
+                write!(
+                    f,
+                    "no schedule on the time steps of the case can keep every limit: {reason}"
+                )?;
                 search.write_nearest(f)
             }
             Self::NoSolution(search) => {
