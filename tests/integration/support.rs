@@ -186,7 +186,7 @@ impl Reached for Solution {
     fn reached(self, gap: f64) -> ReachedSchedule {
         let schedule = self.schedule;
         let bound = self.bound.expect("a finite bound");
-        assert!(bound.relative_gap <= gap, "{bound:?}");
+        assert!(bound.gap.unwrap().relative <= gap, "{bound:?}");
         ReachedSchedule { schedule, bound }
     }
 }

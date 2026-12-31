@@ -70,7 +70,7 @@ fn cold_solve_co_optimizes_energy_and_spinning_capacity() {
         .objective_bound(&schedule, BoundScope::Case, 3.)
         .unwrap();
     assert!(bound.upper_bound >= schedule.objective);
-    assert!(bound.relative_gap < 1e-4);
+    assert!(bound.gap.unwrap().relative < 1e-4);
 }
 
 #[test]

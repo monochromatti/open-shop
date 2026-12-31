@@ -116,27 +116,34 @@ pub enum BoundScope {
     ScheduleUnitCommitment,
 }
 
-/// An upper bound on the income of every schedule on the time steps of the case,
-/// compared with a feasible one.
+/// An upper bound on the income of every schedule on the time steps of the problem,
+/// which are those of the case unless [`crate::Problem::with_steps_of`] made it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObjectiveBound {
     pub scope: BoundScope,
-    /// Income of the feasible schedule on its own time steps.
-    pub feasible_value: f64,
-    /// Income of the same controls on the time steps of the case, which the bound
-    /// concerns. It differs from `feasible_value` by the error of these steps.
-    /// None if the controls miss a limit there that finer steps resolve.
-    pub value_on_case_steps: Option<f64>,
-    /// Numerical upper bound for the stated interval model.
+    /// Income of the schedule on its own time steps.
+    pub objective: f64,
+    /// Numerical upper bound for the time steps of the problem. A schedule that
+    /// needs finer steps can earn more.
     pub upper_bound: f64,
     /// Bound from the coupled nonlinear model, when the solver returned one.
     #[serde(default)]
     pub coupled_upper_bound: Option<f64>,
-    /// The bound less `value_on_case_steps`, or less `feasible_value` without
-    /// one. Zero if finer steps raise that above the bound.
-    pub absolute_gap: f64,
+    /// None if the controls miss a limit on the time steps of the problem that
+    /// finer steps resolve. The bound does not concern such a schedule.
+    pub gap: Option<Gap>,
+}
+
+/// How far a schedule can be from the best one on the time steps of the problem.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Gap {
+    /// Income of the controls on the time steps of the problem. It differs from
+    /// that of the schedule by the error of these steps.
+    pub objective: f64,
+    /// The upper bound less that income.
+    pub absolute: f64,
     /// Absolute gap divided by the size of that income, or by 1 if larger.
-    pub relative_gap: f64,
+    pub relative: f64,
 }
 
 pub(crate) struct Relaxation {
@@ -164,29 +171,33 @@ impl ObjectiveBound {
         scope: BoundScope,
         relaxation: &Relaxation,
     ) -> Result<Self, Error> {
+        let mut upper_bound = relaxation.upper_bound;
+        if !upper_bound.is_finite() {
+            return Err(Error::NoSolution("no finite upper bound".into()));
+        }
         let same_steps = model.reconstruct(&schedule.controls()?).ok();
-        let value_on_case_steps = same_steps
+        let value = same_steps
             .filter(|s| s.validation.feasible)
             .map(|s| s.objective);
-        let accuracy = INCOME * (1e-3 * model.income_unit() + relaxation.upper_bound.abs());
-        if let Some(value) = value_on_case_steps
-            && (value - relaxation.upper_bound > accuracy || !relaxation.upper_bound.is_finite())
-        {
-            return Err(Error::Numerical(format!(
-                "the numerical upper bound {} is below the reconstructed objective {value}",
-                relaxation.upper_bound
-            )));
+        if let Some(value) = value {
+            let accuracy = INCOME * (1e-3 * model.income_unit() + upper_bound.abs());
+            if value - upper_bound > accuracy {
+                return Err(Error::Numerical(format!(
+                    "the numerical upper bound {upper_bound} is below the reconstructed objective {value}"
+                )));
+            }
+            upper_bound = upper_bound.max(value);
         }
-        let value = value_on_case_steps.unwrap_or(schedule.objective);
-        let upper_bound = relaxation.upper_bound.max(value);
         Ok(Self {
             scope,
-            feasible_value: schedule.objective,
-            value_on_case_steps,
+            objective: schedule.objective,
             upper_bound,
             coupled_upper_bound: relaxation.coupled_upper_bound,
-            absolute_gap: upper_bound - value,
-            relative_gap: relative_gap(upper_bound, value),
+            gap: value.map(|value| Gap {
+                objective: value,
+                absolute: upper_bound - value,
+                relative: relative_gap(upper_bound, value),
+            }),
         })
     }
 }

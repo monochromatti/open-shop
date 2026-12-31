@@ -9,8 +9,8 @@ use pyo3::prelude::*;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::mpsc, thread, time::Duration};
 use straum::{
-    Controls, Error, FailedSearch, Limit, ObjectiveBound, Problem, Schedule, ScheduleCase,
-    SearchEvent, SearchLog, SearchStep, SolveError, SolveOptions, TimeAccuracy,
+    BoundScope, Controls, Error, FailedSearch, Limit, ObjectiveBound, Problem, Schedule,
+    ScheduleCase, SearchEvent, SearchLog, SearchStep, SolveError, SolveOptions, TimeAccuracy,
 };
 
 pyo3::import_exception!(straum._errors, InputError);
@@ -206,6 +206,24 @@ impl Solution {
             "reserves": reserves,
         })
         .to_string())
+    }
+
+    /// Upper bound and relative gap on the time steps of the schedule. None without
+    /// a finite bound in time.
+    fn find_bound(
+        slf: Py<Self>,
+        py: Python<'_>,
+        seconds: f64,
+    ) -> PyResult<Option<(f64, Option<f64>)>> {
+        interruptible(py, move || {
+            let solution = slf.get();
+            let problem = solution.problem.with_steps_of(&solution.schedule)?;
+            match problem.objective_bound(&solution.schedule, BoundScope::Case, seconds) {
+                Ok(bound) => Ok(Some((bound.upper_bound, bound.gap.map(|g| g.relative)))),
+                Err(Error::TimeLimit | Error::NoSolution(_)) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
     }
 
     /// The case after carrying out the schedule until an operating boundary, as JSON.
