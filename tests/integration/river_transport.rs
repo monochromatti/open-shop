@@ -1060,29 +1060,38 @@ fn a_lake_with_constant_level_has_a_bound() {
 }
 
 #[test]
-fn a_ramp_from_a_dispersed_reach_fills_the_next_river_at_its_peak() {
-    // The delay is uniform over an hour, so a held release arrives as a ramp.
-    let (mut upper, mut lower) = (lake("Upper", flat(100.)), lake("Lower", flat(0.)));
-    upper.water_value = 0.;
-    lower.water_value = 0.01;
-    let mut first = river("First", "Upper", "Middle", 10.);
-    first.transport = RiverTransport::Distributed {
-        curves: vec![DelayCurve::new(0., vec![0.5, 1.5], vec![1.]).unwrap()],
-    };
-    first.water_value = 0.01;
-    let case = ScheduleCase::new(
-        HydroSystem {
-            reservoirs: vec![upper, lower],
-            rivers: vec![first, river("Last", "Middle", "Lower", 4.)],
+fn a_river_below_dispersed_reaches_is_limited_at_its_peak() {
+    // Each delay is uniform over an hour. A held release leaves one reach as a ramp and two
+    // as a parabola.
+    for reaches in [1, 2] {
+        let (mut upper, mut lower) = (lake("Upper", flat(100.)), lake("Lower", flat(0.)));
+        upper.water_value = 0.;
+        lower.water_value = 0.01;
+        let nodes = ["Upper", "Middle", "Below"];
+        let mut rivers = vec![river("Last", nodes[reaches], "Lower", 4.)];
+        for w in nodes[..=reaches].windows(2) {
+            let mut reach = river(&format!("From {}", w[0]), w[0], w[1], 10.);
+            reach.transport = RiverTransport::Distributed {
+                curves: vec![DelayCurve::new(0., vec![0.5, 1.5], vec![1.]).unwrap()],
+            };
+            reach.water_value = 0.01;
+            rivers.push(reach);
+        }
+        let case = ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![upper, lower],
+                rivers,
+                ..Default::default()
+            },
+            (0..=6).map(f64::from).collect(),
+            vec![0.; 6],
+        );
+        let options = SolveOptions {
+            max_relative_gap: Some(0.01),
             ..Default::default()
-        },
-        (0..=6).map(f64::from).collect(),
-        vec![0.; 6],
-    );
-    let options = SolveOptions {
-        max_relative_gap: Some(0.01),
-        ..Default::default()
-    };
-    let solution = Problem::new(&case).unwrap().solve(&options).unwrap();
-    assert!(solution.bound.unwrap().gap.unwrap().relative <= 0.01);
+        };
+        let solution = Problem::new(&case).unwrap().solve(&options).unwrap();
+        let gap = solution.bound.unwrap().gap.unwrap().relative;
+        assert!(gap <= 0.01, "{reaches} reaches: {gap}");
+    }
 }
