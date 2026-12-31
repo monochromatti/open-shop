@@ -1310,23 +1310,34 @@ grid. It contains the water balances, river transport,
 operating limits, reserves and costs. In place of the pressure equations it
 carries the balance of mechanical energy derived in @sec:energy, whose
 inequalities hold for every physical schedule. At each node we solve this
-program and proceed in one of four ways.
+program and proceed in one of four ways, always at the node with the highest bound,
+since only that one limits the result.
 
 + If its value does not exceed the best verified income plus the requested
   gap, no plan below the node can improve on that income by more, and we
   discard the node.
 + If its solution violates the friction or turbine laws, we add the tangent
-  planes it violates and solve again. All these laws together may overstate
-  income by a tenth of the requested gap, divided equally among them.
-+ If it breaks a law of @sec:energy for stored energy, a product of flow and head,
-  or friction, and the error is worth more income than the remaining gap, we divide
-  the range of a volume, flow or head in the law whose error is worth most. On each
-  part the linear bounds are closer.
+  planes it violates, and if it breaks a law of @sec:energy for stored energy, a
+  product of flow and head, or friction, planes that are closer on the ranges of the
+  node. We solve again as long as this lowers the bound by more than the laws may
+  overstate it. All these laws together may overstate income by a tenth of the
+  requested gap, divided equally among them.
 + Otherwise we branch on a fractional decision. When none is left we
-  submit the plan to nonlinear dispatch, and go on dividing below it while the
-  errors are worth at least 2.5 times the remaining gap. The linear program loses
-  only part of that income when they vanish. A plan that is left earlier keeps its
-  bound in the reported gap.
+  submit the plan to nonlinear dispatch.
++ If a gap was requested and a law still errs by more than its part, we halve the
+  range of a volume, flow or head below the plan. For each such range we draw the
+  planes again on the half that holds the solution. The income by which they cut
+  off the solution, summed over the laws, tells what the division gains at least there,
+  and we take the range with the largest sum. Otherwise the plan leaves the tree and
+  its bound stays in the reported gap.
+
+An error of a law is counted as income at the highest price. An error in head counts
+for the flow that moves at that head in the solution, so it costs nothing where no water
+flows.
+
+The income that decides whether a node is discarded is that of the plan's controls on
+the time steps of the case, which the bound concerns. A schedule that needs
+finer steps to keep a limit may win the search but does not end it.
 
 Before solving the program we tighten the range of each variable from the
 rows that contain it, as in @belotti2010, and round the range of a decision

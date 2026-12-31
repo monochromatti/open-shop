@@ -114,17 +114,31 @@ pub(super) struct EnergyRows {
 }
 
 impl EnergyRows {
-    /// Tangents and unit planes violated by a point of the master.
-    ///
-    /// The laws may together overstate income by `budget`. With equal parts,
-    /// one law may be exceeded by the power that is worth its part at the
-    /// highest price.
+    /// Income that each law may overstate if all together may overstate it by
+    /// `budget`.
+    fn part(&self, budget: f64) -> f64 {
+        let units = self.units.iter().flatten().count() + self.stations.len();
+        let steps = units * self.hours.len();
+        budget / (self.tunnels.len() + self.passages.len() + steps + self.laws.len()).max(1) as f64
+    }
+
+    /// The laws beyond which a point lies by more than their part of `budget`,
+    /// each with the excess that is worth its part.
+    pub(super) fn exceeded(&self, point: &[f64], budget: f64) -> Vec<(&Law, f64)> {
+        let part = self.part(budget);
+        let laws = self
+            .laws
+            .iter()
+            .map(|law| (law, PHYSICAL.max(part / law.income(point))));
+        laws.filter(|(law, tolerance)| law.excess(point) > *tolerance)
+            .collect()
+    }
+
+    /// Tangents and unit planes that a point of the master violates by more
+    /// power than is worth their part of `budget` at the highest price.
     pub(super) fn violated(&self, x: impl Fn(VarId) -> f64, budget: f64) -> Vec<Cut> {
         let mut rows = Vec::new();
-        let steps = self.hours.len();
-        let units = self.units.iter().flatten().count() + self.stations.len();
-        let part =
-            budget / (self.tunnels.len() + self.passages.len() + units * steps).max(1) as f64;
+        let part = self.part(budget);
         let excess = |t: usize| {
             (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * WATER_WEIGHT)
         };

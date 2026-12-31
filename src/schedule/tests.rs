@@ -774,7 +774,8 @@ fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
             coupled_upper_bound: None,
             known: None,
         };
-        ObjectiveBound::new(problem, &schedule, BoundScope::Case, &relaxation)
+        let compared = problem.compared(&schedule);
+        ObjectiveBound::new(problem, compared, BoundScope::Case, &relaxation)
     };
     assert_eq!(compare(7e-6).unwrap().upper_bound, schedule.objective);
     assert!(compare(1e-4).is_err());
@@ -782,7 +783,7 @@ fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
 
 #[test]
 fn interrupted_tightening_keeps_the_existing_case_bound() {
-    use crate::optimization::bound::{Search, UpperBound};
+    use crate::optimization::bound::{Goal, Search, UpperBound, Value};
     use std::time::Instant;
     let case = reservoir_case();
     let public = Problem::new(&case).unwrap();
@@ -794,15 +795,15 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         .unwrap();
     let bound = report.bound.expect("a finite bound");
     let problem = &public.problem;
-    let schedule = &report.schedule;
+    let schedule = problem.compared(&report.schedule);
     // An expired allowance must not discard a prior same-grid bound.
     let expired = Deadline::after(Instant::now(), 0.);
     let interrupted = problem
         .solve_relaxation(
             Search::Tighten(schedule, UpperBound::stated(bound.upper_bound)),
             expired,
-            0.,
-            &|_| None,
+            Goal::within(0.),
+            &|_| Value::default(),
         )
         .unwrap();
     assert_eq!(interrupted.upper_bound.income(), bound.upper_bound);
@@ -811,8 +812,8 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         problem.solve_relaxation(
             Search::Bound(schedule, BoundScope::Case),
             expired,
-            0.,
-            &|_| None,
+            Goal::within(0.),
+            &|_| Value::default(),
         ),
         Err(Error::TimeLimit)
     ));
@@ -855,29 +856,72 @@ fn shallow_lake_case(prices: Vec<f64>) -> ScheduleCase {
 /// Only the bound can then tell what the best one earns, so a row that cuts it
 /// off anywhere in the tree shows.
 fn understated(case: &ScheduleCase) -> (f64, f64) {
-    use crate::optimization::bound::Search;
+    use crate::optimization::bound::{Compared, Goal, Search, Value};
     let public = Problem::new(case).unwrap();
     let options = SolveOptions {
         max_relative_gap: Some(0.02),
         time_limit: 20.,
         ..Default::default()
     };
-    let mut known = public.solve(&options).unwrap().schedule.into_inner();
-    let best = public.reconstruct(&known.controls().unwrap()).unwrap();
-    let best = best.objective;
-    known.objective = (1. - 2e-3) * best;
-    let income = known.objective;
-    let known = VerifiedSchedule::new(known).unwrap();
+    let schedule = &public.solve(&options).unwrap().schedule;
+    let best = public.problem.compared(schedule).on_case.unwrap();
+    let income = Some((1. - 2e-3) * best);
+    let known = Compared {
+        schedule,
+        on_case: income,
+    };
     let relaxation = public
         .problem
         .solve_relaxation(
-            Search::Improve(&known, BoundScope::Case),
+            Search::Improve(known, BoundScope::Case),
             Deadline::after(std::time::Instant::now(), 0.5),
-            1e-4,
-            &|_| Some(income),
+            Goal::within(1e-4),
+            &|_| Value {
+                income,
+                on_case: income,
+            },
         )
         .unwrap();
     (relaxation.upper_bound.income(), best)
+}
+
+/// Finer steps can resolve a limit that the steps of the case cannot, and then
+/// allow a higher income. The bound concerns the steps of the case, so such an
+/// income must not end the search.
+#[test]
+fn an_income_on_finer_steps_does_not_end_the_search() {
+    use crate::optimization::bound::{Compared, Goal, Search, Value};
+    let case = shallow_lake_case(vec![30., 60., 45.]);
+    let public = Problem::new(&case).unwrap();
+    let schedule = &public.solve(&SolveOptions::default()).unwrap().schedule;
+    let bound = |income: Option<f64>| {
+        let found = Compared {
+            schedule,
+            on_case: None,
+        };
+        let goal = Goal {
+            gap: 1e-3,
+            tighten: false,
+        };
+        let relaxation = public.problem.solve_relaxation(
+            Search::Improve(found, BoundScope::Case),
+            Deadline::after(std::time::Instant::now(), 20.),
+            goal,
+            &|_| Value {
+                income,
+                on_case: None,
+            },
+        );
+        relaxation.unwrap().upper_bound.income()
+    };
+    let expected = bound(None);
+    for share in [0.9, 1., 1.1] {
+        let bound = bound(Some(share * expected));
+        assert!(
+            (bound - expected).abs() < 1e-3 * expected,
+            "{bound} for {expected}"
+        );
+    }
 }
 
 /// Random prices, volumes and losses, with a second lake at the intake or behind

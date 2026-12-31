@@ -34,8 +34,28 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
-/// Value of a plan's verified schedule in currency.
-pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
+/// Greatest incomes of verified schedules, in currency. `None` without one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Value {
+    /// On the steps of each schedule, which can be finer than those of the case.
+    pub income: Option<f64>,
+    /// On the steps of the case, which the upper bound concerns. Only this income
+    /// may end the search or part of the tree.
+    pub on_case: Option<f64>,
+}
+
+impl Value {
+    pub fn max(self, other: Self) -> Self {
+        let greatest = |a: Option<f64>, b| a.into_iter().chain(b).reduce(f64::max);
+        Self {
+            income: greatest(self.income, other.income),
+            on_case: greatest(self.on_case, other.on_case),
+        }
+    }
+}
+
+/// Value of a plan.
+pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Value + Sync + 'a;
 
 /// Tunnel and unit laws near the trajectory that follows from controls.
 pub(super) type Laws<'a> = dyn Fn(&Controls) -> Option<Linearization> + Sync + 'a;
@@ -102,8 +122,7 @@ struct Queue {
     /// Threads at work on anything but a station.
     busy: usize,
     closed: bool,
-    /// Greatest income of a verified schedule, in units of the objective.
-    best: f64,
+    best: Value,
     /// The same plan can appear in several parts of the tree.
     dispatched: BTreeSet<DiscreteControls>,
 }
@@ -173,6 +192,7 @@ struct Planner<'a> {
     /// Units that are decided together.
     stations: Vec<Vec<usize>>,
     deadline: Deadline,
+    /// Currency per unit of the master's objective.
     scale: f64,
 }
 
@@ -184,15 +204,14 @@ impl Planner<'_> {
             return;
         }
         drop(queue);
-        if let Some(income) = (self.dispatch)(candidate).map(|v| v / self.scale) {
-            work.update(|queue| {
-                if income > queue.best {
-                    queue.best = income;
-                    queue.turns.plan = Some(Arc::new(candidate.plan.clone()));
-                    queue.turns.left = queue.turns.stations;
-                }
-            });
-        }
+        let value = (self.dispatch)(candidate);
+        work.update(|queue| {
+            if value.income > queue.best.income {
+                queue.turns.plan = Some(Arc::new(candidate.plan.clone()));
+                queue.turns.left = queue.turns.stations;
+            }
+            queue.best = queue.best.max(value);
+        });
     }
 
     /// Find the plan of a task. A start is rounded first, then waits to be
@@ -223,7 +242,8 @@ impl Planner<'_> {
                     return None;
                 }
                 let point = program.optimum(deadline)?.point;
-                let better = program.value(&point) > work.lock().best;
+                let income = program.value(&point) * self.scale;
+                let better = Some(income) > work.lock().best.income;
                 better
                     .then(|| completion::rounded(&program, &point, columns))
                     .flatten()
@@ -262,15 +282,15 @@ impl Dispatcher {
         laws: &'env Laws<'env>,
         columns: CommandColumns,
         deadline: Deadline,
-        known: Option<(f64, DiscreteControls)>,
+        known: Option<(Value, DiscreteControls)>,
         scale: f64,
     ) -> Self {
         let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
         let threads = processors.saturating_sub(1).max(1);
-        let (best, plan) = known.unzip();
+        let (found, plan) = known.unzip();
         let stations = columns.stations();
         let queue = Queue {
-            best: best.map_or(f64::NEG_INFINITY, |v| v / scale),
+            best: found.unwrap_or_default(),
             turns: Turns {
                 plan: plan.map(Arc::new),
                 stations: stations.len(),
@@ -333,20 +353,25 @@ impl Dispatcher {
         self.work.lock().pending() < self.threads
     }
 
-    /// Best dispatched value in units of the master's objective, or −∞.
-    pub fn best(&self) -> f64 {
+    /// Greatest incomes so far.
+    pub fn found(&self) -> Value {
         self.work.lock().best
     }
 
-    /// Whether a plan gave a verified schedule.
-    pub fn found(&self) -> bool {
-        self.best().is_finite()
+    /// Greatest income on the steps of the case in units of the master's
+    /// objective, or −∞.
+    pub fn on_case(&self) -> f64 {
+        self.scaled(self.found())
     }
 
-    /// Wait for all work but the turns of stations, or until an income of
-    /// `enough` is found.
+    fn scaled(&self, value: Value) -> f64 {
+        value.on_case.map_or(f64::NEG_INFINITY, |v| v / self.scale)
+    }
+
+    /// Wait for all work but the turns of stations, or until an
+    /// income of [`Self::on_case`] is `enough`.
     pub fn finish(&self, enough: impl Fn(f64) -> bool) -> Result<(), Error> {
-        let busy = |q: &mut Queue| !q.closed && q.pending() > 0 && !enough(q.best);
+        let busy = |q: &mut Queue| !q.closed && q.pending() > 0 && !enough(self.scaled(q.best));
         let queue = self.work.changed.wait_while(self.work.lock(), busy);
         if queue.unwrap().closed {
             return Err(Error::Solver("a dispatch thread ended".into()));

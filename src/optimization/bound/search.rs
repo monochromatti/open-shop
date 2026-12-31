@@ -5,28 +5,38 @@
 //! every node the physics enters in four ways:
 //!
 //! ```text
-//!   prune    bound of the node ≤ best dispatched value + tolerance
+//!   prune    bound of the node ≤ best value on the steps of the case + gap
 //!   cut      add the turbine and friction laws violated by its solution,
-//!            and planes around the laws over the ranges of the node
-//!   divide   split the range of a volume, flow or head whose law costs
-//!            the relaxation the most, also below a complete plan
+//!            and planes around the laws over the ranges of the node, as
+//!            long as they lower its bound
+//!   divide   split a decision or, below a complete plan if a gap was asked
+//!            for, halve the range of the volume, flow or head whose laws then
+//!            take the most income from the solution
 //!   value    a complete plan is worth what nonlinear dispatch, reconstruction
 //!            and replay make of it, never what the relaxation estimates
 //! ```
 //!
-//! The best value therefore always belongs to a verified schedule. A plan
-//! leaves the tree once the laws explain too little of its gap for a division
-//! to pay. Local dispatch does not prove that the plan has no better flows, so
-//! the bound of its node then stays in the reported upper bound.
+//! The best value therefore always belongs to a verified schedule. The node with
+//! the highest bound comes first, since only it limits the result. The bound
+//! concerns the steps of the case, so a schedule that needs finer ones can be the
+//! best but ends nothing.
+//!
+//! No approximation is refined beyond the requested gap. All laws together may
+//! overstate income by a share of it, and each law by an equal part. A plan
+//! leaves the tree once it breaks no law by more. Local dispatch does not prove
+//! that the plan has no better flows, so the bound of its node then stays in the
+//! reported upper bound.
 
 use super::{
+    Goal,
     cuts::{Cut, EnergyRows, Exclusion},
     dispatcher::{Dispatcher, Start},
-    income::{Objective, UpperBound, smallest},
-    local::{Law, Region, column},
+    income::{UpperBound, smallest},
+    local::Law,
     master::CommandColumns,
+    model::Cuts,
     program::Program,
-    scip::{Narrowed, Node, add_everywhere, narrow, set_cutoff},
+    scip::{Handled, Node, halves, narrow, set_cutoff},
 };
 use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
 use crate::{Error, deadline::Deadline};
@@ -43,25 +53,10 @@ use oximo::{
 };
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::BTreeMap,
     rc::Rc,
     time::{Duration, Instant},
 };
-
-/// Share of a law's excess that a closer row must remove to be added.
-const CUT_GAIN: f64 = 0.2;
-/// Share of the income from all excesses, or of a complete plan's gap, below which
-/// a law is left alone.
-const LEAST_LOSS: f64 = 1e-3;
-/// Least income from the excesses of a complete plan, as a multiple of its gap, for
-/// a division. The linear program loses only part of this income when rows meet
-/// their laws, and laws outside the tree make up the rest of the gap.
-const EXPLAINED: f64 = 2.5;
-/// Share of the time in which the root may narrow the ranges of flows, heads
-/// and volumes.
-const NARROWING: f64 = 0.4;
-/// Rounds of cuts at one node before branching.
-const CUT_ROUNDS: usize = 4;
 
 /// Objective values here are in units of the master's objective.
 struct State {
@@ -77,13 +72,14 @@ struct State {
     dispatcher: Dispatcher,
     /// Largest bound of a complete plan that left the tree by [`Self::leave`].
     removed: f64,
-    /// Gap relative to the best verified value at which to stop.
-    gap: f64,
-    /// The node visited last and how often its relaxation was solved.
+    goal: Goal,
+    /// The node visited last, and its bound before the latest rows.
     node: usize,
-    rounds: usize,
-    /// Income that the row "income" demands.
-    demanded: f64,
+    cut: f64,
+    /// Bound of the root before its ranges were narrowed last, for the target
+    /// `narrowed_to`.
+    narrowed: f64,
+    narrowed_to: f64,
     /// When the root stops narrowing ranges.
     narrow_until: Instant,
 }
@@ -103,7 +99,7 @@ fn target(best: f64, gap: f64) -> f64 {
 impl State {
     /// The bound at which the search may stop.
     fn target(&self) -> f64 {
-        target(self.dispatcher.best(), self.gap)
+        target(self.dispatcher.on_case(), self.goal.gap)
     }
 
     /// The objective of the master at a point.
@@ -111,89 +107,62 @@ impl State {
         self.cost.iter().map(|&(v, c)| c * x(v)).sum::<f64>() + self.cost_offset
     }
 
-    /// Whether a point decides everything.
-    fn whole(&self, x: impl Fn(VarId) -> f64) -> bool {
-        let distance = |v: VarId| (x(v) - x(v).round()).abs();
-        self.columns.decisions().all(|v| distance(v) < PHYSICAL)
+    /// The columns of the laws beyond which a node's solution lies by more than
+    /// their part of `budget`, each with these laws.
+    fn undivided(&self, node: &Node, budget: f64) -> BTreeMap<usize, Vec<&Law>> {
+        let mut columns = BTreeMap::<_, Vec<_>>::new();
+        let budget = budget * self.dispatcher.scale;
+        for (law, _) in self.energy.exceeded(&node.region.point, budget) {
+            for i in law.columns() {
+                columns.entry(i).or_default().push(law);
+            }
+        }
+        columns.retain(|&i, _| node.region.width(i) > PHYSICAL);
+        columns
     }
 
-    /// Add closer rows around the laws beyond which a node's solution lies, and
-    /// the tangents and planes it violates. Returns whether any was added.
+    /// The column whose laws take the most income from a node's solution once its
+    /// range is halved, or the widest if none takes any. `None` if every law is
+    /// close enough. Ranges halve, so the divisions of a plan come to an end.
+    fn division(&self, node: &Node, budget: f64) -> Option<usize> {
+        let mut half = node.region.clone();
+        let taken = self.undivided(node, budget).into_iter().map(|(i, laws)| {
+            let range = half.ranges[i];
+            let [low, high] = halves(range);
+            half.ranges[i] = if half.point[i] < low.max { low } else { high };
+            let taken: f64 = laws.iter().map(|law| law.taken(&half)).sum();
+            half.ranges[i] = range;
+            (i, taken)
+        });
+        let width = |i: usize| node.region.width(i);
+        let most = taken.max_by(|a, b| {
+            let widths = width(a.0).total_cmp(&width(b.0));
+            a.1.total_cmp(&b.1).then(widths)
+        });
+        most.map(|(i, _)| i)
+    }
+
+    /// Closer rows around the laws beyond which a node's solution lies, and the
+    /// tangents and planes it violates. `None` if there are none.
     fn cut(
         &self,
         solver: &mut ScipConstraintContext<'_>,
         node: &Node,
-        bound: f64,
-    ) -> Result<bool, SolverError> {
-        let mut added = false;
-        let laws = self.exceeded(&node.region);
-        let budget = self.budget(bound);
-        let total: f64 = laws.iter().map(|l| l.income).sum();
-        for Exceeded {
-            law,
-            excess,
-            income,
-        } in laws
-        {
-            if income < LEAST_LOSS * total.max(budget / GAP_SHARE) {
-                continue;
-            }
-            if let Some(row) = law.closer(node)
-                && row.excess(|v| node.region.point[v.index()]) >= (CUT_GAIN * excess).max(PHYSICAL)
-            {
-                row.add(&solver.context)?;
-                added = true;
-            }
-        }
-        let x = |v: VarId| node.region.point[v.index()];
-        for row in self.energy.violated(x, budget * self.dispatcher.scale) {
-            add_everywhere(solver, row, "law")?;
-            added = true;
-        }
-        Ok(added)
+        budget: f64,
+    ) -> Result<Option<Handled>, SolverError> {
+        let budget = budget * self.dispatcher.scale;
+        let laws = self.energy.exceeded(&node.region.point, budget);
+        let closer = laws
+            .into_iter()
+            .filter_map(|(law, excess)| law.closer(node, excess));
+        let everywhere = (self.energy).violated(|v| node.region.point[v.index()], budget);
+        node.add(solver, everywhere, closer.collect())
     }
 
     /// Income by which the laws may be exceeded.
     fn budget(&self, bound: f64) -> f64 {
-        let best = self.dispatcher.best();
-        budget(self.gap, if best.is_finite() { best } else { bound })
-    }
-
-    /// Every law beyond which the solution of a node lies.
-    fn exceeded(&self, node: &Region) -> Vec<Exceeded<'_>> {
-        let laws = self.energy.laws.iter().map(|law| {
-            let excess = law.excess(&node.point);
-            let income = excess * law.income(&node.point) / self.dispatcher.scale;
-            Exceeded {
-                law,
-                excess,
-                income,
-            }
-        });
-        laws.filter(|l| l.income > 0.).collect()
-    }
-
-    /// The column whose range to divide first, that of the law whose excess is
-    /// worth most. `None` if the laws are worth next to nothing or explain too
-    /// little of the gap of a complete plan.
-    fn division(&self, node: &Region, bound: f64, complete: bool) -> Option<VarId> {
-        // The result is no closer than the bound of a plan that left the tree.
-        if bound <= self.removed {
-            return None;
-        }
-        let gap = bound - self.target();
-        let mut laws = self.exceeded(node);
-        let total: f64 = laws.iter().map(|l| l.income).sum();
-        // Next to the target, excesses worth nearly nothing would still explain
-        // the gap of a node, and dividing would go on for long.
-        if total < GAP_SHARE * self.budget(bound) || complete && total < EXPLAINED * gap {
-            return None;
-        }
-        // A complete plan leaves nothing else to decide.
-        let share = if complete { LEAST_LOSS } else { 1. };
-        laws.retain(|l| l.income > share * gap);
-        laws.sort_by(|a, b| b.income.total_cmp(&a.income));
-        laws.iter().find_map(|l| l.law.division(node))
+        let best = self.dispatcher.on_case();
+        budget(self.goal.gap, if best.is_finite() { best } else { bound })
     }
 
     /// Take the complete plan of a node out of its subtree and keep its
@@ -205,57 +174,89 @@ impl State {
         context: &ScipContext<'_>,
         node: &Node,
         bound: f64,
-    ) -> Result<(), SolverError> {
+    ) -> Result<Handled, SolverError> {
         self.removed = self.removed.max(bound);
         let plan = self.columns.plan(|v| node.region.point[v.index()]);
         let Exclusion(others) = self.columns.another_plan(&plan);
-        node.confine(others).add(context)
+        node.leave(context, others)
     }
 
     /// Narrow the ranges at the root to those of schedules that earn more than
-    /// the target. The first call at a new target demands that income by a row.
-    /// The next one, with the linear program solved again, narrows the ranges.
-    ///
-    /// `None` if nothing changed. SCIP shows the solution of a linear program
-    /// only once, so the node must then be divided or left at once.
+    /// the target. `None` if nothing changed.
     fn narrow(
-        &mut self,
-        solver: &mut ScipConstraintContext<'_>,
-    ) -> Result<Option<ConshdlrResult>, SolverError> {
-        if self.demanded < self.target() {
-            self.demanded = self.target();
-            // It cuts off schedules below the target, under which no result falls.
-            let income = Cut {
-                terms: self.cost.iter().map(|&(v, c)| (v, -c)).collect(),
-                upper: self.cost_offset - self.demanded,
-            };
-            add_everywhere(solver, income, "income")?;
-            return Ok(Some(ConshdlrResult::ConsAdded));
-        }
-        let arguments = self.energy.laws.iter().flat_map(Law::arguments);
-        let columns = arguments.flat_map(|x| x.form.coefficients.keys().copied());
-        let columns: BTreeSet<_> = columns.collect();
-        let columns: Vec<_> = columns.into_iter().map(column).collect();
-        let narrowed = narrow(&solver.context, &columns, self.narrow_until)?;
-        if !matches!(narrowed, Narrowed::Changed { further: true }) {
-            self.narrow_until = Instant::now();
-        }
-        self.rounds = 0;
-        Ok(match narrowed {
-            Narrowed::Empty => Some(ConshdlrResult::CutOff),
-            Narrowed::Same => None,
-            Narrowed::Changed { .. } => Some(ConshdlrResult::ReducedDom),
-        })
+        &self,
+        context: &ScipContext<'_>,
+        node: &Node,
+        budget: f64,
+    ) -> Result<Option<Handled>, SolverError> {
+        let columns = self.undivided(node, budget).into_keys();
+        let income = Cut {
+            terms: self.cost.iter().map(|&(v, c)| (v, -c)).collect(),
+            upper: self.cost_offset - self.target(),
+        };
+        narrow(context, columns, &income, self.narrow_until)
     }
-}
 
-/// A law beyond which a point lies.
-struct Exceeded<'a> {
-    law: &'a Law,
-    /// In units of the law's rows.
-    excess: f64,
-    /// What the excess is worth, in units of the objective.
-    income: f64,
+    fn visit(&mut self, solver: &mut ScipConstraintContext<'_>) -> Result<Handled, SolverError> {
+        let node = Node::visited(&solver.context, self.count)?;
+        let x = |v: VarId| node.region.point[v.index()];
+        let (bound, target) = (self.value(x), self.target());
+        if target.is_finite() {
+            set_cutoff(&solver.context, target)?;
+        }
+        if bound <= target {
+            return Ok(node.cut_off());
+        }
+
+        // Rows and narrower ranges pay as long as they lower the bound by more
+        // than the laws may overstate it.
+        let budget = self.budget(bound);
+        if self.node != node.number() {
+            (self.node, self.cut) = (node.number(), f64::INFINITY);
+        }
+        if self.cut - bound > budget {
+            self.cut = bound;
+            if let Some(handled) = self.cut(solver, &node, budget)? {
+                return Ok(handled);
+            }
+        }
+
+        // Plans seen on the way are valued whether or not their node still
+        // overstates the stored energy.
+        let undecided = node.decide(self.columns.decisions());
+        if undecided.is_none() {
+            self.dispatcher.submit(self.columns.exact(x));
+        } else if let Some(program) = &self.program
+            && self.dispatcher.idle()
+        {
+            let (program, point) = (program.clone(), node.region.point.clone());
+            self.dispatcher.plan_near(Start { program, point });
+        }
+        if self.narrowed_to < target {
+            (self.narrowed_to, self.narrowed) = (target, f64::INFINITY);
+        }
+        if node.is_root()
+            && self.narrowed - bound > budget
+            && Instant::now() < self.narrow_until
+            && target.is_finite()
+        {
+            (self.narrowed, self.cut) = (bound, f64::INFINITY);
+            if let Some(handled) = self.narrow(&solver.context, &node, budget)? {
+                return Ok(handled);
+            }
+        }
+        if let Some(handled) = undecided {
+            return Ok(handled);
+        }
+        // The result is no closer than the bound of a plan that left the tree.
+        if self.goal.tighten
+            && bound > self.removed
+            && let Some(column) = self.division(&node, budget)
+        {
+            return node.halve(&mut solver.context, column);
+        }
+        self.leave(&solver.context, &node, bound)
+    }
 }
 
 struct Physics(Rc<RefCell<State>>);
@@ -275,58 +276,7 @@ impl ScipConstraintHandler for Physics {
         &mut self,
         solver: &mut ScipConstraintContext<'_>,
     ) -> Result<ConshdlrResult, SolverError> {
-        let state = &mut *self.0.borrow_mut();
-        let node = Node::visited(&solver.context, state.count)?;
-        let x = |v: VarId| node.region.point[v.index()];
-        let bound = state.value(x);
-        if state.dispatcher.found() {
-            set_cutoff(&solver.context, state.target())?;
-        }
-        if bound <= state.target() {
-            return Ok(ConshdlrResult::CutOff);
-        }
-
-        if state.node != node.number() {
-            (state.node, state.rounds) = (node.number(), 0);
-        }
-        state.rounds += 1;
-        let integral = state.whole(x);
-        if (integral || state.rounds <= CUT_ROUNDS) && state.cut(solver, &node, bound)? {
-            return Ok(ConshdlrResult::ConsAdded);
-        }
-
-        let State {
-            columns,
-            program,
-            dispatcher,
-            ..
-        } = state;
-        // Plans seen on the way are valued whether or not their node still
-        // overstates the stored energy.
-        if integral {
-            dispatcher.submit(columns.exact(x));
-        } else if let Some(program) = program
-            && dispatcher.idle()
-        {
-            let (program, point) = (program.clone(), node.region.point.clone());
-            dispatcher.plan_near(Start { program, point });
-        }
-        if node.is_root()
-            && state.dispatcher.found()
-            && Instant::now() < state.narrow_until
-            && let Some(result) = state.narrow(solver)?
-        {
-            return Ok(result);
-        }
-        if let Some(column) = state.division(&node.region, bound, integral) {
-            node.divide(&mut solver.context, column)?;
-            return Ok(ConshdlrResult::Branched);
-        }
-        if integral {
-            state.leave(&solver.context, &node, bound)?;
-            return Ok(ConshdlrResult::ConsAdded);
-        }
-        Ok(ConshdlrResult::Feasible)
+        Ok(self.0.borrow_mut().visit(solver)?.into())
     }
 }
 
@@ -349,18 +299,22 @@ pub(super) fn order_equal_units(model: &Model, columns: &CommandColumns) {
 
 /// Search every plan. The result is an upper bound for the whole case, not
 /// above the known one, `upper`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn search(
-    model: &Model,
-    energy: EnergyRows,
+    cuts: Cuts<'_>,
     columns: CommandColumns,
-    program: Option<Program>,
     dispatcher: Dispatcher,
-    objective: &Objective,
     upper: Option<UpperBound>,
     deadline: Deadline,
-    gap: f64,
 ) -> Result<UpperBound, Error> {
+    let Cuts {
+        model,
+        implied_upper,
+        energy,
+        income: objective,
+        goal,
+        ..
+    } = cuts;
+    let program = Program::new(model, implied_upper, GAP_SHARE * budget(goal.gap, 1.));
     let (cost, cost_offset) = {
         let arena = model.arena();
         let income = model
@@ -379,11 +333,13 @@ pub(super) fn search(
         count: model.num_variables(),
         dispatcher,
         removed: f64::NEG_INFINITY,
-        gap,
+        goal,
         node: 0,
-        rounds: 0,
-        demanded: f64::NEG_INFINITY,
-        narrow_until: Instant::now() + Duration::from_secs_f64(deadline.remaining() * NARROWING),
+        cut: f64::INFINITY,
+        narrowed: f64::INFINITY,
+        narrowed_to: f64::NEG_INFINITY,
+        // The tree needs time as well, so the root takes at most half.
+        narrow_until: Instant::now() + Duration::from_secs_f64(deadline.remaining() / 2.),
     };
     let reached = |upper: UpperBound| upper.income() / objective.unit <= state.target();
     if deadline.remaining() < 0.01 || upper.is_some_and(reached) {
@@ -421,12 +377,12 @@ pub(super) fn search(
         .bool_param("presolving/donotmultaggr", true)
         // This presolver substitutes volumes in spite of the two settings above.
         .int_param("presolving/milp/maxrounds", 0)
+        // Always go on with the highest bound.
+        .int_param("nodeselection/bfs/stdpriority", 1_000_000)
+        .int_param("nodeselection/bfs/maxplungedepth", 0)
         // Flows start dispatch at the replay's limits, not beyond them.
         .real_param("numerics/feastol", LINEAR)
-        .int_param("timing/clocktype", 2)
-        // Trial branchings may use at most half the simplex iterations
-        // spent on nodes, without SCIP's large allowance at the root.
-        .int_param("branching/relpscost/sbiterofs", 1000);
+        .int_param("timing/clocktype", 2);
     let result = solver
         .solve(model, &options)
         .map_err(|e| Error::Solver(e.to_string()))?;
@@ -439,15 +395,14 @@ pub(super) fn search(
     let open = open.max(state.removed);
     // Plans still in work can close what is left of the gap. If the steps of the
     // case allow no plan, dispatch may still find a schedule on finer ones.
-    let gap = state.gap;
-    let closed = |best: f64| best.is_finite() && open <= target(best, gap);
+    let closed = |best: f64| best.is_finite() && open <= target(best, goal.gap);
     state.dispatcher.finish(closed)?;
-    if open == f64::NEG_INFINITY && !state.dispatcher.found() {
+    let tree = objective.bound(open.max(state.target()));
+    if open == f64::NEG_INFINITY && tree.is_none() {
         return Err(Error::Infeasible(
             "limits, water balances and operating ranges contradict each other".into(),
         ));
     }
-    let tree = objective.bound(open.max(state.target()));
     smallest(tree, upper).ok_or_else(|| {
         if deadline.remaining() < 0.01 {
             Error::TimeLimit

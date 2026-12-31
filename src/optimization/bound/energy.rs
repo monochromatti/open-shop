@@ -51,6 +51,23 @@ use crate::{
 use oximo::prelude::*;
 use std::cell::RefCell;
 
+/// Flow in all open positions of a tunnel together, which may also be closed unless
+/// it is `always` open.
+fn flow_range(rated: Bounds, always: bool, branches: &[Branch<'_>]) -> Bounds {
+    let closed = (!always).then_some(Bounds::new(0., 0.));
+    let ranges = branches.iter().map(|b| b.range).chain(closed);
+    let union = |a: Bounds, b: Bounds| Bounds::new(a.min.min(b.min), a.max.max(b.max));
+    let Some(range) = ranges.reduce(union).filter(|_| !branches.is_empty()) else {
+        return Bounds::new(0., 0.);
+    };
+    let (min, max) = (range.min.max(rated.min), range.max.min(rated.max));
+    if min <= max {
+        Bounds::new(min, max)
+    } else {
+        rated
+    }
+}
+
 /// A head above the datum, and its range.
 #[derive(Clone, Copy)]
 struct Head<'m> {
@@ -58,9 +75,10 @@ struct Head<'m> {
     range: Bounds,
 }
 
-/// Share of the highest price that ranks laws where the price is lower. Water
-/// without a price in one step still has one in others.
-const LEAST_PRICE: f64 = 0.02;
+/// Greatest magnitude in a range.
+fn greatest(range: Bounds) -> f64 {
+    range.min.abs().max(range.max.abs())
+}
 
 fn highest_price(problem: &PreparedProblem<'_>) -> f64 {
     problem
@@ -386,6 +404,20 @@ impl<'a, 'm> Account<'a, 'm> {
             .fold(self.network.zero, |sum, q| sum + q)
     }
 
+    /// Greatest total flow of the tunnels of reservoir `r` and of the units that
+    /// draw from it.
+    fn pressurized(&self, r: usize, t: usize) -> f64 {
+        let (problem, j) = (self.problem, self.problem.mesh.interval[t]);
+        let topology = &problem.data.topology;
+        let units = topology.unit_incidence[r].iter();
+        let units = units.filter(|&&(_, sign)| sign < 0.);
+        let units = units.map(|&(g, _)| problem.data.operating.units[g][j].flow.max.max(0.));
+        let links = topology.tunnel_incidence[r].iter();
+        let links = links.filter(|&&(e, _)| topology.tunnels[e].link().is_some());
+        let flows = links.map(|&(e, _)| greatest(self.master.tunnel_bounds(problem, e, t)));
+        units.chain(flows).sum()
+    }
+
     /// Keep a law for the tree and add its planes over all that the case allows.
     fn hold(&self, law: Law) {
         for plane in law.planes() {
@@ -414,17 +446,15 @@ impl<'a, 'm> Account<'a, 'm> {
             },
             chosen: None,
             scale: self.s,
-            gain: self.gain(t),
-            carrier: None,
+            worth: self.worth(t) * self.s,
+            through: None,
         });
         Ok(())
     }
 
-    /// Income from one m³/s · m over step `t`, in currency.
-    fn gain(&self, t: usize) -> f64 {
-        let (mesh, prices) = (&self.problem.mesh, &self.problem.data.operating.prices);
-        let price = prices[mesh.interval[t]].max(LEAST_PRICE * highest_price(self.problem));
-        price * mesh.dt[t] * WATER_WEIGHT
+    /// Most income from one m³/s · m over step `t`, in currency.
+    fn worth(&self, t: usize) -> f64 {
+        highest_price(self.problem) * self.problem.mesh.dt[t] * WATER_WEIGHT
     }
 
     /// Planes on both sides of `y = q h` for a flow that is zero at `u = 0` and at
@@ -591,7 +621,7 @@ impl<'a, 'm> Account<'a, 'm> {
         branches: &mut [Branch<'m>],
     ) -> Result<Vec<TunnelStep>, Error> {
         let (problem, model, s) = (self.problem, self.model, self.s);
-        let (t, zero) = (step.t, self.network.zero);
+        let t = step.t;
         let topology = &problem.data.topology;
         let tunnel = &topology.tunnels[e];
         let a = tunnel.source();
@@ -605,28 +635,9 @@ impl<'a, 'm> Account<'a, 'm> {
         let q = self.network.tunnel[e][t];
         let rated = self.master.tunnel_bounds(problem, e, t);
         let positions = &problem.data.operating.tunnels[e][step.j].positions;
-        let flow = if branches.is_empty() {
-            Bounds::new(0., 0.)
-        } else {
-            let mut lo = branches
-                .iter()
-                .map(|b| b.range.min)
-                .fold(f64::INFINITY, f64::min);
-            let mut hi = branches
-                .iter()
-                .map(|b| b.range.max)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if positions.iter().any(|p| !p.conducts) {
-                lo = lo.min(0.);
-                hi = hi.max(0.);
-            }
-            let (lo, hi) = (lo.max(rated.min), hi.min(rated.max));
-            if lo <= hi { Bounds::new(lo, hi) } else { rated }
-        };
+        let flow = flow_range(rated, positions.iter().all(|p| p.conducts), branches);
         let (x, loss) = (entering * s, lost * s);
-        let most = flow.min.abs().max(flow.max.abs());
-        let reach = |h: Bounds| most * h.min.abs().max(h.max.abs()) / s;
-        let span = reach(from.range);
+        let span = greatest(flow) * greatest(from.range) / s;
         model.set_bounds(entering, -span, span)?;
         self.product(t, x, (q, flow), from, Side::Above)?;
         let Some(link) = tunnel.receiving_link() else {
@@ -643,28 +654,7 @@ impl<'a, 'm> Account<'a, 'm> {
         step.leaving[a] = step.leaving[a] + x;
         step.leaving[b] = step.leaving[b] - x + loss;
 
-        // R|q|³ is convex: no loss exceeds its chord at the largest R.
-        let open = positions.iter().filter(|p| p.conducts);
-        let largest = open.map(|p| p.resistance_max).fold(0., f64::max);
-        // Near its sill a passage has no largest R, but the ends limit the loss.
-        let cube = |q: f64| largest * q.abs().powi(3);
-        let drop = (from.range.max - to.range.min).max(to.range.max - from.range.min);
-        let greatest = if largest.is_finite() {
-            cube(most)
-        } else {
-            most * drop.max(0.)
-        };
-        model.set_bounds(lost, 0., greatest / s)?;
-        if flow.max > flow.min && largest.is_finite() {
-            let slope = (cube(flow.max) - cube(flow.min)) / (flow.max - flow.min);
-            let offset = cube(flow.min) - slope * flow.min;
-            constraint!(model, loss / s <= (q * slope + offset) / s);
-        }
-        let several = branches.len() > 1;
-        let supplied = self.supplied(e, step.j);
-        let mut sum = zero;
-        let mut laws = Vec::new();
-        for branch in branches {
+        for branch in branches.iter_mut() {
             // At levels known from storage, discharge and level difference
             // determine each other at a given position.
             branch.entering = Some((
@@ -672,11 +662,48 @@ impl<'a, 'm> Account<'a, 'm> {
                 id(entering),
                 self.datum[a],
             ));
+        }
+        self.friction(step, e, (q, flow), lost, branches)
+    }
+
+    /// Energy lost to friction in tunnel `e` at a flow. Returns the law of each open
+    /// gate position.
+    fn friction(
+        &self,
+        step: &Step<'m>,
+        e: usize,
+        (q, flow): (Expr<'m>, Bounds),
+        lost: Expr<'m>,
+        branches: &mut [Branch<'m>],
+    ) -> Result<Vec<TunnelStep>, Error> {
+        let (problem, model, s, t) = (self.problem, self.model, self.s, step.t);
+        let link = problem.data.topology.tunnels[e].receiving_link();
+        let [from, to] = link.expect("a tunnel to a node").ends.map(|n| step.head[n]);
+        // R|q|³ is convex: no loss exceeds its chord at the largest R.
+        let positions = &problem.data.operating.tunnels[e][step.j].positions;
+        let open = positions.iter().filter(|p| p.conducts);
+        let largest = open.map(|p| p.resistance_max).fold(0., f64::max);
+        // Near its sill a passage has no largest R, but the ends limit the loss.
+        let cube = |q: f64| largest * q.abs().powi(3);
+        let drop = Bounds::new(from.range.min - to.range.max, from.range.max - to.range.min);
+        let most = if largest.is_finite() {
+            cube(greatest(flow))
+        } else {
+            greatest(flow) * greatest(drop)
+        };
+        model.set_bounds(lost, 0., most / s)?;
+        if flow.max > flow.min && largest.is_finite() {
+            let slope = (cube(flow.max) - cube(flow.min)) / (flow.max - flow.min);
+            let offset = cube(flow.min) - slope * flow.min;
+            constraint!(model, lost <= (q * slope + offset) / s);
+        }
+        let several = branches.len() > 1;
+        let supplied = self.supplied(e, step.j);
+        let mut sum = self.network.zero;
+        let mut laws = Vec::new();
+        for branch in branches {
             if largest.is_finite() {
-                let drop =
-                    Bounds::new(from.range.min - to.range.max, from.range.max - to.range.min);
-                let flow = self.form(branch.flow * branch.flow_scale)?;
-                let greatest = branch.range.min.abs().max(branch.range.max.abs());
+                let unit = self.network.head_unit;
                 self.hold(Law {
                     y: self.form(from.h - to.h)?,
                     shape: Shape::Curve {
@@ -688,13 +715,13 @@ impl<'a, 'm> Account<'a, 'm> {
                         path: vec![],
                     },
                     chosen: branch.chosen.map(|chosen| (chosen, drop)),
-                    scale: self.network.head_unit,
-                    gain: self.gain(t),
-                    carrier: Some((flow, greatest)),
+                    scale: unit,
+                    worth: self.worth(t) * unit,
+                    through: Some(self.form(branch.flow * branch.flow_scale)?),
                 });
             }
             let share = if several {
-                column(model, Bounds::new(0., greatest / s))?
+                column(model, Bounds::new(0., most / s))?
             } else {
                 lost
             };
@@ -792,15 +819,15 @@ impl<'a, 'm> Account<'a, 'm> {
         }
     }
 
-    /// Mean head of reservoir `r` over part of a step, during which `carrier`
-    /// flows at this head. The average of the level over a straight volume path
-    /// lies between any two lines that enclose the curve.
+    /// Mean head of reservoir `r` over part of a step, during which the flow
+    /// `through` moves at this head. The average of the level over a straight
+    /// volume path lies between any two lines that enclose the curve.
     fn lake_head(
         &self,
         r: usize,
         t: usize,
         terms: &[(usize, usize, f64)],
-        carrier: Expr<'m>,
+        through: Expr<'m>,
     ) -> Result<Head<'m>, Error> {
         let mean = self.network.path_mean(self.problem, r, t, terms);
         let (unit, zero) = (self.network.head_unit, self.datum[r]);
@@ -838,8 +865,8 @@ impl<'a, 'm> Account<'a, 'm> {
             },
             chosen: None,
             scale: unit,
-            gain: self.gain(t),
-            carrier: Some((self.form(carrier)?, self.master.flow_scale)),
+            worth: self.worth(t) * unit,
+            through: Some(self.form(through)?),
         });
         Ok(Head { h, range })
     }
@@ -851,12 +878,6 @@ impl<'a, 'm> Account<'a, 'm> {
         let system = &problem.case().system;
         let nt = problem.mesh.dt.len();
         let price = highest_price(problem);
-        // Energy taken from the step before a vertex and used in the step after.
-        let price_step = |t: usize| {
-            let step = |t: usize| problem.mesh.interval.get(t);
-            let at = |t| step(t).map_or(0., |&j| problem.data.operating.prices[j].max(0.));
-            (at(t) - t.checked_sub(1).map_or(0., at)).abs()
-        };
         variable!(model, energy_content[r in 0..system.reservoirs.len(), t in 0..=nt]);
         for (r, lake) in system.reservoirs.iter().enumerate() {
             let volume = lake.storage;
@@ -877,7 +898,6 @@ impl<'a, 'm> Account<'a, 'm> {
                     continue;
                 }
                 let v = self.network.storage[r][t] * (volume.max - volume.min) + volume.min;
-                let at = price_step(t).max(LEAST_PRICE * price);
                 self.hold(Law {
                     y: self.form((e * unit).into())?,
                     shape: Shape::Curve {
@@ -888,8 +908,8 @@ impl<'a, 'm> Account<'a, 'm> {
                     chosen: None,
                     scale: unit,
                     // One m³ falling one metre yields `WATER_WEIGHT / 3600` MWh.
-                    gain: at * WATER_WEIGHT / 3600.,
-                    carrier: None,
+                    worth: price * WATER_WEIGHT / 3600. * unit,
+                    through: None,
                 });
                 for k in 0..=6 {
                     let at = range.min + (range.max - range.min) * f64::from(k) / 6.;
@@ -909,19 +929,13 @@ impl<'a, 'm> Account<'a, 'm> {
         Ok(stored)
     }
 
-    /// Mean of `arrival × head` over a step, above the datum. Withdrawals
-    /// count as negative arrivals. The volume path is straight between
-    /// arrival events, so each piece has a constant rate and its own head.
-    fn arriving_energy(&self, step: &Step<'m>, r: usize) -> Result<Expr<'m>, Error> {
-        let (network, problem, s) = (self.network, self.problem, self.s);
-        let t = step.t;
-        let ranges = &self.master.column_bounds;
-        let routing = &problem.routing;
-        let mesh = &problem.mesh;
-        let topology = &problem.data.topology;
-        let lake = &problem.case().system.reservoirs[r];
-        let inflow = problem.data.operating.reservoirs[r].inflow[mesh.interval[t]];
-        let (mut arrivals, mut withdrawals) = (LinearForm::default(), LinearForm::default());
+    /// Water that enters reservoir `r` in step `t`, and the negative sum of what
+    /// leaves it without pressure.
+    fn arrivals(&self, r: usize, t: usize) -> [LinearForm; 2] {
+        let problem = self.problem;
+        let (routing, topology) = (&problem.routing, &problem.data.topology);
+        let inflow = problem.data.operating.reservoirs[r].inflow[problem.mesh.interval[t]];
+        let [mut arrivals, mut withdrawals] = [LinearForm::default(), LinearForm::default()];
         arrivals.constant = inflow + routing.reservoir_net[r][t].constant;
         for (&k, &a) in &routing.reservoir_net[r][t].coefficients {
             let form = if routing.discharges.is_withdrawal(k) {
@@ -933,22 +947,51 @@ impl<'a, 'm> Account<'a, 'm> {
         }
         for &(e, sign) in &topology.tunnel_incidence[r] {
             if topology.tunnels[e].link().is_none() {
-                withdrawals.add_scaled(
-                    &LinearForm::variable(routing.discharges.tunnel(e, t), sign),
-                    1.,
-                );
+                let fall = routing.discharges.tunnel(e, t);
+                withdrawals.add_scaled(&LinearForm::variable(fall, sign), 1.);
             }
         }
         for &(g, sign) in &topology.unit_incidence[r] {
             if sign > 0. {
-                arrivals.add_scaled(
-                    &LinearForm::variable(routing.discharges.unit(g, t), sign),
-                    1.,
-                );
+                let unit = routing.discharges.unit(g, t);
+                arrivals.add_scaled(&LinearForm::variable(unit, sign), 1.);
             }
         }
+        [arrivals, withdrawals]
+    }
+
+    /// Range of the arrivals at every instant of a step in which they vary.
+    fn arrival_range(&self, r: usize, t: usize) -> Bounds {
+        let problem = self.problem;
+        let (operating, topology) = (&problem.data.operating, &problem.data.topology);
+        let j = problem.mesh.interval[t];
+        let inflow = operating.reservoirs[r].inflow[j];
+        let mut rate = Bounds::new(inflow, inflow);
+        for (i, river) in topology.rivers.iter().enumerate() {
+            if river.target == Some(r) {
+                rate = rate.add_scaled(1., Bounds::new(0., operating.river_capacity[i][j]));
+            }
+        }
+        for &(g, sign) in &topology.unit_incidence[r] {
+            if sign > 0. {
+                rate.max += operating.units[g][j].flow.max.max(0.);
+            }
+        }
+        rate
+    }
+
+    /// Mean of `arrival × head` over a step, above the datum. Withdrawals
+    /// count as negative arrivals. The volume path is straight between
+    /// arrival events, so each piece has a constant rate and its own head.
+    fn arriving_energy(&self, step: &Step<'m>, r: usize) -> Result<Expr<'m>, Error> {
+        let (network, problem, s) = (self.network, self.problem, self.s);
+        let t = step.t;
+        let ranges = &self.master.column_bounds;
+        let [arrivals, withdrawals] = self.arrivals(r, t);
+        let released = withdrawals.bounds(ranges);
+        let routing = &problem.routing;
         let path = &routing.storage_shape[r][t];
-        let seconds = 3600. * mesh.dt[t];
+        let seconds = 3600. * problem.mesh.dt[t];
         let rule = &routing.head_rules[r][t];
         let terms: Vec<_> = rule.terms(path).collect();
         // Rate, its range at every instant, mean head and share of the step.
@@ -974,38 +1017,12 @@ impl<'a, 'm> Account<'a, 'm> {
             // The arrival varies within the step, and the unit head is a
             // quadrature of the level rather than its exact mean. The two
             // differ by at most the level change during the step.
-            let j = mesh.interval[t];
-            let units = &problem.data.operating.units;
-            let mut rate = Bounds::new(inflow, inflow);
-            for (i, river) in topology.rivers.iter().enumerate() {
-                if river.target == Some(r) {
-                    let c = problem.data.operating.river_capacity[i][j];
-                    rate = rate.add_scaled(1., Bounds::new(0., c));
-                }
-            }
-            let mut pressurized = 0.;
-            for &(g, sign) in &topology.unit_incidence[r] {
-                let q = units[g][j].flow.max.max(0.);
-                if sign > 0. {
-                    rate.max += q;
-                } else {
-                    pressurized += q;
-                }
-            }
-            for &(e, _) in &topology.tunnel_incidence[r] {
-                if topology.tunnels[e].link().is_none() {
-                    continue;
-                }
-                let b = self.master.tunnel_bounds(problem, e, t);
-                pressurized += b.min.abs().max(b.max.abs());
-            }
-            let released = withdrawals.bounds(ranges);
+            let rate = self.arrival_range(r, t);
+            let pressurized = self.pressurized(r, t);
             let domain = network.storage_domain[r][t];
-            let swing = (pressurized
-                + rate.min.abs().max(rate.max.abs())
-                + released.min.abs().max(released.max.abs()))
-                * seconds;
-            let error = steepest(&lake.level, domain) * swing.min(domain.max - domain.min);
+            let swing = (pressurized + greatest(rate) + greatest(released)) * seconds;
+            let error = steepest(&problem.case().system.reservoirs[r].level, domain)
+                * swing.min(domain.max - domain.min);
             let Head { h, range } = step.head[r];
             let unit = network.head_unit;
             let away = column(self.model, Bounds::new(-error / unit, error / unit))?;
@@ -1016,7 +1033,6 @@ impl<'a, 'm> Account<'a, 'm> {
             total = total + pressurized * error;
             pieces.push((arrivals, rate, head, 1.));
         }
-        let released = withdrawals.bounds(ranges);
         for (form, bounds, head, weight) in
             pieces.into_iter().flat_map(|(rate, bounds, head, weight)| {
                 [
@@ -1029,11 +1045,11 @@ impl<'a, 'm> Account<'a, 'm> {
                 total = total + head.h * (form.constant * weight);
                 continue;
             }
-            let most = bounds.min.abs().max(bounds.max.abs());
+            let most = greatest(bounds);
             let pad = LINEAR * most.max(1.);
             let bounds = Bounds::new(bounds.min - pad, bounds.max + pad);
             let q = linear_expression(&form, network.columns, network.zero);
-            let high = head.range.min.abs().max(head.range.max.abs());
+            let high = greatest(head.range);
             let span = (most + pad) * high / s;
             let arriving = column(self.model, Bounds::new(-span, span))?;
             self.product(t, arriving * s, (q, bounds), head, Side::Below)?;

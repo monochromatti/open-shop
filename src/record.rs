@@ -13,7 +13,7 @@ use crate::{
     deadline::Deadline,
     numerics::VariableForm,
     optimization::{
-        bound::{Candidate, Search},
+        bound::{Candidate, Goal, Search, Value},
         constitutive::Equation,
         nlp::NlpSolution,
     },
@@ -69,9 +69,11 @@ fn record<T>(folder: &str, run: impl FnOnce() -> T) -> (Vec<Record>, T) {
 /// solutions as cuts are added, up to where the search would branch.
 pub fn linear_programs(case: &ScheduleCase) -> Result<Vec<Record>, Error> {
     let problem = PreparedProblem::new(case)?;
-    let gap = SolveOptions::default().time_accuracy.relative_objective;
+    let goal = Goal::of(&SolveOptions::default());
     let (records, result) = record("plan-search", || {
-        problem.solve_relaxation(Search::Cold(None), Deadline::default(), gap, &|_| None)
+        problem.solve_relaxation(Search::Cold(None), Deadline::default(), goal, &|_| {
+            Value::default()
+        })
     });
     match result {
         // The search ends once its programs are recorded.

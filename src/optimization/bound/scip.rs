@@ -1,12 +1,15 @@
 //! What the tree needs from SCIP beyond the safe interface of oximo.
 
-use super::{cuts::Cut, local::Region};
+use super::{
+    cuts::Cut,
+    local::{Region, column as id},
+};
 use crate::Bounds;
 use crate::numerics::accuracy::PHYSICAL;
 use oximo::{
     prelude::VarId,
     scip::{
-        ScipConstraintContext, ScipContext, ScipLinearRow, ScipVarId,
+        ConshdlrResult, ScipConstraintContext, ScipContext, ScipLinearRow, ScipVarId,
         native::{self, Variable, ffi},
     },
     solver::SolverError,
@@ -28,6 +31,25 @@ pub(super) struct Node {
     pub region: Region,
 }
 
+pub(super) fn halves(range: Bounds) -> [Bounds; 2] {
+    let middle = 0.5 * (range.min + range.max);
+    [
+        Bounds::new(range.min, middle),
+        Bounds::new(middle, range.max),
+    ]
+}
+
+/// Proof that a node was changed, divided or cut off. SCIP shows the solution
+/// of a linear program only once, so it needs one of these for every node.
+#[must_use]
+pub(super) struct Handled(ConshdlrResult);
+
+impl From<Handled> for ConshdlrResult {
+    fn from(Handled(result): Handled) -> Self {
+        result
+    }
+}
+
 /// A row that holds in the subtree of one node only. It can be added nowhere
 /// else, and cannot be turned back into a [`Cut`].
 pub(super) struct LocalCut {
@@ -36,11 +58,16 @@ pub(super) struct LocalCut {
 }
 
 impl Node {
+    /// The part of the tree without a schedule worth finding.
+    pub fn cut_off(&self) -> Handled {
+        Handled(ConshdlrResult::CutOff)
+    }
+
     /// The node that SCIP visits, for a model with `count` columns.
     pub fn visited(context: &ScipContext<'_>, count: usize) -> Result<Self, SolverError> {
         let (mut point, mut ranges) = (Vec::with_capacity(count), Vec::with_capacity(count));
         for i in 0..count {
-            let id = VarId(u32::try_from(i).expect("a model has fewer columns"));
+            let id = id(i);
             let column = column(context, id)?;
             point.push(context.value(id).ok_or_else(left)?);
             ranges.push(Bounds::new(column.lb_local(), column.ub_local()));
@@ -67,19 +94,59 @@ impl Node {
         }
     }
 
-    /// Divide the range of one column near the solution.
-    pub fn divide(&self, context: &mut ScipContext<'_>, id: VarId) -> Result<(), SolverError> {
-        let range = self.region.ranges[id.index()];
-        let margin = 0.2 * (range.max - range.min);
-        let at = self.region.point[id.index()].clamp(range.min + margin, range.max - margin);
-        let column = column(context, id)?;
+    /// Leave the node to SCIP, which divides one of the decisions that its
+    /// solution leaves open. `None` if there are none.
+    pub fn decide(&self, mut decisions: impl Iterator<Item = VarId>) -> Option<Handled> {
+        let distance = |x: f64| (x - x.round()).abs();
+        let open = decisions.any(|v| distance(self.region.point[v.index()]) >= PHYSICAL);
+        open.then_some(Handled(ConshdlrResult::Feasible))
+    }
+
+    /// Halve the range of one column.
+    pub fn halve(
+        &self,
+        context: &mut ScipContext<'_>,
+        index: usize,
+    ) -> Result<Handled, SolverError> {
+        let range = self.region.ranges[index];
+        let column = column(context, id(index))?;
         let native = context.native_mut();
-        for (low, high) in [(range.min, at), (at, range.max)] {
+        for half in halves(range) {
             let child = native.create_child();
-            native.set_lb_node(&child, &column, low);
-            native.set_ub_node(&child, &column, high);
+            native.set_lb_node(&child, &column, half.min);
+            native.set_ub_node(&child, &column, half.max);
         }
-        Ok(())
+        Ok(Handled(ConshdlrResult::Branched))
+    }
+
+    /// Take a complete plan out of the subtree with the row that all others obey.
+    pub fn leave(&self, context: &ScipContext<'_>, others: Cut) -> Result<Handled, SolverError> {
+        self.confine(others).add(context)?;
+        Ok(Handled(ConshdlrResult::ConsAdded))
+    }
+
+    /// Add rows, some to the whole tree. `None` if there are none.
+    pub fn add(
+        &self,
+        solver: &mut ScipConstraintContext<'_>,
+        everywhere: Vec<Cut>,
+        here: Vec<LocalCut>,
+    ) -> Result<Option<Handled>, SolverError> {
+        let any = !everywhere.is_empty() || !here.is_empty();
+        for row in everywhere {
+            let terms = row.terms.into_iter();
+            solver.add_constraint(&ScipLinearRow {
+                name: "law".into(),
+                coefficients: terms.map(|(v, a)| (ScipVarId::Original(v), a)).collect(),
+                lower: f64::NEG_INFINITY,
+                upper: row.upper,
+                local: false,
+            })?;
+        }
+        for row in here {
+            row.add(&solver.context)?;
+        }
+        Ok(any.then_some(Handled(ConshdlrResult::ConsAdded)))
     }
 }
 
@@ -94,32 +161,11 @@ fn column(context: &ScipContext<'_>, id: VarId) -> Result<Variable, SolverError>
     column.ok_or_else(left)
 }
 
-/// Add a row to the whole tree.
-pub(super) fn add_everywhere(
-    solver: &mut ScipConstraintContext<'_>,
-    row: Cut,
-    name: &str,
-) -> Result<(), SolverError> {
-    let terms = row.terms.into_iter();
-    solver.add_constraint(&ScipLinearRow {
-        name: name.into(),
-        coefficients: terms.map(|(v, a)| (ScipVarId::Original(v), a)).collect(),
-        lower: f64::NEG_INFINITY,
-        upper: row.upper,
-        local: false,
-    })?;
-    Ok(())
-}
-
 impl LocalCut {
-    pub fn excess(&self, x: impl Fn(VarId) -> f64) -> f64 {
-        self.row.excess(x)
-    }
-
     /// Add the row below its node. It is declared local to SCIP, which otherwise
     /// draws conclusions from it for the whole tree; the safe wrappers have no
     /// such declaration.
-    pub fn add(self, context: &ScipContext<'_>) -> Result<(), SolverError> {
+    fn add(self, context: &ScipContext<'_>) -> Result<(), SolverError> {
         let mut columns = Vec::with_capacity(self.row.terms.len());
         let mut values = Vec::with_capacity(self.row.terms.len());
         for &(v, a) in &self.row.terms {
@@ -170,32 +216,18 @@ pub(super) fn set_cutoff(context: &ScipContext<'_>, target: f64) -> Result<(), S
     Ok(())
 }
 
-/// Mean share by which ranges must shrink for another round.
-const LEAST_SHRINK: f64 = 0.02;
-
-pub(super) enum Narrowed {
-    /// No point is left.
-    Empty,
-    /// No range changed, so the linear program keeps its solution.
-    Same,
-    /// Another round is worth its time if the ranges shrank `further` than
-    /// [`LEAST_SHRINK`].
-    Changed { further: bool },
-}
-
 /// Narrow the range of each column to its least and greatest value in the
-/// linear program of the node. Stops early if a sample from the whole case
-/// hardly shrinks.
+/// linear program of the node with the added row `income`. `None` if no range
+/// changed.
 pub(super) fn narrow(
     context: &ScipContext<'_>,
-    columns: &[VarId],
+    columns: impl Iterator<Item = usize>,
+    income: &Cut,
     end: Instant,
-) -> Result<Narrowed, SolverError> {
+) -> Result<Option<Handled>, SolverError> {
     let scip = context.native().scip_ptr();
-    let sample = (columns.len() / 16).max(8);
-    let stride = columns.len().div_ceil(sample).max(1);
-    let spread = (0..stride).flat_map(|first| columns.iter().skip(first).step_by(stride));
-    let (mut found, mut shrunk) = (Vec::new(), 0.);
+    let native = |v: VarId| Ok::<_, SolverError>(column(context, v)?.inner());
+    let mut found = Vec::new();
     // SAFETY: `scip` is at a node with a solved linear program and owns every
     // column. Probing is ended before anything else is changed.
     unsafe {
@@ -208,19 +240,36 @@ pub(super) fn narrow(
                 call(ffi::SCIPchgVarObjProbing(scip, v, 0.))?;
             }
         }
+        let mut row = std::ptr::null_mut();
+        call(ffi::SCIPcreateEmptyRowUnspec(
+            scip,
+            &raw mut row,
+            c"income".as_ptr(),
+            -ffi::SCIP_DEFAULT_INFINITY,
+            income.upper,
+            1, // local
+            0, // modifiable
+            1, // removable
+        ))?;
+        for &(v, a) in &income.terms {
+            call(ffi::SCIPaddVarToRow(scip, row, native(v)?, a))?;
+        }
+        call(ffi::SCIPaddRowProbing(scip, row))?;
+        call(ffi::SCIPreleaseRow(scip, &raw mut row))?;
     }
-    for &v in spread {
-        if Instant::now() >= end || found.len() == sample && shrunk < LEAST_SHRINK * sample as f64 {
+    for i in columns {
+        if Instant::now() >= end {
             break;
         }
-        let column = column(context, v)?;
-        let old = Bounds::new(column.lb_local(), column.ub_local());
-        if old.max - old.min > PHYSICAL {
+        let column = column(context, id(i))?;
+        let range = Bounds::new(column.lb_local(), column.ub_local());
+        if range.max - range.min > PHYSICAL {
             let column = column.inner();
             // SAFETY: as above, and `column` belongs to `scip`.
-            let new = unsafe { extremes(scip, column, old)? };
+            let (least, greatest) =
+                unsafe { (least(scip, column, 1.)?, -least(scip, column, -1.)?) };
+            let new = Bounds::new(range.min.max(least), range.max.min(greatest));
             if new.min <= new.max {
-                shrunk += 1. - (new.max - new.min) / (old.max - old.min);
                 found.push((column, new));
             }
         }
@@ -243,55 +292,76 @@ pub(super) fn narrow(
                 changed |= *tightened != 0;
             }
             if *empty != 0 {
-                return Ok(Narrowed::Empty);
+                return Ok(Some(Handled(ConshdlrResult::CutOff)));
             }
         }
     }
-    Ok(if changed {
-        Narrowed::Changed {
-            further: shrunk > LEAST_SHRINK * found.len() as f64,
-        }
-    } else {
-        Narrowed::Same
-    })
+    Ok(changed.then_some(Handled(ConshdlrResult::ReducedDom)))
 }
 
-/// Least and greatest value of a column in the linear program of a probing node
-/// without an objective, padded by more than the tolerance of its rows.
+/// Lower bound of `sign` times a column in the linear program of a probing node
+/// without an objective.
+///
+/// For any multipliers `λ` of the rows `l ≤ a x ≤ u`, every solution obeys
+///
+/// ```text
+///   c x = Σ λ (a x) + r x ≥ Σ min(λ l, λ u) + Σ_j min(r_j x_min, r_j x_max),
+///   r = c − Σ λ a                                               (weak duality)
+/// ```
+///
+/// The solver proposes them; those of its optimum give the least value. A
+/// schedule that replay accepts can exceed each row and range by `PHYSICAL`,
+/// which takes at most `PHYSICAL (Σ |λ| + Σ_j |r_j|)` from the sum.
 ///
 /// # Safety
 /// `scip` must be probing and own `column`.
-unsafe fn extremes(
+unsafe fn least(
     scip: *mut ffi::SCIP,
     column: *mut ffi::SCIP_VAR,
-    old: Bounds,
-) -> Result<Bounds, SolverError> {
-    let pad = PHYSICAL.max(1e-6 * (old.max - old.min));
-    let mut new = old;
-    for sign in [1., -1.] {
-        let (mut failed, mut cutoff) = (0, 0);
-        // SAFETY: the caller's.
-        let (optimal, value) = unsafe {
-            call(ffi::SCIPchgVarObjProbing(scip, column, sign))?;
-            call(ffi::SCIPsolveProbingLP(
-                scip,
-                -1,
-                &raw mut failed,
-                &raw mut cutoff,
-            ))?;
-            let state = ffi::SCIPgetLPSolstat(scip);
-            let optimal = state == ffi::SCIP_LPSolStat_SCIP_LPSOLSTAT_OPTIMAL;
-            (optimal, sign * ffi::SCIPgetLPObjval(scip))
-        };
-        if failed == 0 && cutoff == 0 && optimal {
-            if sign > 0. {
-                new.min = new.min.max(value - pad);
-            } else {
-                new.max = new.max.min(value + pad);
+    sign: f64,
+) -> Result<f64, SolverError> {
+    let (mut failed, mut cutoff) = (0, 0);
+    let (mut rows, mut columns) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut m, mut n) = (0, 0);
+    let size = |n| usize::try_from(n).unwrap_or(0);
+    // SAFETY: the caller's. SCIP returns arrays of `m` rows and `n` columns, and
+    // for a row those of its nonzero coefficients.
+    unsafe {
+        let place = |column| usize::try_from(ffi::SCIPcolGetLPPos(column)).map_err(|_| left());
+        call(ffi::SCIPchgVarObjProbing(scip, column, sign))?;
+        call(ffi::SCIPsolveProbingLP(
+            scip,
+            -1,
+            &raw mut failed,
+            &raw mut cutoff,
+        ))?;
+        call(ffi::SCIPgetLPRowsData(scip, &raw mut rows, &raw mut m))?;
+        call(ffi::SCIPgetLPColsData(scip, &raw mut columns, &raw mut n))?;
+        let mut rest = vec![0.; size(n)];
+        rest[place(ffi::SCIPvarGetCol(column))?] = sign;
+        let mut bound = 0.;
+        for row in (0..size(m)).map(|i| *rows.add(i)) {
+            let price = ffi::SCIProwGetDualsol(row);
+            let side = match price > 0. {
+                true => ffi::SCIProwGetLhs(row),
+                false => ffi::SCIProwGetRhs(row),
+            };
+            // Zero is the only multiplier of a side without a limit.
+            if price == 0. || ffi::SCIPisInfinity(scip, side.abs()) != 0 {
+                continue;
+            }
+            bound += price * (side - ffi::SCIProwGetConstant(row)) - PHYSICAL * price.abs();
+            let (columns, values) = (ffi::SCIProwGetCols(row), ffi::SCIProwGetVals(row));
+            for k in 0..size(ffi::SCIProwGetNNonz(row)) {
+                rest[place(*columns.add(k))?] -= price * *values.add(k);
             }
         }
+        for (j, r) in rest.into_iter().enumerate() {
+            let column = *columns.add(j);
+            let (min, max) = (ffi::SCIPcolGetLb(column), ffi::SCIPcolGetUb(column));
+            bound += (r * min).min(r * max) - PHYSICAL * r.abs();
+        }
+        call(ffi::SCIPchgVarObjProbing(scip, column, 0.))?;
+        Ok(bound)
     }
-    // SAFETY: the caller's.
-    unsafe { call(ffi::SCIPchgVarObjProbing(scip, column, 0.))? };
-    Ok(new)
 }

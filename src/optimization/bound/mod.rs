@@ -56,12 +56,13 @@ mod search;
 mod spill;
 mod surface;
 
+pub(crate) use dispatcher::Value;
 pub(crate) use income::{Known, UpperBound};
 pub(crate) use master::Candidate;
 
 pub(crate) use relaxation::StorageDomains;
 
-use crate::{Error, Schedule, VerifiedSchedule, numerics::accuracy::INCOME};
+use crate::{Error, PreparedProblem, Schedule, SolveOptions, numerics::accuracy::INCOME};
 use serde::{Deserialize, Serialize};
 
 /// A cold search needs a complete set of control decisions. A bound-only
@@ -70,11 +71,41 @@ pub(crate) enum Search<'a> {
     /// No verified incumbent yet; may carry a warm-start candidate to dispatch
     /// in parallel with the relaxation.
     Cold(Option<Box<Candidate>>),
-    Improve(&'a VerifiedSchedule, BoundScope),
+    Improve(Compared<'a>, BoundScope),
     /// Any feasible schedule on its own steps.
-    Bound(&'a Schedule, BoundScope),
+    Bound(Compared<'a>, BoundScope),
     /// Optional second pass on the same case grid, with its existing upper bound.
-    Tighten(&'a VerifiedSchedule, UpperBound),
+    Tighten(Compared<'a>, UpperBound),
+}
+
+/// A schedule with its income on the steps of the case.
+#[derive(Clone, Copy)]
+pub(crate) struct Compared<'a> {
+    pub schedule: &'a Schedule,
+    /// `None` if its controls miss a limit there that finer steps resolve. The
+    /// bound does not concern the schedule then.
+    pub on_case: Option<f64>,
+}
+
+impl Compared<'_> {
+    fn value(self) -> Value {
+        Value {
+            income: Some(self.schedule.objective),
+            on_case: self.on_case,
+        }
+    }
+}
+
+impl PreparedProblem<'_> {
+    pub(crate) fn compared<'a>(&self, schedule: &'a Schedule) -> Compared<'a> {
+        let controls = schedule.controls();
+        let same_steps = controls.and_then(|controls| self.reconstruct(&controls));
+        let feasible = same_steps.ok().filter(|s| s.validation.feasible);
+        Compared {
+            schedule,
+            on_case: feasible.map(|s| s.objective),
+        }
+    }
 }
 
 /// On/off state by unit and operating interval.
@@ -82,17 +113,13 @@ type Commitment = Vec<Vec<bool>>;
 
 impl Search<'_> {
     /// The schedule to compare with.
-    fn plan(&self) -> Option<&Schedule> {
+    pub(crate) fn compared(&self) -> Option<Compared<'_>> {
         match *self {
             Search::Cold(_) => None,
-            Search::Tighten(plan, _) | Search::Improve(plan, _) => Some(plan),
-            Search::Bound(plan, _) => Some(plan),
+            Search::Tighten(plan, _) | Search::Improve(plan, _) | Search::Bound(plan, _) => {
+                Some(plan)
+            }
         }
-    }
-
-    /// The objective to beat.
-    pub(crate) fn value(&self) -> Option<f64> {
-        self.plan().map(|plan| plan.objective)
     }
 
     /// The commitment to hold fixed when the bound is restricted to the
@@ -101,7 +128,7 @@ impl Search<'_> {
         let fixed = BoundScope::ScheduleUnitCommitment;
         match *self {
             Search::Improve(_, scope) | Search::Bound(_, scope) if scope == fixed => {
-                let controls = self.plan().map(Schedule::controls).transpose()?;
+                let controls = self.compared().map(|c| c.schedule.controls()).transpose()?;
                 Ok(controls.map(|c| c.commitment))
             }
             _ => Ok(None),
@@ -109,7 +136,36 @@ impl Search<'_> {
     }
 }
 
-pub(crate) fn relative_gap(upper: f64, value: f64) -> f64 {
+/// When a search may end.
+#[derive(Clone, Copy)]
+pub(crate) struct Goal {
+    /// Relative gap that is small enough.
+    pub gap: f64,
+    /// Whether time left once every plan has its value is to tighten the bound.
+    pub tighten: bool,
+}
+
+impl Goal {
+    /// Come within a gap, for as long as there is time.
+    pub fn within(gap: f64) -> Self {
+        Self { gap, tighten: true }
+    }
+
+    /// A gap finer than the time steps can resolve is not sought unless asked.
+    pub fn of(options: &SolveOptions) -> Self {
+        let resolved = options.time_accuracy.relative_objective;
+        Self {
+            gap: options.max_relative_gap.unwrap_or(resolved),
+            tighten: options.max_relative_gap.is_some(),
+        }
+    }
+
+    pub fn reached(self, upper: UpperBound, income: Option<f64>) -> bool {
+        income.is_some_and(|v| relative_gap(upper.income(), v) <= self.gap)
+    }
+}
+
+fn relative_gap(upper: f64, value: f64) -> f64 {
     (upper - value) / value.abs().max(1.)
 }
 
@@ -160,21 +216,18 @@ pub(crate) struct Relaxation {
 }
 
 impl ObjectiveBound {
-    /// Compare `schedule` with the bound of `model`. Replay accepts limits
+    /// Compare a schedule with the bound of `model`. Replay accepts limits
     /// exceeded by `PHYSICAL`, so a verified income can pass the bound for
     /// exact limits by `INCOME`. A larger excess on the same time steps means an
     /// invalid bound.
     pub(crate) fn new(
-        model: &crate::PreparedProblem,
-        schedule: &Schedule,
+        model: &PreparedProblem,
+        compared: Compared<'_>,
         scope: BoundScope,
         relaxation: &Relaxation,
     ) -> Result<Self, Error> {
         let mut upper_bound = relaxation.upper_bound.income();
-        let same_steps = model.reconstruct(&schedule.controls()?).ok();
-        let value = same_steps
-            .filter(|s| s.validation.feasible)
-            .map(|s| s.objective);
+        let value = compared.on_case;
         if let Some(value) = value {
             let accuracy = INCOME * (1e-3 * model.income_unit() + upper_bound.abs());
             if value - upper_bound > accuracy {
@@ -186,7 +239,7 @@ impl ObjectiveBound {
         }
         Ok(Self {
             scope,
-            objective: schedule.objective,
+            objective: compared.schedule.objective,
             upper_bound,
             coupled_upper_bound: relaxation.coupled_upper_bound.map(UpperBound::income),
             gap: value.map(|value| Gap {

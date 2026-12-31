@@ -1,16 +1,15 @@
 //! Full-grid master and spatial refinement. Objective values are in
 //! currency outside this module and scaled currency inside SCIP.
 use super::{
-    Candidate, Relaxation, Search,
+    Candidate, Compared, Goal, Relaxation, Search,
     cuts::{Cut, EnergyRows},
-    dispatcher::{Dispatch, Dispatcher, Laws, Start},
+    dispatcher::{Dispatch, Dispatcher, Laws, Start, Value},
     gates::Gates,
     hydraulics,
     income::{Known, Objective, PricedBound, UpperBound, margin, smallest},
     linearized::LocalLaws,
     master::CommandColumns,
     program::Program,
-    relative_gap,
     search::{order_equal_units, search},
 };
 use crate::numerics::accuracy::{GAP_SHARE, LINEAR, budget};
@@ -18,9 +17,6 @@ use crate::optimization::{commitment, master::Master};
 use crate::{Controls, Error, PreparedProblem, deadline::Deadline};
 use oximo::{ScipOptions, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
-
-/// Most linear programs solved before the tree or SCIP takes over.
-const CUT_ROUNDS: usize = 30;
 
 /// SCIP's own tolerance, for rows that are not linear.
 const CURVED: f64 = 1e-6;
@@ -73,10 +69,10 @@ impl PreparedProblem<'_> {
         &self,
         search: Search<'_>,
         deadline: Deadline,
-        max_relative_gap: f64,
+        goal: Goal,
         dispatch: &Dispatch<'_>,
     ) -> Result<Relaxation, Error> {
-        self.relax(search, deadline, max_relative_gap, dispatch, None)
+        self.relax(search, deadline, goal, dispatch, None)
     }
 
     /// With a verified schedule, the relaxation is solved roughly first, for
@@ -86,7 +82,7 @@ impl PreparedProblem<'_> {
         &self,
         search: Search<'_>,
         deadline: Deadline,
-        max_relative_gap: f64,
+        goal: Goal,
         dispatch: &Dispatch<'_>,
         known: Option<Known>,
     ) -> Result<Relaxation, Error> {
@@ -94,7 +90,9 @@ impl PreparedProblem<'_> {
             unit: self.income_unit(),
             exceeds: known.as_ref().map(|k| k.income),
         };
-        let (feasible, fixed) = (search.value(), search.fixed_commitment()?);
+        let fixed = search.fixed_commitment()?;
+        let compared = search.compared();
+        let found = compared.map_or_else(Value::default, Compared::value);
 
         // Conservation of water, commitment and income.
         let model = Model::new("hydropower objective bound");
@@ -127,8 +125,8 @@ impl PreparedProblem<'_> {
             implied_upper: &generation.implied_upper,
             energy,
             income: &income,
-            feasible,
-            gap: max_relative_gap,
+            found,
+            goal,
         };
         cuts.add(cuts.energy.initial());
         let learn = |value: f64, PricedBound { upper, columns }: &PricedBound| {
@@ -141,11 +139,11 @@ impl PreparedProblem<'_> {
         };
         if known.is_none()
             && deadline.remaining() > 0.
-            && let Some(value) = feasible
+            && let Some(value) = found.income
             && let Some(rough) = cuts.priced(deadline)
         {
             let known = Some(learn(value, &rough));
-            return self.relax(search, deadline, max_relative_gap, dispatch, known);
+            return self.relax(search, deadline, goal, dispatch, known);
         }
         let known_bound = known.as_ref().map(|k| k.upper);
         let prior = match search {
@@ -169,7 +167,9 @@ impl PreparedProblem<'_> {
                 // A verified plan may still have better flows, and an
                 // infeasible warm start may become feasible once flows adjust.
                 let first = match search {
-                    Search::Improve(plan, _) => Some(Candidate::from_schedule(self, plan)?),
+                    Search::Improve(plan, _) => {
+                        Some(Candidate::from_schedule(self, plan.schedule)?)
+                    }
                     Search::Cold(seed) => seed.map(|c| *c),
                     _ => None,
                 };
@@ -190,19 +190,20 @@ impl PreparedProblem<'_> {
         let linear_bound = linear.as_ref().map(|l| l.upper);
         let mut upper_bound = smallest(smallest(prior, known_bound), linear_bound);
         let mut coupled_upper_bound = None;
-        let closed = |bound: Option<UpperBound>| matches!((bound, feasible), (Some(b), Some(v)) if relative_gap(b.income(), v) <= max_relative_gap);
-        if let (Some(known), Some(bound), Some(value)) = (&known, &linear, feasible)
+        let closed =
+            |bound: Option<UpperBound>| bound.is_some_and(|b| goal.reached(b, found.on_case));
+        if let (Some(known), Some(bound), Some(value)) = (&known, &linear, found.income)
             && !closed(upper_bound)
             && known.upper.income() - bound.upper.income()
                 > GAP_SHARE * (bound.upper.income() - value)
             && deadline.remaining() > 0.
         {
             let known = Some(learn(value, bound).and(known));
-            return self.relax(search, deadline, max_relative_gap, dispatch, known);
+            return self.relax(search, deadline, goal, dispatch, known);
         }
         let mut solver = Scip::new();
         let mut solve = |tolerance: f64| -> Result<Option<UpperBound>, Error> {
-            let options = solver_options(remaining(), feasible, max_relative_gap, income.unit)
+            let options = solver_options(remaining(), found.on_case, goal.gap, income.unit)
                 .real_param("numerics/feastol", tolerance);
             let result = solver
                 .solve(&model, &options)
@@ -240,14 +241,14 @@ const PRICED_CUT_ROUNDS: usize = 2;
 
 /// The linear relaxation, to which each solution adds the energy laws it
 /// violates.
-struct Cuts<'a> {
-    model: &'a Model,
-    implied_upper: &'a [(usize, f64)],
-    energy: EnergyRows,
-    income: &'a Objective,
-    /// Verified objective.
-    feasible: Option<f64>,
-    gap: f64,
+pub(super) struct Cuts<'a> {
+    pub model: &'a Model,
+    pub implied_upper: &'a [(usize, f64)],
+    pub energy: EnergyRows,
+    pub income: &'a Objective,
+    /// Of the schedule that the search starts from.
+    found: Value,
+    pub goal: Goal,
 }
 
 impl Cuts<'_> {
@@ -262,7 +263,7 @@ impl Cuts<'_> {
     /// The bound of a rough solution.
     fn priced(&self, deadline: Deadline) -> Option<PricedBound> {
         const PRICED_CUT_TIME_SHARE: f64 = 0.2;
-        let value = self.feasible?;
+        let value = self.found.income?;
         let cut_limit =
             deadline.within(Instant::now(), deadline.remaining() * PRICED_CUT_TIME_SHARE);
         let mut best: Option<PricedBound> = None;
@@ -287,7 +288,7 @@ impl Cuts<'_> {
             if round + 1 == PRICED_CUT_ROUNDS || cut_limit.check().is_err() {
                 break;
             }
-            let allowed = budget(self.gap.max(GAP_SHARE * GAP_SHARE), value);
+            let allowed = budget(self.goal.gap.max(GAP_SHARE * GAP_SHARE), value);
             let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
             if rows.is_empty() {
                 break;
@@ -312,12 +313,9 @@ impl Cuts<'_> {
         // A linear program between cuts only shows where to cut and which
         // plan to try, so each is solved ten times as accurately as the one
         // before. Successive bounds are compared to a share of the gap.
-        let finest = GAP_SHARE * budget(self.gap, 1.);
+        let finest = GAP_SHARE * budget(self.goal.gap, 1.);
         let mut accuracy = GAP_SHARE * GAP_SHARE;
-        for _ in 0..CUT_ROUNDS {
-            if limit.check().is_err() {
-                break;
-            }
+        while limit.check().is_ok() {
             let program = Program::new(self.model, self.implied_upper, accuracy.max(finest));
             let solve_limit = if smallest.is_none() {
                 hard_limit
@@ -346,7 +344,7 @@ impl Cuts<'_> {
                 break;
             }
             let bound = upper.income();
-            let allowed = budget(self.gap, self.feasible.unwrap_or(bound));
+            let allowed = budget(self.goal.gap, self.found.income.unwrap_or(bound));
             let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
             let settled = rows.is_empty() || (last - bound).abs() <= allowed;
             if accuracy <= finest && settled {
@@ -384,13 +382,16 @@ impl Cuts<'_> {
             return Err(Error::TimeLimit);
         }
         std::thread::scope(|scope| {
+            let cold = self.found.income.is_none();
+            let plan = first.as_ref().filter(|_| !cold).map(|c| c.plan.clone());
+            let best = plan.map(|plan| (self.found, plan));
             let dispatcher = Dispatcher::start(
                 scope,
                 dispatch,
                 laws,
                 columns.clone(),
                 deadline,
-                self.feasible.zip(first.as_ref().map(|c| c.plan.clone())),
+                best,
                 self.income.unit,
             );
             if let Some(plan) = first {
@@ -398,36 +399,23 @@ impl Cuts<'_> {
             }
             // The tree continues these cuts, so leave it half of the time.
             let half = deadline.within(Instant::now(), deadline.remaining() / 2.);
-            let (cold, mut rounds) = (self.feasible.is_none(), 0);
+            let mut rounds = 0;
             let upper = self.tighten(half, deadline, |start| {
                 if !cold {
                     dispatcher.renew(&start.program);
                 }
                 dispatcher.plan_near(start);
                 rounds += 1;
-                !(cold && rounds >= PRICED_CUT_ROUNDS && dispatcher.found())
+                !(cold && rounds >= PRICED_CUT_ROUNDS && dispatcher.found().income.is_some())
             })?;
             let upper = match upper {
-                Some(bound) if cold && dispatcher.found() => {
-                    let value = dispatcher.best() * self.income.unit;
-                    return Ok((bound.upper, Some((value, bound))));
+                Some(bound) if cold && let Some(income) = dispatcher.found().income => {
+                    return Ok((bound.upper, Some((income, bound))));
                 }
                 upper => upper.map(|bound| bound.upper),
             };
-            let accuracy = GAP_SHARE * budget(self.gap, 1.);
-            let program = Program::new(self.model, self.implied_upper, accuracy);
-            search(
-                self.model,
-                self.energy,
-                columns,
-                program,
-                dispatcher,
-                self.income,
-                smallest(known, upper),
-                deadline,
-                self.gap,
-            )
-            .map(|bound| (bound, None))
+            search(self, columns, dispatcher, smallest(known, upper), deadline)
+                .map(|bound| (bound, None))
         })
     }
 }

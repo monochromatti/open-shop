@@ -2,7 +2,9 @@
 //!
 //! A verified schedule narrows a model to schedules that earn more than its
 //! income `v`. A bound `u` of the narrowed model says nothing about the others,
-//! but these earn at most `v`. The case is therefore bounded by `max(u, v)`.
+//! but these earn at most `v`. The case is therefore bounded by `max(u, v)`, also
+//! if the schedule needs finer steps than those of the case, or if the narrowed
+//! model has no solution.
 
 use super::dual::Priced;
 use crate::Bounds;
@@ -43,12 +45,12 @@ pub(super) struct Objective {
 }
 
 impl Objective {
-    /// The bound on the case that follows from one on the objective, or `None`
-    /// if that is not finite.
+    /// The bound on the case that follows from one on the objective, which is −∞
+    /// without a solution. `None` if that is not finite.
     pub fn bound(&self, value: f64) -> Option<UpperBound> {
         let income = value * self.unit;
         let case = self.exceeds.map_or(income, |v| income.max(v));
-        income.is_finite().then_some(UpperBound(case))
+        case.is_finite().then_some(UpperBound(case))
     }
 
     /// The same for the dual bound of a solver, raised by the error of replay.

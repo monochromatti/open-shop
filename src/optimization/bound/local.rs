@@ -27,10 +27,6 @@ use crate::numerics::{
 use crate::{Bounds, StorageCurve};
 use oximo::expr::VarId;
 
-/// Share of the greatest flow, or of a range, that counts where the true one is
-/// smaller. An error at rest and a point at the end of its range still matter.
-const LEAST_SHARE: f64 = 0.05;
-
 /// The ranges of all columns in one part of the tree, and a point there.
 #[derive(Clone)]
 pub(super) struct Region {
@@ -39,8 +35,8 @@ pub(super) struct Region {
 }
 
 impl Region {
-    fn width(&self, column: VarId) -> f64 {
-        let range = self.ranges[column.index()];
+    pub fn width(&self, column: usize) -> f64 {
+        let range = self.ranges[column];
         range.max - range.min
     }
 }
@@ -60,14 +56,6 @@ impl Argument {
         let here = self.form.bounds(&node.ranges);
         let min = self.range.min.max(here.min);
         Bounds::new(min, self.range.max.min(here.max).max(min))
-    }
-
-    /// The column whose range contributes most to that of the argument.
-    fn widest(&self, node: &Region) -> Option<VarId> {
-        let columns = self.form.coefficients.iter();
-        let widths = columns.map(|(&i, &a)| (column(i), node.width(column(i)) * a.abs()));
-        let (column, _) = widths.max_by(|a, b| a.1.total_cmp(&b.1))?;
-        (node.width(column) > PHYSICAL).then_some(column)
     }
 }
 
@@ -178,11 +166,10 @@ pub(super) struct Law {
     pub chosen: Option<(VarId, Bounds)>,
     /// Unit of `y` in the rows.
     pub scale: f64,
-    /// Income from one unit of `y`, in currency. If `y` is a head, that of the
-    /// energy which one m³/s of its carrier gains from it.
-    pub gain: f64,
-    /// Flow at the head `y`, and its greatest value.
-    pub carrier: Option<(VariableForm, f64)>,
+    /// Most income from an error of one unit of the rows, in currency.
+    pub worth: f64,
+    /// The flow, in m³/s, for which `y` is a head: then `worth` is that of 1 m³/s.
+    pub through: Option<VariableForm>,
 }
 
 impl Law {
@@ -191,16 +178,26 @@ impl Law {
         self.rows(None)
     }
 
-    /// The plane over the ranges of a node that its solution violates most.
-    pub fn closer(&self, node: &Node) -> Option<LocalCut> {
-        let row = self.most_violated(&node.region)?;
-        Some(node.confine(row))
+    /// The plane over the ranges of a node that its solution violates most, if
+    /// that is by more than `tolerance`.
+    pub fn closer(&self, node: &Node, tolerance: f64) -> Option<LocalCut> {
+        let (row, excess) = self.most_violated(&node.region)?;
+        (excess > tolerance).then(|| node.confine(row))
     }
 
-    fn most_violated(&self, node: &Region) -> Option<Cut> {
-        let excess = |row: &Cut| row.excess(|v| node.point[v.index()]);
-        let rows = self.rows(Some(node)).into_iter();
-        rows.max_by(|a, b| excess(a).total_cmp(&excess(b)))
+    /// Most income that a plane over some ranges takes from a point of them, in
+    /// currency.
+    pub fn taken(&self, region: &Region) -> f64 {
+        let excess = self.most_violated(region).map_or(0., |(_, excess)| excess);
+        excess.max(0.) * self.income(&region.point)
+    }
+
+    fn most_violated(&self, node: &Region) -> Option<(Cut, f64)> {
+        let rows = self.rows(Some(node)).into_iter().map(|row| {
+            let excess = row.excess(|v| node.point[v.index()]);
+            (row, excess)
+        });
+        rows.max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
     fn rows(&self, node: Option<&Region>) -> Vec<Cut> {
@@ -286,36 +283,24 @@ impl Law {
         (y - allowed.max).max(allowed.min - y) / self.scale
     }
 
-    /// Most income from one unit of this excess, in currency.
+    /// Most income from an excess of one unit at a point, in currency.
     pub fn income(&self, point: &[f64]) -> f64 {
-        let flow = (self.carrier.as_ref()).map_or(1., |(flow, greatest)| {
-            flow.value(point).abs().max(LEAST_SHARE * greatest)
-        });
-        self.scale * self.gain * flow
+        let flow = self.through.as_ref();
+        self.worth * flow.map_or(1., |flow| flow.value(point).abs())
     }
 
     /// What the law depends on. The narrower its ranges, the closer the planes.
-    pub fn arguments(&self) -> Vec<&Argument> {
+    fn arguments(&self) -> Vec<&Argument> {
         match &self.shape {
             Shape::Product { flow, head, .. } => vec![flow, head],
             Shape::Curve { x, .. } => vec![x],
         }
     }
 
-    /// The column whose range to divide so that the planes come closer: that of
-    /// the argument closest to the middle of its range at the node, relative to
-    /// the width that the case allows.
-    pub fn division(&self, node: &Region) -> Option<VarId> {
-        let candidates = self.arguments().into_iter().filter_map(|argument| {
-            let column = argument.widest(node)?;
-            let (range, x) = (node.ranges[column.index()], node.point[column.index()]);
-            let inner = (x - range.min).min(range.max - x).max(0.) / node.width(column);
-            let (here, case) = (argument.within(Some(node)), argument.range);
-            let left = (here.max - here.min) / (case.max - case.min).max(PHYSICAL);
-            Some(((inner + LEAST_SHARE) * left, column))
-        });
-        let best = candidates.max_by(|a, b| a.0.total_cmp(&b.0));
-        best.map(|(_, column)| column)
+    /// The columns that the arguments consist of.
+    pub fn columns(&self) -> impl Iterator<Item = usize> {
+        let arguments = self.arguments().into_iter();
+        arguments.flat_map(|x| x.form.coefficients.keys().copied())
     }
 }
 
@@ -387,8 +372,8 @@ mod tests {
                 shape,
                 chosen: None,
                 scale: 1.,
-                gain: 1.,
-                carrier: None,
+                worth: 1.,
+                through: None,
             };
             for width in [1., 0.3, 1e-4] {
                 for _ in 0..200 {
@@ -408,7 +393,7 @@ mod tests {
                         point: solution.clone(),
                         ranges,
                     };
-                    let row = law.most_violated(&node).unwrap();
+                    let row = law.most_violated(&node).unwrap().0;
                     let excess = |x: &[f64]| row.excess(|v| x[v.index()]);
 
                     let (a, b) = (other[1], other[2]);
