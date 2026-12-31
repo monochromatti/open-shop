@@ -6,6 +6,7 @@ use super::{
     curves,
     cuts::Cut,
     gates::{Gates, Position},
+    program::Program,
 };
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::model::PreparedTunnel;
@@ -205,6 +206,7 @@ impl<'m> Master<'m> {
                 .map(|row| row.iter().map(|&e| id(e)).collect())
                 .collect(),
             reserve,
+            plants: system.units.iter().map(|u| u.plant.clone()).collect(),
             classes: if interchange {
                 interchangeable_units(problem)
             } else {
@@ -317,6 +319,8 @@ pub(super) struct CommandColumns {
     throttles: Vec<Throttle>,
     river_on: Vec<Vec<VarId>>,
     reserve: Option<CapacityIds>,
+    /// The plant of each unit.
+    plants: Vec<String>,
     /// Interchangeable units, grouped by the pipe that feeds them.
     pub classes: Vec<Vec<Vec<usize>>>,
 }
@@ -447,6 +451,49 @@ impl CommandColumns {
         units
             .chain(single.map(|v| vec![v]))
             .map(|columns| Alternatives { columns })
+    }
+
+    /// Units that are best decided together: those of one plant, and
+    /// interchangeable units of several.
+    pub fn stations(&self) -> Vec<Vec<usize>> {
+        let mut stations: Vec<Vec<usize>> = Vec::new();
+        for branches in &self.classes {
+            let mut station: Vec<usize> = branches.iter().flatten().copied().collect();
+            let shares = |other: &Vec<usize>| {
+                let mut pairs = other
+                    .iter()
+                    .flat_map(|a| branches.iter().flatten().map(move |b| (a, b)));
+                pairs.any(|(&a, &b)| self.plants[a] == self.plants[b])
+            };
+            let joined = stations.extract_if(.., |other| shares(other));
+            station.extend(joined.flatten());
+            stations.push(station);
+        }
+        stations
+    }
+
+    /// The unit states of a plan, except of the units `free`. As many
+    /// interchangeable units run as in the plan, the first ones.
+    pub fn held(&self, plan: &DiscreteControls, free: &[usize]) -> Vec<(VarId, f64)> {
+        let mut states = Vec::new();
+        for branches in &self.classes {
+            let class = spread(branches);
+            if class.iter().any(|g| free.contains(g)) {
+                continue;
+            }
+            for j in 0..self.intervals {
+                let running = class.iter().filter(|&&g| plan.unit_on[g][j]).count();
+                let units = class.iter().enumerate();
+                states.extend(units.map(|(k, &g)| (self.on[g][j], f64::from(k < running))));
+            }
+        }
+        states
+    }
+
+    /// Whether nothing is left to decide about some units.
+    pub fn settled(&self, program: &Program, units: &[usize]) -> bool {
+        let mut states = units.iter().flat_map(|&g| &self.on[g]);
+        states.all(|&on| program.fixed(on))
     }
 
     /// The row `Σ_on x − Σ_off x ≤ |on| − 1` that every plan but this one obeys.

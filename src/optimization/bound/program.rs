@@ -16,10 +16,11 @@ use crate::{
 use oximo::{Model, expr::extract_linear, prelude::VarId};
 use piqp::{CscMatrix, Problem, Settings, Status};
 
-/// `min Σ c x` within the rows and ranges.
+/// `min Σ c x` within the rows and ranges. The master earns `constant − Σ c x`.
 #[derive(Clone)]
 pub(super) struct Program {
     cost: Vec<f64>,
+    constant: f64,
     pub rows: Rows,
     pub lb: Vec<f64>,
     pub ub: Vec<f64>,
@@ -43,10 +44,8 @@ impl Program {
         }
         let arena = model.arena();
         let mut cost = vec![0.; n];
-        for &(v, c) in extract_linear(&arena, model.try_objective().ok()?.expr)?
-            .coeffs
-            .iter()
-        {
+        let objective = extract_linear(&arena, model.try_objective().ok()?.expr)?;
+        for &(v, c) in objective.coeffs.iter() {
             cost[v.index()] -= c;
         }
         let mut rows = Vec::new();
@@ -66,6 +65,7 @@ impl Program {
         rows.propagate(all, &mut lb, &mut ub, &mut work).ok()?;
         Some(Self {
             cost,
+            constant: objective.constant,
             rows,
             lb,
             ub,
@@ -149,9 +149,39 @@ impl Program {
         possible.then_some(nearest.point)
     }
 
+    /// Fix columns. Returns whether the rows allow it.
+    pub fn hold(&mut self, values: &[(VarId, f64)]) -> bool {
+        for &(column, value) in values {
+            let j = column.index();
+            if value < self.lb[j] || value > self.ub[j] {
+                return false;
+            }
+            (self.lb[j], self.ub[j]) = (value, value);
+        }
+        self.propagate()
+    }
+
+    /// Narrow the ranges of all columns. Returns whether the rows allow it.
+    fn propagate(&mut self) -> bool {
+        let count = self.rows.list.len();
+        let mut work = Propagation::new(count);
+        let Self { rows, lb, ub, .. } = self;
+        rows.propagate(0..count, lb, ub, &mut work).is_ok()
+    }
+
+    /// The objective of the master at a point.
+    pub fn value(&self, point: &[f64]) -> f64 {
+        self.income(point) + self.constant
+    }
+
     /// The objective of the master at a point, less its constant.
     pub fn income(&self, point: &[f64]) -> f64 {
         -self.cost.iter().zip(point).map(|(c, x)| c * x).sum::<f64>()
+    }
+
+    /// Solve at least this accurately.
+    pub fn refine(&mut self, accuracy: f64) {
+        self.accuracy = self.accuracy.min(accuracy);
     }
 
     /// Relative accuracy of an optimum.
@@ -184,11 +214,9 @@ impl Program {
         if let Some(switches) = switches {
             near.rows.push(Row::below(distance, reach * switches - on));
         }
-        let mut work = Propagation::new(near.rows.list.len());
-        let all = 0..near.rows.list.len();
-        near.rows
-            .propagate(all, &mut near.lb, &mut near.ub, &mut work)
-            .ok()?;
+        if !near.propagate() {
+            return None;
+        }
         near.optimum(deadline).map(|solution| solution.point)
     }
 

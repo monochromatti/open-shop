@@ -17,6 +17,8 @@
 //!                 around the discharge of passages (passages.rs); branch
 //!                 on decisions and reservoir volumes, and value each complete
 //!                 plan by nonlinear dispatch                     (search.rs);
+//!                 from a schedule, stations first improve it in turns
+//!                                                              (dispatcher.rs);
 //!                 completion.rs finds first plans near the relaxation,
 //!                 with the tunnel laws near a simulation        (linearized.rs)
 //!                 and what contradictions teach                 (decisions.rs)
@@ -55,7 +57,7 @@ pub(crate) use master::Candidate;
 
 pub(crate) use relaxation::StorageDomains;
 
-use crate::{Error, Schedule, VerifiedSchedule, numerics::accuracy::INCOME};
+use crate::{Bounds, Error, Schedule, VerifiedSchedule, numerics::accuracy::INCOME};
 use serde::{Deserialize, Serialize};
 
 /// A cold search needs a complete set of control decisions. A bound-only
@@ -142,6 +144,16 @@ pub struct ObjectiveBound {
 pub(crate) struct Relaxation {
     pub(crate) upper_bound: f64,
     pub(crate) coupled_upper_bound: Option<f64>,
+    /// What a search that stopped at its first schedule knows of better ones.
+    pub(crate) known: Option<Known>,
+}
+
+/// What a solution of the relaxation proves about schedules that earn more than
+/// a verified one.
+pub(crate) struct Known {
+    /// Volumes by reservoir and hydraulic vertex that they can reach, m³.
+    volumes: Vec<Vec<Bounds>>,
+    upper_bound: f64,
 }
 
 impl ObjectiveBound {

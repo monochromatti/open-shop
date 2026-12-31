@@ -753,6 +753,7 @@ fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
         let relaxation = Relaxation {
             upper_bound: schedule.objective * (1. - share),
             coupled_upper_bound: None,
+            known: None,
         };
         ObjectiveBound::new(problem, &schedule, BoundScope::Case, &relaxation)
     };
@@ -783,6 +784,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             expired,
             0.,
             &|_| None,
+            None,
         )
         .unwrap();
     assert_eq!(interrupted.upper_bound, bound.upper_bound);
@@ -793,6 +795,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             expired,
             0.,
             &|_| None,
+            None,
         ),
         Err(Error::TimeLimit)
     ));
