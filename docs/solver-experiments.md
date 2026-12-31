@@ -123,10 +123,25 @@ plan by 2.5%.
 
 **Infeasible after a start.** The seven-day synthetic case
 `small-forebay-distributed` loses its first generating unit for the second half
-of the week. From scratch it is proven infeasible in 0.15 s. From the earlier
-schedule the search used all of 6 s in two of two runs without that proof. The
-start empties the forebay soon after the outage begins, after which its simulated
-head and power are meaningless. Why the start hides the proof is unknown.
+of the week. SCIP proves it infeasible in 0.16 s, but from the earlier schedule
+the search reported no proof after 6 s. It waited for the dispatch of the start,
+and then took the empty clock as a sign that nothing was proven. It now reports
+the proof, still after 6 s.
+
+The dispatch spends that time restoring limits that it cannot restore. Its first
+trajectory empties the forebay and exceeds the limits by 10⁷ times their range, of
+which each step of the SQP removes some 0.15%. Ending a solve that would need more
+than 30 or 100 further steps at its present rate did not help, since the next solve
+goes on with more operating points.
+
+Two attempts to stop dispatch at the proof lost valid schedules and were dropped:
+
+- **Always.** The proof holds on the time steps of the case only. Of 60 random cases
+  with an open tunnel from a small pond, 12 had a proof, and dispatch of a start
+  found a schedule for 10 of these on finer steps.
+- **Only if no flow follows the water levels.** SCIP keeps limits to 1e-9 and
+  verification accepts 1e-7. A lake with one unit and prescribed decisions, whose
+  limit on storage is rounded by 0.01 m³, has a proof and a verified schedule.
 
 ## Time
 

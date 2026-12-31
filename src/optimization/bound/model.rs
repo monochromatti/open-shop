@@ -466,12 +466,14 @@ impl Cuts<'_> {
         })?;
         if bound.is_finite() {
             Ok((bound, found))
-        } else if deadline.check().is_err() {
-            Err(Error::TimeLimit)
-        } else {
+        } else if bound < 0. {
             Err(Error::Infeasible(
                 "limits, water balances and operating ranges contradict each other".into(),
             ))
+        } else if deadline.remaining() < 0.01 {
+            Err(Error::TimeLimit)
+        } else {
+            Err(Error::NoSolution("the search found no upper bound".into()))
         }
     }
 }

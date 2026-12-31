@@ -279,6 +279,15 @@ fn move_inward(limits: &mut Bounds, physical: Bounds, coarse: Bounds, fine: Boun
     }
 }
 
+/// The same for a capacity, which limits the flow either way. An excess larger
+/// than the capacity leaves none.
+fn reduced_capacity(capacity: f64, physical: f64, coarse: Bounds, fine: Bounds) -> f64 {
+    let either_way = |capacity: f64| Bounds::new(-capacity, capacity);
+    let mut limits = either_way(capacity);
+    move_inward(&mut limits, either_way(physical), coarse, fine);
+    limits.max.min(-limits.min).max(0.)
+}
+
 /// The two states of a river with a smallest flow: dry, or running.
 #[derive(Clone)]
 pub(crate) struct RiverStates {
@@ -464,12 +473,11 @@ impl OperatingData {
         }
         for (e, row) in out.tunnels.iter_mut().enumerate() {
             for (t, interval) in row.iter_mut().enumerate() {
-                let either_way = |capacity: f64| Bounds::new(-capacity, capacity);
-                let mut limits = either_way(interval.capacity);
-                let physical = either_way(physical.tunnels[e][t].capacity);
+                let before = interval.capacity;
+                let physical = physical.tunnels[e][t].capacity;
                 let (coarse, fine) = (coarse.tunnel_flow[e][t], fine.tunnel_flow[e][t]);
-                inward(&mut limits, physical, coarse, fine);
-                interval.capacity = limits.max.min(-limits.min);
+                interval.capacity = reduced_capacity(before, physical, coarse, fine);
+                moved |= before != interval.capacity;
             }
         }
         for (g, row) in out.units.iter_mut().enumerate() {
@@ -937,5 +945,17 @@ mod tests {
         let mut limits = fixed;
         move_inward(&mut limits, fixed, fixed, Bounds::new(10.1, 10.1));
         assert_eq!((limits.min, limits.max), (10., 10.));
+    }
+
+    #[test]
+    fn a_capacity_shrinks_by_the_excess_on_finer_steps_but_not_below_zero() {
+        let upstream = |flow: Bounds| Bounds::new(-flow.max, -flow.min);
+        let coarse = Bounds::new(0., 190.);
+        for (fine, left) in [(195., 200.), (210., 180.), (7000., 0.)] {
+            let fine = Bounds::new(0., fine);
+            assert_eq!(reduced_capacity(200., 200., coarse, fine), left);
+            let (coarse, fine) = (upstream(coarse), upstream(fine));
+            assert_eq!(reduced_capacity(200., 200., coarse, fine), left);
+        }
     }
 }

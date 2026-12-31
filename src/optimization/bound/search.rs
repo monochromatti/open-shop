@@ -347,7 +347,8 @@ pub(super) fn order_equal_units(model: &Model, columns: &CommandColumns) {
 }
 
 /// Search every plan. The result is an upper bound for the whole case, not
-/// above the known one, `upper`.
+/// above the known one, `upper`. It is −∞ if the limits rule out every plan, and
+/// +∞ if the search ended before it had a bound.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search(
     model: &Model,
