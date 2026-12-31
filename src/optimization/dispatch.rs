@@ -513,17 +513,16 @@ impl<'a, 'm> Formulation<'a, 'm> {
     fn release_capacity(&self, columns: &[Expr<'m>]) -> Result<(), Error> {
         let (m, flow_scale) = (self.m, self.scale.flow);
         let operating = &self.problem.data.operating;
-        for (i, flows) in self.problem.routing.entering.iter().enumerate() {
+        for (i, limits) in operating.river_capacity.iter().enumerate() {
             self.deadline.check()?;
-            for flow in flows {
-                let j = self.problem.layout.operating.cell_at(flow.start);
-                for rate in &flow.coefficients {
-                    let release = nlp::linear_expression(rate, columns, self.zero);
-                    constraint!(
-                        m,
-                        release / flow_scale <= operating.river_capacity[i][j] / flow_scale
-                    );
-                }
+            let grid = &self.problem.case().grid;
+            let pieces = self.problem.routing.paths.entering_pieces(i, grid);
+            for (j, rate) in pieces
+                .iter()
+                .flat_map(|(j, q)| q.iter().map(move |q| (*j, q)))
+            {
+                let release = nlp::linear_expression(rate, columns, self.zero);
+                constraint!(m, release / flow_scale <= limits[j] / flow_scale);
             }
         }
         Ok(())
