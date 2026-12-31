@@ -16,7 +16,8 @@
   from the time steps needed to resolve its hydraulic effects.
   In Straum, this separation lets us refine the calculation locally
   while preserving water balance across the network. We show how a
-  schedule can violate storage limits between operating decisions.
+  schedule can violate storage limits between operating decisions, and
+  derive the value of remaining water from uncertain later days.
 ]
 
 #outline()
@@ -69,7 +70,8 @@ in transit.
 Starting from the water balance in @sec:water, we derive the hydraulic
 equations, operating constraints and economic objective. @sec:solution
 describes how Straum searches over unit commitments and optimizes
-dispatch. @sec:examples checks feasibility on a case with a known answer.
+dispatch. @sec:uncertain derives the value of the water that a day leaves
+behind when later prices and inflows are uncertain. @sec:examples checks feasibility on a case with a known answer.
 The appendix derives bounds on the objective of the discretized model.
 
 #pagebreak(weak: true)
@@ -2487,6 +2489,207 @@ A requested relative gap applies to the specified grid, interpolation
 rules and finite gate sets. Prescribing commitments further restricts
 its scope. The bound uses floating-point arithmetic and solver tolerances.
 Neither the bound nor finer replay establishes continuous-time optimality.
+
+= Planning under uncertain prices and inflows
+<sec:uncertain>
+
+The next day is often known well. Its prices may already be settled, and the
+flood that has begun is visible in the rivers. The days after it are not. A
+mean forecast of them hides the event that matters for storage. A
+flood of $40 thin "m"^3"/s"$ that comes with a probability of 12% has a mean of
+$4.8 thin "m"^3"/s"$, which a station can use without spilling. A plan for the
+mean therefore keeps a small reservoir full, although the flood would spill much
+of its water.
+
+The terminal income of @eq:objective is where this risk can enter. We keep the
+detailed model for one day at a time, and calculate from the probabilities what
+the water left at its end is worth.
+
+== Days, information and income
+
+Let days $d = 1, dots, D$ follow one another. The information
+$omega_d$ available at the beginning of day $d$ takes one of finitely many
+values. It fixes the prices and natural inflows of that day and the
+probabilities $rho_d (omega' | omega)$ of the information on the next morning, so it
+must contain whatever helps to predict them, such as the price level and the
+stage of a flood. Information that arrives at another time, such as prices
+published at noon for the next day, requires the stages to begin when it
+arrives.
+
+Let $V$ be the vector of reservoir volumes in the morning, and $cal(U) (V, omega)$ the
+schedules $u$ of the day that obey the hydraulic equations and operating
+limits. Such a schedule earns $r(u, omega)$ from energy and reserves less the
+costs in @eq:objective, and leaves the volumes $V^+ (u)$. The greatest expected
+income from the morning on obeys
+
+$ Phi_d (V, omega) &= max_(u in cal(U) (V, omega)) (r(u, omega) + W_d (V^+ (u), omega)), \
+  W_d (V, omega) &= sum_(omega') rho_d (omega' | omega) thin Phi_(d+1) (V, omega'), $ <eq:recursion>
+
+where $W_D$ is given, for example by constant water values or by the cuts of a
+seasonal model. The terminal income depends on what is known during the
+day, but not on the information of the next morning. The recursion therefore
+prepares for a flood according to its probability and cannot anticipate it. The
+objective @eq:objective counts the change in the value of water. Its optimum is
+$Phi_d (V, omega) - W_d (V, omega)$, so the value in the morning must be added before
+averaging.
+
+Volumes are not all that one day leaves to the next. Units may still have to
+run or rest, gates to wait, and water is under way in rivers. An exact state would
+contain all of this. Here $Phi_d$ is calculated from one reference state of the
+machines and rivers, and water in transit has the slope of the reservoir that
+it reaches. This suits days that are long relative to waiting and travel
+times. The schedule that is carried out does keep its full history
+at restart. Only the value of the next days ignores it.
+
+A reservoir that a few days cannot change much needs no samples of its own. Its
+income is then nearly linear in its volume, and its slope comes from the seasonal
+model. Only the reservoirs that can fill or empty within the horizon
+remain in $V$.
+
+== Cuts from sampled volumes
+
+Working backwards from day $D$, we solve a day from volumes $V^1, dots, V^N$ for
+each $omega'$ and average the incomes,
+
+$ w_n (omega) = sum_(omega') rho_d (omega' | omega) thin Phi_(d+1) (V^n, omega'). $
+
+The terminal income of a day must be concave to enter as cuts. We use the least
+concave function that is nowhere below a sample. At a volume in the convex hull
+of the samples it is
+
+$ hat(W)_d (V, omega)
+  &= max_(lambda >= 0) {sum_n lambda_n w_n : sum_n lambda_n = 1, sum_n lambda_n V^n = V} \
+  &= min_(a, m) {a + m^top V : a + m^top V^n >= w_n "for all" n}. $ <eq:envelope>
+
+The second line is the dual linear program. Its vertices are the cuts $(a,m)$ that the
+short-term solve accepts. With one reservoir they are the sides of the upper
+convex hull of the points $(V^n, w_n)$, found in one pass through
+the sorted samples. Outside the samples the outermost cuts continue. Such
+extrapolation is unsafe above a spillway crest, where another cubic metre is
+worth almost nothing, so the samples must include volumes above the crest.
+
+The order of averaging and enveloping matters. Write $"env"$ for @eq:envelope as
+an operation on samples. Since $sum rho thin "env"(Phi)$ is concave and nowhere
+below the averaged samples,
+
+$ "env" (sum_(omega') rho thin Phi_(d+1) (dot, omega'))
+  <= sum_(omega') rho thin "env"(Phi_(d+1) (dot, omega')). $
+
+Averaging first is at least as tight. It also needs only one set of cuts per
+state $omega$, instead of all combinations of cuts for its successors.
+
+The envelope is an approximation, not a bound. If $W_d$ is concave, straight
+lines between exact samples lie below it. Start costs, head and spillage make the
+true function nonconcave in places, and there the envelope can lie above it. The samples themselves are
+incomes of verified schedules, and fall short of the optimum by at most the
+gap of each solve.
+
+A recursion over $D-1$ days with $S$ states and $N$ volumes solves $(D-1) S N$ cases
+of one day. The states and volumes of a day are independent, so they can be solved in
+parallel. The number of volumes needed grows quickly with the number of reservoirs in $V$.
+Sampling the volumes that simulated plans visit, as stochastic dual dynamic
+programming does @pereira @gjelsvik2010, avoids a grid. Löhndorf et
+al.~@lohndorf2013 combine such cuts between days with a detailed model of trading
+within each day.
+
+== Effect of errors in the terminal income
+
+Let $W_d$ be the exact terminal income from @eq:recursion, and suppose that we plan
+with any other function $hat(W)_d$. Suppose that at every volume that can be reached,
+
+$ abs(hat(W)_d (V, omega) - W_d (V, omega) - c_d (omega)) <= epsilon_d $ <eq:valueerror>
+
+for some constant $c_d (omega)$, and that each day is solved to an absolute gap
+$delta_d$. Let $G_d (V, omega)$ be the expected income of planning in this way from day $d$ on.
+Then
+
+$ 0 <= Phi_1 (V, omega) - G_1 (V, omega) <= sum_(d=1)^D (2 epsilon_d + delta_d). $ <eq:policyloss>
+
+To prove this, compare the chosen schedule $hat(u)$ with an optimal schedule $u^*$ of day $d$. By the choice of
+$hat(u)$, $r(hat(u)) + hat(W)_d (V^+ (hat(u))) + delta_d >= r(u^*) + hat(W)_d (V^+ (u^*))$. Replacing
+$hat(W)_d$ by $W_d$ on both sides costs at most $2 epsilon_d$, as $c_d$ cancels. Hence
+
+$ Phi_d (V, omega) - (r(hat(u)) + W_d (V^+ (hat(u)), omega)) <= 2 epsilon_d + delta_d. $
+
+The expression in parentheses exceeds $G_d (V, omega)$ by
+$sum_(omega') rho_d (Phi_(d+1) - G_(d+1))$ at $V^+ (hat(u))$, and induction from the last day gives the
+result.
+
+A constant error is harmless, because a plan depends only on differences between volumes.
+Wrong slopes cost income, and their effect adds up over the days. The estimate @eq:policyloss is for
+the model whose state is $(V, omega)$. It does not cover the omitted history of machines and
+rivers, or wrong probabilities.
+
+== Bounds on the expected income
+<sec:expectedbound>
+
+A simulation that draws the information of each morning and plans the day with
+$hat(W)_d$ estimates $G_1$ without bias. This is a statistical lower bound on the
+optimum, whatever the quality of the cuts. An upper bound needs cuts
+that provably lie above $W_d$. Assume that $overline(W)_d >= W_d$ is such a function, and let the
+volumes in the morning be decisions with price $m$:
+
+$ a(m, omega) = max_(V, thin u in cal(U)(V, omega))
+  (r(u, omega) + overline(W)_d (V^+ (u), omega) - m^top V). $ <eq:pricedstart>
+
+Then $Phi_d (V, omega) <= a(m, omega) + m^top V$ for every $V$ and every $m$, since $V$ is
+one of the volumes over which @eq:pricedstart maximizes. An upper bound on $a$ from the
+relaxation in @sec:bound serves equally well. Averages of such cuts over
+$omega'$ are cuts for day $d-1$, so induction from $W_D$ gives an upper bound on $Phi_1$.
+If the state of the machines and the water in transit in the morning are also left free in
+@eq:pricedstart, the bound covers the history that the recursion omits. These are the
+strengthened Benders cuts of Zou et al.~@zou2019, which Hjelmeland et
+al.~@hjelmeland2019 apply to hydropower with start-up decisions. They cannot
+close the gap where $W_d$ is nonconcave. Straum's bound currently holds the initial volumes fixed,
+so it does not yet provide these cuts.
+
+== Simpler treatments of the future
+
+Two simpler methods replace @eq:recursion by deterministic futures.
+
+*A mean forecast* replaces every later day by its mean price and inflow. In a linear model of
+one day, optimal income is convex in price and concave in inflow. Jensen's inequality
+then says that mean prices understate income, whereas mean inflows overstate
+it. The slopes at a nearly full reservoir are too high, because the mean flood does
+not spill.
+
+*Sampled futures* draw sequences of information, solve each to the end of the
+horizon as if it were known, and average the results. This is the familiar two-stage model. From the second
+day on, every plan sees its own future. With exact solutions and in expectation over the
+draws, the average is an upper bound on $W_1$, because foresight cannot reduce income.
+Its slopes can be too high or too low.
+
+The following comparison shows where the difference matters. A lake of half a year lies above
+a pond with a spillway. Each morning reveals one of three price levels
+and whether a flood of two days has begun, with a probability of 12% a day.
+The plans run over 80 random paths of 20 days. "Common end" looks five
+days ahead from the same $W_D$, which comes from @eq:recursion over 14 days. That mean forecast
+therefore knows about floods beyond the fifth day. The other one looks 14 days ahead
+by itself. Income is relative to the first row, with one standard error of the paired
+difference.
+
+#figure(
+  table(
+    columns: 3,
+    align: (left, right, right),
+    table.header([Terminal income], [Pond of 2.2 days], [Pond of 0.6 days]),
+    [Mean forecast, common end], [936,297], [904,431],
+    [Mean forecast, 14 days], [$-17,303 plus.minus 1,263$], [$-6 plus.minus 17$],
+    [Day by day, common end], [$+3,087 plus.minus 813$], [$+922 plus.minus 504$],
+    [Twelve sampled futures, common end], [$+2,485 plus.minus 596$], [$+310 plus.minus 279$],
+  ),
+  caption: [Income over 20 days with different terminal incomes. The size of a pond is the
+    time in which its station empties it at full flow.],
+) <tab:uncertain>
+
+With the slow pond, the recursion earns 2.2% more than a mean forecast that looks equally far ahead.
+Most of this gain comes from the end value, and little from the first five days. The fast pond can be lowered on the day when the flood
+appears, and there the difference is about 0.1% and not clearly positive. Uncertainty is
+thus worth modelling where a reservoir takes longer to lower than the
+warning allows. Sampled futures and the recursion do not differ clearly.
+The prices and floods are invented, all methods use their true
+probabilities, and the water left on day 20 is valued by the same $W_D$, which favours the
+methods that use it.
 
 = A forebay with a delayed inflow
 <sec:examples>
