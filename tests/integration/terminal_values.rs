@@ -290,3 +290,47 @@ fn releases_stop_where_lake_and_river_water_together_reach_the_bend() {
     let gap = found.bound.unwrap().gap.unwrap();
     assert!(gap.absolute <= 0.01, "{gap:?}");
 }
+
+#[test]
+fn releases_from_before_the_start_can_outlast_the_horizon() {
+    // At the end, 180,000 m³ is still on its way after ten hours of 5 m³/s, although the
+    // horizon is an hour. The history may also exceed the capacity.
+    for (rate, slopes, expected) in [
+        (5., [2e4, 1e4], 342.),
+        (5., [-2e4, -1e4], 180.),
+        (50., [2e4, 1e4], 342.),
+    ] {
+        let mut case = case();
+        case.prices = 0_f64.into();
+        case.system.reservoirs[0].storage = Bounds::new(0., 2e5);
+        case.system.reservoirs[0].initial_storage = 0.;
+        let mut upper = lake("Upper", flat(200.));
+        upper.water_value = 0.001;
+        case.system.reservoirs.push(upper);
+        let reach = json!({"name":"reach","source":"Upper","target":"Lake","capacity":5.,
+            "transport":{"kind":"fixed","delay":10.},
+            "history":{"times":[-10.,0.],"values":[rate]}});
+        case.system
+            .rivers
+            .push(serde_json::from_value(reach).unwrap());
+        let cuts = slopes.map(|slope| {
+            json!({"rhs":0.,"storage":{"Lake":{"reference_mm3":0.06 * rate,"value_per_mm3":slope}}})
+        });
+        case.terminal_values = serde_json::from_value(json!([{
+            "name":"valley","transit_to":{"reach":"Lake"},"slices":[{"cuts":cuts}]
+        }]))
+        .unwrap();
+        let problem = Problem::new(&case).unwrap();
+        let options = SolveOptions {
+            max_absolute_gap: Some(0.01),
+            ..Default::default()
+        };
+        let found = problem.solve(&options).unwrap();
+        let objective = found.schedule.objective;
+        assert!(
+            (objective - expected).abs() < 0.02,
+            "{objective} {expected}"
+        );
+        assert!(found.bound.unwrap().gap.unwrap().absolute <= 0.01);
+    }
+}

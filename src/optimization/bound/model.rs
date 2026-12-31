@@ -286,6 +286,12 @@ impl Cuts<'_> {
         }
     }
 
+    /// Accuracy of a linear program relative to its objective.
+    fn accuracy(&self) -> f64 {
+        let income = self.feasible.map_or(0., f64::abs).max(self.income_unit);
+        GAP_SHARE * self.gap.in_units(income).budget(1.)
+    }
+
     /// The bound of a rough solution.
     fn priced(&self, deadline: Deadline) -> Option<Bound> {
         const PRICED_CUT_TIME_SHARE: f64 = 0.2;
@@ -343,7 +349,7 @@ impl Cuts<'_> {
         // A linear program between cuts only shows where to cut and which
         // plan to try, so each is solved ten times as accurately as the one
         // before. Successive bounds are compared to a share of the gap.
-        let finest = GAP_SHARE * self.gap.in_units(self.income_unit).budget(1.);
+        let finest = self.accuracy();
         let mut accuracy = GAP_SHARE * GAP_SHARE;
         for _ in 0..CUT_ROUNDS {
             if limit.check().is_err() {
@@ -454,7 +460,7 @@ impl Cuts<'_> {
             if let Some(start) = waiting {
                 dispatcher.complete(start);
             }
-            let accuracy = GAP_SHARE * self.gap.in_units(self.income_unit).budget(1.);
+            let accuracy = self.accuracy();
             let program = Program::new(self.model, self.implied_upper, accuracy);
             search(
                 self.model,

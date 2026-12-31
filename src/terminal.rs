@@ -1,6 +1,6 @@
 //! Concave terminal income in the joint storage of a group of reservoirs.
 //! External cut tables use Mm³. Prepared slopes and hydraulic states use m³.
-use crate::{Error, ScheduleCase, operation::data::OperatingData};
+use crate::{Error, ScheduleCase, operation::data::OperatingData, river::extrema};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -279,9 +279,12 @@ impl TerminalValues {
                     ));
                 }
                 let reach = &case.system.rivers[edge];
-                let hours = reach.transport.longest_delay().min(end - case.grid[0]);
+                // Releases from before the start can still be in the river at the end, and
+                // were not bound by the present capacity.
+                let past = reach.history.values.iter().flat_map(|row| extrema(row));
+                let rate = past.map(|(_, rate)| rate).fold(reach.capacity, f64::max);
                 let target = lakes.get_mut(lake.as_str()).unwrap();
-                target.range += 3600. * reach.capacity * hours;
+                target.range += 3600. * rate * reach.transport.longest_delay();
                 destination[edge] = Some(target.index);
                 transit[edge] = 0.;
                 arriving.push((edge, target.index));
