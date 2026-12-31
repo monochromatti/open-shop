@@ -303,6 +303,23 @@ fn check(py: Python<'_>, case: &str) -> PyResult<()> {
         .map_err(raise)
 }
 
+/// Cuts through sampled incomes as (income, volume, slope per m³), and how far each
+/// sample lies below them.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn cuts_from_incomes(
+    reservoir: &str,
+    volumes: Vec<f64>,
+    incomes: Vec<f64>,
+) -> PyResult<(Vec<(f64, f64, f64)>, Vec<f64>)> {
+    let found = straum::cuts_from_incomes(reservoir, &volumes, &incomes).map_err(raise)?;
+    let cuts = found.cuts.iter().map(|cut| {
+        let c = cut.storage[reservoir];
+        (cut.rhs, 1e6 * c.reference_mm3, c.value_per_mm3 / 1e6)
+    });
+    Ok((cuts.collect(), found.excess))
+}
+
 /// Simulate prescribed controls without optimizing.
 #[pyfunction]
 fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
@@ -331,5 +348,5 @@ fn circle(diameter: f64) -> PyResult<String> {
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::{Solution, check, circle, simulate, solve};
+    use super::{Solution, check, circle, cuts_from_incomes, simulate, solve};
 }

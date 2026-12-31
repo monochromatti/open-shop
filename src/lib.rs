@@ -8,7 +8,8 @@ mod deadline;
 mod economics;
 mod terminal;
 pub use terminal::{
-    BindingCut, PriceSlice, StorageCoefficient, TerminalIncome, TerminalValueGroup, WaterValueCut,
+    BindingCut, PriceSlice, SampledIncome, StorageCoefficient, TerminalIncome, TerminalValueGroup,
+    WaterValueCut, cuts_from_incomes,
 };
 mod hydraulics;
 mod model;

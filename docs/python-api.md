@@ -313,6 +313,26 @@ A reservoir with both is an error. `last_week` and `transit` follow the core, se
 [terminal water values](watercourse.md#terminal-water-values). All amounts
 are in m³, not million m³. `examples/market.py` uses both reserves and prices.
 
+### Cuts from the next day
+
+`schedule.income.total` counts changes in the value of water. `schedule.income.to_go` counts
+all water that is left, so it can be averaged over what tomorrow may bring and compared
+between volumes. `cuts_from_incomes` turns such averages into a value for tonight:
+
+```python
+incomes = {
+    volume: math.fsum(
+        chance * tomorrow(volume, outcome).solve().income.to_go for outcome, chance in odds.items()
+    )
+    for volume in (0.0, 2e5, 4e5, 8e5)
+}
+tonight = op.cuts_from_incomes(pond.storage, incomes)
+today = case.expect({valley.future_income: tonight.value})
+```
+
+`tonight.excess` says how far each sample lies below the cuts. See
+[cuts from sampled incomes](watercourse.md#cuts-from-sampled-incomes) for what to sample.
+
 ## Known limits
 
 - After Ctrl-C the `KeyboardInterrupt` comes at once, but the solver thread runs

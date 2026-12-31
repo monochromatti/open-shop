@@ -68,6 +68,80 @@ pub struct BindingCut {
     pub index: usize,
 }
 
+/// Cuts through samples of the income to go from one reservoir.
+#[derive(Clone, Debug)]
+pub struct SampledIncome {
+    /// In order of increasing volume, so with falling slopes.
+    pub cuts: Vec<WaterValueCut>,
+    /// How far each sample lies below the cuts, in the case currency. A large excess
+    /// means that the income is not concave there, and that cuts cannot represent it.
+    pub excess: Vec<f64>,
+}
+
+/// Least concave function that is nowhere below the samples `(V_n, w_n)`:
+///
+/// ```text
+/// W(V) = max { Σ λ_n w_n : Σ λ_n V_n = V, Σ λ_n = 1, λ ≥ 0 }
+/// ```
+///
+/// Its graph is the upper side of the convex hull of the samples, and each side is
+/// a cut. The cuts continue linearly beyond the first and last volume, where they
+/// say nothing about the income, so sample the whole range that can be reached. It
+/// approximates the income between the samples and is not a bound on it.
+///
+/// `volumes` are in m³ and increase strictly. `incomes` are, for example, averages of
+/// [`crate::ObjectiveComponents::income_to_go`] over what the next day may bring.
+/// A volume without a feasible schedule must not be left out: the cuts would give
+/// it a finite income.
+pub fn cuts_from_incomes(
+    reservoir: &str,
+    volumes: &[f64],
+    incomes: &[f64],
+) -> Result<SampledIncome, Error> {
+    let invalid = |s: &str| Err(Error::Input(format!("cuts for {reservoir}: {s}")));
+    if volumes.len() != incomes.len() || volumes.len() < 2 {
+        return invalid("expected an income for each of at least two volumes");
+    }
+    if volumes.iter().chain(incomes).any(|x| !x.is_finite()) {
+        return invalid("volumes and incomes must be finite");
+    }
+    if volumes.windows(2).any(|v| v[0] >= v[1]) {
+        return invalid("volumes must increase");
+    }
+    let slope = |a: usize, b: usize| (incomes[b] - incomes[a]) / (volumes[b] - volumes[a]);
+    let mut corners: Vec<usize> = Vec::new();
+    for n in 0..volumes.len() {
+        while let [.., a, b] = corners[..]
+            && slope(a, b) <= slope(b, n)
+        {
+            corners.pop();
+        }
+        corners.push(n);
+    }
+    let mut excess = vec![0.; volumes.len()];
+    let mut cuts = Vec::new();
+    for side in corners.windows(2) {
+        let (a, b) = (side[0], side[1]);
+        let m = slope(a, b);
+        if !m.is_finite() {
+            return invalid("income overflow");
+        }
+        for n in a + 1..b {
+            excess[n] = (m * (volumes[n] - volumes[a]) - (incomes[n] - incomes[a])).max(0.);
+        }
+        let coefficient = StorageCoefficient {
+            reference_mm3: volumes[a] / CUBIC_METRES_PER_MM3,
+            value_per_mm3: m * CUBIC_METRES_PER_MM3,
+        };
+        cuts.push(WaterValueCut {
+            rhs: incomes[a],
+            storage: BTreeMap::from([(reservoir.into(), coefficient)]),
+            inflow_per_mm3: BTreeMap::new(),
+        });
+    }
+    Ok(SampledIncome { cuts, excess })
+}
+
 pub(crate) struct TerminalValues {
     pub grouped: Vec<bool>,
     /// Per-reservoir coefficient carried by the conserved-flux objective.

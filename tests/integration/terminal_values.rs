@@ -156,6 +156,7 @@ fn a_delayed_release_uses_the_initial_cut_and_short_week_scaling() {
     assert!((schedule.terminal_income[0].end_value - 617.8).abs() < 1e-7);
     assert!((parts.transit_value - 360.).abs() < 1e-7);
     assert!((parts.reservoir_value - 33.).abs() < 1e-7);
+    assert!((parts.remaining_water_value - 977.8).abs() < 1e-7);
 }
 
 #[test]
@@ -205,4 +206,79 @@ fn neighboring_prices_can_bind_at_different_storage_breakpoints() {
     assert_eq!(result.schedule.terminal_income[0].binding.len(), 2);
     let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!((result.objective - 261.45).abs() < 0.02);
+}
+
+#[test]
+fn one_hour_with_cuts_from_the_next_hour_earns_as_much_as_both_together() {
+    // Water earns 0.0318825 per m³ in the first hour and 0.04905 in the second, which
+    // can use 36,000 m³. What is left after that is worth 0.03.
+    let hour = |price: f64, volume: f64| {
+        let mut case = case();
+        case.prices = price.into();
+        case.system.reservoirs[0].initial_storage = volume;
+        case.system.reservoirs[0].water_value = 0.03;
+        case
+    };
+    let income = |case: &ScheduleCase| {
+        let problem = Problem::new(case).unwrap();
+        let schedule = problem
+            .solve(&with_gap(1e-4))
+            .unwrap()
+            .reached(1e-4)
+            .schedule;
+        problem
+            .objective_components(&schedule)
+            .unwrap()
+            .income_to_go()
+    };
+    let volumes = [0., 36_000., 1e6];
+    let incomes = volumes.map(|v| income(&hour(200., v)));
+    let next = cuts_from_incomes("Lake", &volumes, &incomes).unwrap();
+    assert_eq!(next.cuts.len(), 2);
+
+    let mut first = hour(130., 40_000.);
+    first.terminal_values = vec![TerminalValueGroup {
+        name: "next hour".into(),
+        slices: vec![PriceSlice {
+            price: None,
+            cuts: next.cuts,
+        }],
+        transit_to: Default::default(),
+    }];
+    let mut both = hour(130., 40_000.);
+    both.grid = vec![0., 1., 2.];
+    both.prices = Series::on_grid(&both.grid, vec![130., 200.]);
+    let expected = 4_000. * 0.0318825 + 36_000. * 0.04905;
+    for found in [income(&first), income(&both)] {
+        assert!((found - expected).abs() < 0.2, "{found} against {expected}");
+    }
+}
+
+#[test]
+fn cuts_are_the_upper_side_of_the_samples() {
+    let volumes = [0., 1e6, 2e6, 3e6];
+    // The slope rises after 2 Mm³, so the straight line from 1 to 3 Mm³ passes above.
+    let found = cuts_from_incomes("Lake", &volumes, &[0., 40e3, 45e3, 70e3]).unwrap();
+    let cuts: Vec<_> = found
+        .cuts
+        .iter()
+        .map(|c| {
+            (
+                c.rhs,
+                c.storage["Lake"].reference_mm3,
+                c.storage["Lake"].value_per_mm3,
+            )
+        })
+        .collect();
+    assert_eq!(cuts, [(0., 0., 40e3), (40e3, 1., 15e3)]);
+    assert_eq!(found.excess, [0., 0., 10e3, 0.]);
+    for (volumes, incomes) in [
+        (vec![0.], vec![1.]),
+        (vec![0., 1.], vec![1.]),
+        (vec![1., 1.], vec![1., 2.]),
+        (vec![0., 1.], vec![1., f64::NEG_INFINITY]),
+    ] {
+        let refused = cuts_from_incomes("Lake", &volumes, &incomes);
+        assert!(matches!(refused, Err(Error::Input(_))));
+    }
 }

@@ -500,6 +500,21 @@ cut index. Ties use the first minimum. Only the change enters
 `reservoir_value` and the optimization gap. A common additive income offset
 therefore leaves both the schedule objective and gap unchanged.
 
+### Cuts from sampled incomes
+
+`cuts_from_incomes(reservoir, &volumes, &incomes)?` gives the cuts of one reservoir from
+the income to go at some volumes in m³. To plan one day against an uncertain future, solve
+the next day from each volume for everything that it may bring, average
+`income_to_go()` by probability, and use the cuts in `terminal_values` for the day before.
+Repeat backwards from the last day.
+
+The cuts form the least concave function that is nowhere below a sample. `excess` says how
+far each sample lies below it. Start costs and spillage can make the income nonconcave, and
+there the cuts value water wrongly. Sample the whole range that can be reached, also above a
+spillway crest, since cuts continue linearly beyond the samples. If no schedule exists from a
+volume, do not leave it out, but give the limit that stands in the way a price. The cuts are an
+approximation, not a bound.
+
 ## Tunnels
 
 `Tunnel::new(name, source, target, capacity, passage)` connects two nodes through a

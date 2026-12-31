@@ -289,6 +289,11 @@ value and each cost from the schedule arrays and prepared operating inputs.
 Its `total()` gives the objective in the case's currency. Reconstruction and
 finer replay are separate physical checks.
 
+`remaining_water_value` is the value of all water left at the end, and `income_to_go()`
+the income of the horizon plus that value. The total counts changes in the value of water,
+so it cannot be compared between solves that start from different volumes. The income to
+go can. [Cuts from sampled incomes](watercourse.md#cuts-from-sampled-incomes) needs it.
+
 `energy_conversion_factor(head, efficiency)?` gives MWh per m³ at a supplied
 reference head and combined efficiency. `volume_water_value(price, factor,
 downstream_value)?` converts a reference energy value to currency per m³.

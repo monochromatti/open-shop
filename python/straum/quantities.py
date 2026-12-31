@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from numbers import Real
 from typing import TYPE_CHECKING, Literal, cast, overload
 
+from . import _native
 from ._clock import Duration, Time
 from ._errors import InputError
 from ._limits import (
@@ -653,6 +654,43 @@ def minimum(*cuts: WaterValue, transit: Transits | None = None) -> LeastValue:
             the reservoir that it will reach, at the slope of the initial state.
     """
     return LeastValue(cuts, tuple((transit or {}).items()))
+
+
+@dataclass(frozen=True)
+class SampledIncome:
+    """Cuts through samples of the income to go from one reservoir."""
+
+    value: LeastValue
+    """To be expected as `future_income`."""
+    excess: Mapping[float, float]
+    """How far each sample lies below the cuts, by volume. A large excess means that the
+    income is not concave there, and that cuts cannot represent it."""
+
+
+def cuts_from_incomes(
+    storage: Storage, incomes: Mapping[float, float], *, transit: Transits | None = None
+) -> SampledIncome:
+    """The least concave function of the storage that is nowhere below the sampled incomes.
+
+    ```python
+    # The income to go tomorrow from each volume, averaged over what tomorrow may bring.
+    tonight = op.cuts_from_incomes(pond.storage, {0.0: 9_000, 4e5: 21_000, 8e5: 24_000})
+    case.expect({valley.future_income: tonight.value})
+    ```
+
+    The cuts continue linearly beyond the least and greatest volume, so sample the whole
+    range that can be reached. A volume without a feasible schedule must not be left out.
+
+    Args:
+        incomes: Such as averages of `schedule.income.to_go`, by volume in m³.
+        transit: As in `minimum`.
+    """
+    volumes = sorted(incomes)
+    part = storage._subject.parts[0]
+    cuts, excess = _native.cuts_from_incomes(part.name, volumes, [incomes[v] for v in volumes])
+    planes = (income + slope * (storage - volume) for income, volume, slope in cuts)
+    value = minimum(*planes, transit=transit)
+    return SampledIncome(value, dict(zip(volumes, excess, strict=True)))
 
 
 def by_price(

@@ -56,13 +56,26 @@ class Income:
     gate_movements: float
     limits: float
     """Cost of what lies outside the priced limits."""
+    remaining_water: float
+    """Value of all water left at the end, and not its change. It is no part of `total`.
+    `future_income` states it, and a `water_value` counts from an empty reservoir or river."""
 
     @property
     def total(self) -> float:
+        """The objective, which counts changes in the value of water."""
         costs = (
             self.reserve_shortfall + self.starts + self.stops + self.gate_movements + self.limits
         )
         return self.energy + self.reservoirs + self.rivers + self.reserves - costs
+
+    @property
+    def to_go(self) -> float:
+        """Income in the case plus the value of all water left at its end.
+
+        Unlike `total`, it can be compared and averaged between different initial
+        volumes and values of water, as `cuts_from_incomes` needs.
+        """
+        return self.total - self.reservoirs - self.rivers + self.remaining_water
 
 
 @dataclass(frozen=True)
@@ -129,6 +142,7 @@ class _Components(TypedDict):
     shutdown_cost: float
     gate_adjustment_cost: float
     limit_cost: float
+    remaining_water_value: float
 
 
 class _Gap(TypedDict):
@@ -232,6 +246,7 @@ class Schedule[T: Time = datetime]:
             stops=parts["shutdown_cost"],
             gate_movements=parts["gate_adjustment_cost"],
             limits=parts["limit_cost"],
+            remaining_water=parts["remaining_water_value"],
         )
 
     @property

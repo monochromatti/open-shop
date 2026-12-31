@@ -264,7 +264,7 @@ class CoreCase:
                         "or a future_income from its storage"
                     )
                 valued.add(part)
-            if isinstance(term, WaterValue) and not term.inflow:
+            if isinstance(term, WaterValue) and not term.inflow and not term.constant:
                 for part, slope in term.slopes:
                     self.valued(system, part)["water_value"] = slope
                 continue

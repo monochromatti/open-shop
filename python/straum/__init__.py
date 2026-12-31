@@ -85,7 +85,15 @@ from .hydraulics import (
     Spread,
     Strickler,
 )
-from .quantities import TerminalValue, by_price, last_week, minimum, sum
+from .quantities import (
+    SampledIncome,
+    TerminalValue,
+    by_price,
+    cuts_from_incomes,
+    last_week,
+    minimum,
+    sum,
+)
 from .schedule import Bound, Income, Outcome, Readable, Schedule, Violation
 from .tables import Series, Table
 from .watercourse import Watercourse
@@ -137,6 +145,7 @@ __all__ = [
     "River",
     "RiverJunction",
     "Rule",
+    "SampledIncome",
     "Schedule",
     "SearchError",
     "SearchEvent",
@@ -156,6 +165,7 @@ __all__ = [
     "Watercourse",
     "at_most_one",
     "by_price",
+    "cuts_from_incomes",
     "last_week",
     "minimum",
     "quantities",

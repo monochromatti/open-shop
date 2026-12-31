@@ -134,6 +134,16 @@ def test_water_has_exactly_one_value() -> None:
     assert same.objective == pytest.approx(value.objective)
 
 
+def test_income_to_go_counts_all_water_that_is_left() -> None:
+    schedule = base.expect({lake.water_value: 0.009}).solve()
+    income = schedule.income
+    left = 0.009 * schedule[lake.storage.at(schedule.end)][0]
+    assert income.remaining_water == pytest.approx(left)
+    # `total` counts the change in the value of water, here all that differs.
+    before = 0.009 * schedule[lake.storage][0]
+    assert income.to_go == pytest.approx(schedule.objective + before)
+
+
 def test_everything_that_is_missing_is_named_at_once() -> None:
     needs = (
         r"needs observe\(\{lake.level: ...\}\) and "
