@@ -1,7 +1,7 @@
 //! Validated watercourse data and mesh-dependent equations.
 
 use crate::{
-    Error, ScheduleCase, ScheduleTime,
+    Error, Schedule, ScheduleCase, ScheduleTime,
     deadline::Deadline,
     economics::water_value_change,
     model::{
@@ -98,7 +98,17 @@ impl<'a> PreparedProblem<'a> {
         &self.data.case
     }
 
-    #[cfg(test)]
+    /// The same case on the steps of a schedule, merged over all components.
+    pub fn with_steps_of(&self, schedule: &Schedule) -> Result<Self, Error> {
+        if schedule.operating_grid != self.case().grid {
+            return Err(Error::Input(
+                "schedule operating grid does not match the case".into(),
+            ));
+        }
+        self.on_mesh(&schedule.grid, schedule.time.transport_substeps())
+    }
+
+    /// The same case with one grid for all components.
     pub fn on_mesh(&self, grid: &[f64], transport_substeps: usize) -> Result<Self, Error> {
         let case = self.case();
         let mesh = TimeDiscretization::new(&case.grid, grid)?;

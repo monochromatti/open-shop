@@ -14,7 +14,7 @@ from itertools import pairwise
 from typing import TypedDict, cast
 
 from . import _native
-from ._clock import Clock, Time, hours
+from ._clock import Clock, Duration, Time, hours, seconds
 from ._core_case import CoreCase
 from ._errors import InputError, SearchEvent, choices
 from ._json import Json
@@ -72,7 +72,7 @@ class Bound:
     upper: float
     gap: float | None
     """Distance from the schedule to the bound, relative to the objective. None if the
-    schedule needs finer time steps than the case, which the bound does not concern."""
+    schedule breaks a limit on these time steps, so that the bound does not concern it."""
 
 
 @dataclass(frozen=True)
@@ -236,12 +236,24 @@ class Schedule[T: Time = datetime]:
 
     @property
     def bound(self) -> Bound | None:
-        """A bound on what any schedule can earn, when a finite bound was found in time."""
+        """What any schedule on the time steps of the case can earn at most.
+
+        The solve found it, or None. If it has no `gap`, use `find_bound`.
+        """
         bound = self._summary["bound"]
         if bound is None:
             return None
         gap = bound["gap"]
         return Bound(bound["upper_bound"], gap["relative"] if gap else None)
+
+    def find_bound(self, *, time_limit: Duration = "30s") -> Bound | None:
+        """Calculate what any schedule on the time steps of this one can earn at most.
+
+        These can be finer than the steps of the case. Schedules that need other steps can
+        still earn more. None if no bound was found in time.
+        """
+        found = self._solution.find_bound(seconds(time_limit))
+        return Bound(*found) if found else None
 
     @property
     def _bound_failure(self) -> str | None:

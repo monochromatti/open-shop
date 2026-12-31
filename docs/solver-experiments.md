@@ -63,8 +63,17 @@ there gets no gap, as others that need finer steps can earn more than the bound.
 With a pond of 2,000 m³ and an open tunnel, a gap of 0.1% was reported for 153
 where 198 is possible. Of the 15 synthetic and Tokke–Vinje weeks this concerns
 one: on 1 September 2024 Vinje gives 121 W too much on the steps of the case. The
-tables here are older, and six of their twelve schedules missed a limit. In these
-runs the time limit was overrun by up to 24 seconds, before linear and quadratic
+tables here are older, and six of their twelve schedules missed a limit.
+
+`with_steps_of` bounds such a schedule on its own steps. Wide gaps there are mostly
+real: of 19 cases with small ponds, a second search on these steps, started from the
+schedule, found a clearly better one in 11, mostly within 3 s. Income rose from 198
+to 326 in one and from 340 to 799 in another. In 9 the new schedule needed still
+finer steps. September 2024 did not change. The merged steps are many, 31 to 406
+for a few hours, and once made weeks too slow, so a search that does this by itself
+needs a limit on them.
+
+In the runs of these tables the time limit was overrun by up to 24 seconds, before linear and quadratic
 programs received the deadline and stopped between Newton steps. Income varies
 by up to 1.7% between repeated runs, because threads finish in a different order
 and another plan is found.

@@ -1027,7 +1027,10 @@ fn a_start_can_lead_to_a_schedule_that_needs_finer_time_steps_than_the_case() {
     let options = SolveOptions::default();
     let solution = problem.search(&options).start(start).run().unwrap();
     let reason = solution.bound.unwrap_err();
-    assert!(reason.contains("on the time steps of the case"), "{reason}");
+    assert!(
+        reason.contains("on the time steps of the problem"),
+        "{reason}"
+    );
 }
 
 /// Arrivals that change within a step divide it, and the mean level is then a

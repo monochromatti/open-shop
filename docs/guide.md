@@ -166,7 +166,7 @@ match solution.bound.as_ref().map(|bound| bound.gap) {
 ```
 
 The gap is `(upper_bound - value) / max(1, abs(value))`, where `value` is
-`gap.value_on_case_steps`, the income of the schedule's controls on the time
+`gap.objective`, the income of the schedule's controls on the time
 steps of the case. The solution holds the best
 verified schedule even outside the gap, and the search tightens a finite bound in
 the time that is left. All stages share one cooperative allowance: model
@@ -175,10 +175,20 @@ translation and native solver calls may finish after it.
 The bound covers all permitted commitments, whichever plans were tried, but
 only on the time steps of the case, not finer steps or continuous time. That is
 why the gap uses the income on those steps, which differs from
-`bound.feasible_value` by the time-step error. Ask for a gap no smaller than
+`bound.objective` by the time-step error. Ask for a gap no smaller than
 that. If the controls miss a limit on the steps of the case that finer steps
 resolve, there is no gap: other such schedules can earn more than the bound.
-Divide the intervals of the grid to compare them. Adjustable
+Bound them on the steps of the schedule instead, and search there for a better one:
+
+```rust,ignore
+let fine = problem.with_steps_of(&schedule)?;
+let bound = fine.objective_bound(&schedule, BoundScope::Case, 30.)?;
+let better = fine.search(&options).start(&schedule).run()?;
+```
+
+`fine` has the same case and decisions, with the steps of all pressure systems
+merged. Its bounds hold for these steps only, and the better schedule can need
+finer ones again. Compare schedules through one such problem. Adjustable
 gates need no decision of their own: the search chooses their discharge, and
 dispatch optimizes the opening held in each interval. The
 [benchmark notes](solver-experiments.md) show how to check a cold search or a

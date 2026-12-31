@@ -1,8 +1,8 @@
 //! An upper bound on the income of every schedule.
 //!
-//! The bound holds for the time steps of the case. A schedule keeps the steps
+//! The bound holds for the time steps of the problem. A schedule keeps the steps
 //! that each of its hydraulic systems needs, which can be finer. Its income
-//! then differs from that of the same controls on the case's steps by the
+//! then differs from that of the same controls on the problem's steps by the
 //! error of these, and if they miss a limit there, the bound does not concern the
 //! schedule. See [`crate::Gap`].
 
@@ -13,7 +13,7 @@ use crate::{
 use std::time::{Duration, Instant};
 
 impl PreparedProblem<'_> {
-    /// Bound the objective on the time steps of the case, and compare the
+    /// Bound the objective on the time steps of the problem, and compare the
     /// supplied schedule, reconstructed on its own steps. The bound does not
     /// concern the continuous-time problem. The allowance in seconds covers the
     /// linear and spatial solves.

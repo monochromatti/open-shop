@@ -31,7 +31,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
     let free = problem
         .objective_bound(&schedule, BoundScope::Case, 2.)
         .unwrap();
-    assert_eq!(free.feasible_value, 0.);
+    assert_eq!(free.objective, 0.);
     let analytic = 100. * 0.00981 * 100. * 0.9 * 10.;
     assert!((free.upper_bound - analytic).abs() < 1e-4);
     let fixed = problem
@@ -58,7 +58,7 @@ fn objective_bound_distinguishes_free_and_fixed_unit_commitment() {
     let at_optimum = problem
         .objective_bound(&schedule, BoundScope::Case, 2.)
         .unwrap();
-    assert!((at_optimum.feasible_value - analytic).abs() < 1e-8);
+    assert!((at_optimum.objective - analytic).abs() < 1e-8);
     assert!(at_optimum.gap.unwrap().relative < 1e-6);
 }
 
@@ -71,7 +71,7 @@ fn global_bound_encloses_the_reconstructed_tabulated_network() {
     let bound = problem
         .objective_bound(&schedule, BoundScope::Case, 1.)
         .unwrap();
-    assert!((bound.feasible_value - schedule.objective).abs() < 1e-5);
+    assert!((bound.objective - schedule.objective).abs() < 1e-5);
     assert!(bound.upper_bound >= schedule.objective);
     assert!(bound.gap.unwrap().relative < 0.1, "{bound:?}");
 }
@@ -537,7 +537,7 @@ fn no_commitment_exceeds_the_reported_bound() {
             })
             .unwrap();
         let bound = result.bound.expect("a finite bound");
-        let (value, bound) = (bound.feasible_value, bound.upper_bound);
+        let (value, bound) = (bound.objective, bound.upper_bound);
         assert!(bound >= best - 1e-5 * best, "{bound} below {best}");
         let allowed = gap.max(5e-3) + 1e-6;
         assert!(bound <= best * (1. + allowed), "{bound} far above {best}");
@@ -572,7 +572,7 @@ fn a_plan_with_finer_steps_than_the_case_is_compared_on_both() {
     assert!(schedule.grid.len() > case.grid.len());
     assert!(bound.upper_bound >= schedule.objective);
     let coarse = problem.reconstruct(&schedule.controls().unwrap());
-    let value = bound.gap.unwrap().value_on_case_steps;
+    let value = bound.gap.unwrap().objective;
     assert!((value - coarse.unwrap().objective).abs() < 1e-6 * value.abs());
     replay_finer(&problem, &schedule);
 }
@@ -708,13 +708,22 @@ fn the_search_goes_on_until_a_plan_keeps_its_limits() {
     }))
     .unwrap();
     set_inflow(&mut case, "Lake", vec![10.5, 13., 2.4]);
-    let result = Problem::new(&case).unwrap().solve(&with_gap(2.)).unwrap();
+    let problem = Problem::new(&case).unwrap();
+    let result = problem.solve(&with_gap(2.)).unwrap();
     let bound = result.bound.expect("a finite bound");
     let best = best_of_all_plans(&case, &SolveOptions::default()).0;
     assert!(bound.upper_bound >= best - 1e-6 * best.abs());
     // On steps of an hour the Side tunnel would empty its lake, so the bound
     // does not concern this schedule.
     assert!(bound.gap.is_none(), "{bound:?}");
+    let fine = problem.with_steps_of(&result.schedule).unwrap();
+    let bound = fine.objective_bound(&result.schedule, BoundScope::Case, 10.);
+    let bound = bound.unwrap();
+    let gap = bound
+        .gap
+        .expect("the steps of the schedule resolve its limits");
+    assert!((gap.objective - result.schedule.objective).abs() < 1e-3 * best.abs());
+    assert!(gap.objective <= bound.upper_bound);
 }
 
 /// Three equal units at a fixed discharge, of which one holds reserve. SCIP
@@ -1028,10 +1037,7 @@ fn a_tiny_forebay_below_a_slow_river_gets_a_schedule() {
     });
     // Some of the plans that can win need finer steps and have no gap.
     let bound = result.unwrap().bound.expect("a finite bound");
-    assert!(
-        bound.upper_bound <= 1.03 * bound.feasible_value,
-        "{bound:?}"
-    );
+    assert!(bound.upper_bound <= 1.03 * bound.objective, "{bound:?}");
 }
 
 /// Water needs half an hour to the pond, and decisions last an hour. Stopping

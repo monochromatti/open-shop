@@ -154,7 +154,7 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
         let report = problem.solve(&with_gap(1e-5)).unwrap();
         let bound = report.bound.as_ref().expect("a finite bound");
         assert!(
-            bound.feasible_value <= optimum + 1e-6 && optimum <= bound.upper_bound + 1e-6,
+            bound.objective <= optimum + 1e-6 && optimum <= bound.upper_bound + 1e-6,
             "{optimum} {bound:?}"
         );
         assert!(bound.gap.unwrap().relative <= 1e-5);

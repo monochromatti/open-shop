@@ -85,6 +85,13 @@ def test_a_gap_comes_with_its_bound() -> None:
     assert result.bound.upper >= result.objective - 1e-6
 
 
+def test_a_bound_can_be_found_for_a_schedule(schedule: op.Schedule) -> None:
+    bound = schedule.find_bound(time_limit="10s")
+    assert bound is not None and bound.gap is not None
+    assert bound.upper >= schedule.objective - 1e-6
+    assert bound.gap < 0.05
+
+
 def test_a_study_adds_limits_to_a_problem(schedule: op.Schedule) -> None:
     outage = base.limit(stop=g1.running == 0).continue_from(schedule)
     result = outage.solve()

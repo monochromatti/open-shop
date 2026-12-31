@@ -3059,6 +3059,8 @@ limits on the steps of the case, they are a feasible point of the model that $U$
 bounds. Then $L_0 <= U$, and we report the gap $(U-L_0)\/max(1, abs(L_0))$. If they
 miss a limit there, they are no point of that model and we report no gap. Another
 schedule that needs finer steps can then earn far more than both $L$ and $U$.
+The same relaxation on the steps of the schedule, merged over all hydraulic
+systems, gives a bound for the schedules on those steps, and thus a gap.
 
 #block(breakable: false)[
   #bibliography("references.bib", style: "ieee", title: "References")

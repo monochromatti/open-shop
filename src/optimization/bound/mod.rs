@@ -116,29 +116,30 @@ pub enum BoundScope {
     ScheduleUnitCommitment,
 }
 
-/// An upper bound on the income of every schedule on the time steps of the case.
+/// An upper bound on the income of every schedule on the time steps of the problem,
+/// which are those of the case unless [`crate::Problem::with_steps_of`] made it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObjectiveBound {
     pub scope: BoundScope,
-    /// Income of the feasible schedule on its own time steps.
-    pub feasible_value: f64,
-    /// Numerical upper bound for the time steps of the case. A schedule that needs
-    /// finer steps can earn more.
+    /// Income of the schedule on its own time steps.
+    pub objective: f64,
+    /// Numerical upper bound for the time steps of the problem. A schedule that
+    /// needs finer steps can earn more.
     pub upper_bound: f64,
     /// Bound from the coupled nonlinear model, when the solver returned one.
     #[serde(default)]
     pub coupled_upper_bound: Option<f64>,
-    /// None if the controls miss a limit on the time steps of the case that finer
-    /// steps resolve. The bound does not concern such a schedule.
+    /// None if the controls miss a limit on the time steps of the problem that
+    /// finer steps resolve. The bound does not concern such a schedule.
     pub gap: Option<Gap>,
 }
 
-/// How far a schedule can be from the best one on the time steps of the case.
+/// How far a schedule can be from the best one on the time steps of the problem.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Gap {
-    /// Income of the controls on the time steps of the case. It differs from that
-    /// of the schedule by the error of these steps.
-    pub value_on_case_steps: f64,
+    /// Income of the controls on the time steps of the problem. It differs from
+    /// that of the schedule by the error of these steps.
+    pub objective: f64,
     /// The upper bound less that income.
     pub absolute: f64,
     /// Absolute gap divided by the size of that income, or by 1 if larger.
@@ -189,11 +190,11 @@ impl ObjectiveBound {
         }
         Ok(Self {
             scope,
-            feasible_value: schedule.objective,
+            objective: schedule.objective,
             upper_bound,
             coupled_upper_bound: relaxation.coupled_upper_bound,
             gap: value.map(|value| Gap {
-                value_on_case_steps: value,
+                objective: value,
                 absolute: upper_bound - value,
                 relative: relative_gap(upper_bound, value),
             }),

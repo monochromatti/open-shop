@@ -315,7 +315,7 @@ fn the_bound_charges_for_spill_forced_by_the_level() {
     // The level falls so fast that the hourly steps of the bound miss part of
     // the income, so compare the bound with the plan on the same steps.
     let bound = result.bound.upper_bound;
-    let income = result.bound.gap.unwrap().value_on_case_steps;
+    let income = result.bound.gap.unwrap().objective;
     assert!(income < -5000., "{income}");
     assert!(bound >= income - 1e-6, "{bound} {income}");
 }

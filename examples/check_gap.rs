@@ -50,14 +50,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             solution.schedule.objective
         );
     })?;
-    let (value, upper) = (bound.feasible_value, bound.upper_bound);
+    let (value, upper) = (bound.objective, bound.upper_bound);
     let Some(found) = bound.gap else {
         println!("objective={value:.2} on_case_steps=none upper={upper:.2} gap=none {timing}");
         return Err("no gap: the schedule needs finer time steps than the case".into());
     };
     println!(
         "objective={value:.2} on_case_steps={:.2} upper={upper:.2} gap={:.3}% {timing}",
-        found.value_on_case_steps,
+        found.objective,
         100. * found.relative
     );
     if !found.relative.is_finite() || found.relative > gap {
