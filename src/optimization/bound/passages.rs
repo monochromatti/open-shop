@@ -43,11 +43,12 @@
 //! ```
 
 use super::cuts::Cut;
+use super::local::column;
 use crate::Bounds;
 use crate::hydraulics::passage::{PassageLaw, PreparedPassage};
-use crate::numerics::accuracy::PHYSICAL;
+use crate::numerics::{VariableForm, accuracy::PHYSICAL};
 use crate::optimization::nlp::quadratic;
-use oximo::expr::{LinearTerms, VarId};
+use oximo::expr::VarId;
 use piqp::{CscMatrix, Problem};
 use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
 
@@ -63,13 +64,10 @@ const SAMPLES: usize = 10;
 /// Greatest slope, in ranges of the flow per range of a level.
 const STEEPEST: f64 = 1e3;
 
-/// Head of one end of a passage, with linear estimates on both sides.
+/// Elevation at one end of a passage.
 #[derive(Clone)]
 pub(super) struct End {
-    pub above: LinearTerms<'static>,
-    pub below: LinearTerms<'static>,
-    /// Elevation from which the estimates count.
-    pub datum: f64,
+    pub level: VariableForm,
     /// Reachable elevations.
     pub range: Bounds,
 }
@@ -77,22 +75,11 @@ pub(super) struct End {
 impl End {
     /// A constant level.
     pub fn at(level: f64) -> Self {
-        let form = LinearTerms {
-            coeffs: Default::default(),
-            constant: 0.,
-        };
         Self {
-            above: form.clone(),
-            below: form,
-            datum: level,
+            level: VariableForm::constant(level),
             range: Bounds::new(level, level),
         }
     }
-}
-
-fn value(form: &LinearTerms<'_>, x: impl Fn(VarId) -> f64) -> f64 {
-    let terms = form.coeffs.iter().map(|&(v, a)| a * x(v));
-    form.constant + terms.sum::<f64>()
 }
 
 /// A passage at one gate position over one hydraulic step.
@@ -174,10 +161,10 @@ impl PassageStep {
                 let sign = if forward { 1. } else { -1. };
                 let flow = sign * x(self.flow) * scale;
                 let (supplying, receiving) = side.ends;
-                let levels = [
-                    value(&supplying.above, &x) + supplying.datum,
-                    value(&receiving.below, &x) + receiving.datum,
-                ];
+                let levels = [supplying, receiving].map(|end| {
+                    let terms = end.level.coefficients.iter();
+                    end.level.constant + terms.map(|(&i, &a)| a * x(column(i))).sum::<f64>()
+                });
                 if side.attains(
                     (flow - tolerance) / share,
                     side.chosen_levels(levels, share),
@@ -200,13 +187,10 @@ impl PassageStep {
     ) -> Cut {
         let mut terms = vec![(self.flow, sign)];
         let mut upper = plane.constant;
-        for (slope, form, datum) in [
-            (plane.supply, &supplying.above, supplying.datum),
-            (plane.receive, &receiving.below, receiving.datum),
-        ] {
-            let coefficients = form.coeffs.iter();
-            terms.extend(coefficients.map(|&(v, a)| (v, -slope * a / scale)));
-            upper += slope * (form.constant + datum);
+        for (slope, end) in [(plane.supply, supplying), (plane.receive, receiving)] {
+            let coefficients = end.level.coefficients.iter();
+            terms.extend(coefficients.map(|(&i, &a)| (column(i), -slope * a / scale)));
+            upper += slope * end.level.constant;
         }
         if let Some(chosen) = self.chosen {
             let least = plane.supply * supplying.range.min
@@ -550,11 +534,8 @@ mod tests {
     use crate::{Element, Passage, Section};
 
     fn end(range: Bounds) -> End {
-        let zero = LinearTerms::owned(vec![], 0.);
         End {
-            above: zero.clone(),
-            below: zero,
-            datum: 0.,
+            level: VariableForm::constant(0.),
             range,
         }
     }

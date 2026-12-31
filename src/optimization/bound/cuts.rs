@@ -14,7 +14,7 @@ use super::passages::PassageStep;
 use super::surface::{Plane, PowerSurface, Reach};
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL};
-use crate::{Bounds, StorageCurve, optimization::nlp::quadratic};
+use crate::{Bounds, optimization::nlp::quadratic};
 use oximo::prelude::*;
 use piqp::{CscMatrix, Problem};
 
@@ -95,30 +95,6 @@ pub(super) struct Supplied {
     pub on: Vec<VarId>,
     /// Greatest discharge of 0, 1, 2, … units together.
     pub capacity: Vec<f64>,
-}
-
-/// The law `E = Ψ(V)` of stored energy at one hydraulic vertex. The linear
-/// rows hold `E` below the chord of the convex `Ψ` over a range of volumes,
-/// which is exact only at the ends of that range.
-pub(super) struct Store {
-    pub volume: VarId,
-    pub energy: VarId,
-    pub curve: StorageCurve,
-    pub storage: Bounds,
-    pub start: f64,
-    pub datum: f64,
-    pub unit: f64,
-    /// Most income, in currency, from one unit of the energy column that is
-    /// stored without being there.
-    pub gain: f64,
-}
-
-impl Store {
-    /// `Ψ` at a storage fraction, in units of the energy column.
-    pub fn law(&self, fraction: f64) -> f64 {
-        let v = self.storage.min + fraction * (self.storage.max - self.storage.min);
-        (v - self.start) * (self.curve.trial_mean_level(self.start, v) - self.datum) / self.unit
-    }
 }
 
 /// Columns needed to separate the nonlinear laws.

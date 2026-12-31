@@ -1,9 +1,6 @@
 //! What the tree needs from SCIP beyond the safe interface of oximo.
 
-use super::{
-    cuts::Cut,
-    local::{Law, Region},
-};
+use super::{cuts::Cut, local::Region};
 use crate::Bounds;
 use crate::numerics::accuracy::PHYSICAL;
 use oximo::{
@@ -70,35 +67,17 @@ impl Node {
         }
     }
 
-    /// Divide the range of one column near the solution. If it is a volume, the
-    /// energy stored in it gets a closer chord on each side.
-    pub fn divide(
-        &self,
-        context: &mut ScipContext<'_>,
-        laws: &[Law],
-        id: VarId,
-    ) -> Result<(), SolverError> {
-        let Region { point, ranges } = &self.region;
-        let range = ranges[id.index()];
+    /// Divide the range of one column near the solution.
+    pub fn divide(&self, context: &mut ScipContext<'_>, id: VarId) -> Result<(), SolverError> {
+        let range = self.region.ranges[id.index()];
         let margin = 0.2 * (range.max - range.min);
-        let at = point[id.index()].clamp(range.min + margin, range.max - margin);
-        let native_column = column(context, id)?;
-        let stored = |law: &&Law| matches!(law, Law::Store(store) if store.volume == id);
-        for part in [Bounds::new(range.min, at), Bounds::new(at, range.max)] {
-            let native = context.native_mut();
+        let at = self.region.point[id.index()].clamp(range.min + margin, range.max - margin);
+        let column = column(context, id)?;
+        let native = context.native_mut();
+        for (low, high) in [(range.min, at), (at, range.max)] {
             let child = native.create_child();
-            native.set_lb_node(&child, &native_column, part.min);
-            native.set_ub_node(&child, &native_column, part.max);
-            let mut child = Self {
-                native: child,
-                region: self.region.clone(),
-            };
-            child.region.ranges[id.index()] = part;
-            for law in laws.iter().filter(stored) {
-                if let Some(chord) = law.closer(&child) {
-                    chord.add(context)?;
-                }
-            }
+            native.set_lb_node(&child, &column, low);
+            native.set_ub_node(&child, &column, high);
         }
         Ok(())
     }
@@ -151,12 +130,11 @@ impl LocalCut {
             i32::try_from(columns.len()).map_err(|e| SolverError::Backend(e.to_string()))?;
         let scip = context.native().scip_ptr();
         let mut row = std::ptr::null_mut();
-        let (yes, no) = (1, 0);
         // SAFETY: `scip` is being solved and owns `node` and every column. The
         // arrays hold `count` entries and SCIP copies them and the name. The
         // node keeps its own reference to the row, so ours is released once.
         unsafe {
-            call(ffi::SCIPcreateConsLinear(
+            call(ffi::SCIPcreateConsBasicLinear(
                 scip,
                 &raw mut row,
                 c"local".as_ptr(),
@@ -165,17 +143,8 @@ impl LocalCut {
                 values.as_mut_ptr(),
                 -ffi::SCIP_DEFAULT_INFINITY,
                 self.row.upper,
-                yes, // initial
-                yes, // separate
-                yes, // enforce
-                yes, // check
-                yes, // propagate
-                yes, // local
-                no,  // modifiable
-                no,  // dynamic
-                no,  // removable
-                no,  // sticking at node
             ))?;
+            call(ffi::SCIPsetConsLocal(scip, row, 1))?;
             call(ffi::SCIPaddConsNode(
                 scip,
                 self.node.inner(),

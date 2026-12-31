@@ -129,24 +129,33 @@ to 20 for a day. "Before" already has the changes under “Why Tokke–Vinje kep
 
 | Case | Income before | Income now | Gap before | Gap now |
 | --- | ---: | ---: | ---: | ---: |
-| 15 April 2020, 7 days | 84,745–89,503 | 95,025 | 7.1–12.8% | 0.91% |
-| 15 March 2024, 7 days | 1,593,015 | 1,675,301 | 10.4% | 3.1% |
-| 15 April 2021, 7 days | 1,595,524–1,595,755 | 1,702,805 | 7.9–8.0% | 1.0% |
-| `small-forebay`, 7 days | 435,544 | 435,551 | 3.9% | 2.9% |
-| `adjustable-gates`, 7 days | 599,010 | 598,835 | 2.4% | 2.4% |
-| `distributed`, 7 days | 492,795 | 493,704 | 1.1% | 0.72% |
-| `small-forebay`, 1 day | 100,493 | 100,493 | 0.40% | 0.02% |
-| `adjustable-gates`, 1 day | 85,922 | 85,922 | 0.83% | 0.74% |
-| `mixed-valley`, 1 day | 106,925 | 106,925 | 0.044% | 0.010% |
-| 16 January 2023, 1 day | 427,696 | 427,454 | 0.97% | 1.10% |
-| 11 July 2022, 1 day | 3,102,432 | 3,101,775 | 0.25% | 0.28% |
-| 5 June 2023, 1 day | 3,798,546 | 3,797,790 | 0.14% | 0.12% |
+| 15 April 2020, 7 days | 84,745–89,503 | 95,037 | 7.1–12.8% | 0.90% |
+| 15 March 2024, 7 days | 1,593,015 | 1,675,722 | 10.4% | 3.0% |
+| 15 April 2021, 7 days | 1,595,524–1,595,755 | 1,702,357 | 7.9–8.0% | 1.0% |
+| `small-forebay`, 7 days | 435,544 | 435,552 | 3.9% | 2.6% |
+| `adjustable-gates`, 7 days | 599,010 | 599,173 | 2.4% | 2.3% |
+| `distributed`, 7 days | 492,795 | 493,777 | 1.1% | 0.68% |
+| `small-forebay`, 1 day | 100,493 | 100,493 | 0.40% | 0.04% |
+| `adjustable-gates`, 1 day | 85,922 | 85,922 | 0.83% | 0.70% |
+| `mixed-valley`, 1 day | 106,925 | 106,925 | 0.044% | 0.011% |
+| 16 January 2023, 1 day | 427,696 | 427,502 | 0.97% | 1.10% |
+| 11 July 2022, 1 day | 3,102,432 | 3,102,173 | 0.25% | 0.23% |
+| 5 June 2023, 1 day | 3,798,546 | 3,797,836 | 0.14% | 0.11% |
 
 On four cores the dry weeks earned less than 1% more than before. The days of
-Tokke–Vinje earn 0.02–0.06% less than before, in one run each, for a reason that was not
+Tokke–Vinje earn 0.01–0.05% less than before, in one run each, for a reason that was not
 examined.
 
-Without one part at a time, when laws were still ranked by multipliers (see “What did
+**One description of each law.** Stored energy, lake levels, friction and flow times
+head each used to be written twice: as rows over the whole case and as closer rows at a node.
+A head was a pair of linear estimates, replaced at a node by lines around the level. Now every
+head is a column, and one function draws the planes of a law on any ranges (`local.rs`). This
+took 240 lines of code less. Side by side, gaps over a week changed by −0.32 to +0.03 points
+(`small-forebay` 2.89% → 2.57%) and those of a day by −0.04 to +0.02. `mixed-valley`, 1 day,
+now takes 13–17 seconds to reach 0.01% when given 40 seconds, against 10–14 before, and misses
+it in most runs of 15 seconds, where it used to take 6–8.
+
+Without one part at a time, before that change and when laws were still ranked by multipliers (see “What did
 not help”), the gap after 15 seconds of a day or 30 of a week:
 
 | Left out | `small-forebay`, 1 day | `adjustable-gates`, 1 day | `mixed-valley`, 1 day | `small-forebay`, 7 days |
@@ -191,6 +200,11 @@ twelve of these.
 decision was fixed at the root and the time for narrowing ran out before a range changed. It shows
 the solution of a linear program to our handler only once, so the handler may report a
 change only if there was one.
+
+**A solvable case called infeasible.** If no plan is possible on the steps of the case, dispatch
+may still find a schedule on finer ones. The search did not wait for it when the tree had
+finished first: 80 of 800 runs on a busy machine ended with "no schedule". Now it waits, and
+none of 200 did.
 
 ## Robustness
 
@@ -592,6 +606,8 @@ Vinjevatn, Byrtevatn and Venemo.
 | Bound over time how far a tunnel can lift a lake above its supplier | The bound of the March 2024 week fell by 0.4%, those of four other cases by 0.07% at most. Most linear programs took up to twice as long |
 | Search each day of a known schedule's bound on its own, joined by prices on the stored water | Synthetic weeks 2.67% → 1.97% (`small-forebay`) and 2.36% → 2.21% (`adjustable-gates`). Four weeks of Tokke–Vinje moved by 0.001 points at most, for several hundred lines of code |
 | For these days: 48-hour windows, 6 hours of overlap, stored water priced by energy, prices from a program near the schedule | No better, on `small-forebay` |
+| Hold stored energy from below by closer tangents at a node too | Nothing on four of five days, `adjustable-gates` 0.70% → 0.76–0.93% |
+| Narrow the range of a lake's head at a node to that of its volumes, divide the volume in place of the head, or leave lake heads out of the narrowing at the root | No difference beyond the spread between runs |
 | Draw the planes of turbine power again on the ranges of a node | One day of `small-forebay` 0.022% → 0.010% and of `adjustable-gates` 0.75% → 0.65%, nothing on the days of Tokke–Vinje |
 | Improve a completed plan further by small moves of all its states in a linear program, each step dispatched | No gain once stations take turns, in the cases of “Closing the gap of single days” |
 | Rank laws by the multipliers of their rows instead of by the size of the error times the price of water | One day of `adjustable-gates` 0.75% → 0.66% in three runs each, nothing elsewhere, for 90 lines of code |

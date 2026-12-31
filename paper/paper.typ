@@ -3036,7 +3036,7 @@ the bound is wanted, we narrow the ranges with them again and repeat while $U$
 falls by more than a tenth of its distance to $L$.
 
 At the root of the search tree, linear programs then find the least and greatest value
-of each volume, flow and junction head in the relaxation with the added row "income is
+of each volume, flow and head in the relaxation with the added row "income is
 at least the best verified one plus the requested gap". A schedule outside these ranges
 cannot improve on the best one by more than that gap.
 

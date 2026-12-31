@@ -23,7 +23,7 @@ use super::{
     cuts::{Cut, EnergyRows, Exclusion},
     dispatcher::{Dispatcher, Start},
     income::{Objective, UpperBound, smallest},
-    local::{Law, Region, ranged},
+    local::{Law, Region, column},
     master::CommandColumns,
     program::Program,
     scip::{Narrowed, Node, add_everywhere, narrow, set_cutoff},
@@ -43,6 +43,7 @@ use oximo::{
 };
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -231,7 +232,10 @@ impl State {
             add_everywhere(solver, income, "income")?;
             return Ok(Some(ConshdlrResult::ConsAdded));
         }
-        let columns = ranged(&self.energy.laws);
+        let arguments = self.energy.laws.iter().flat_map(Law::arguments);
+        let columns = arguments.flat_map(|x| x.form.coefficients.keys().copied());
+        let columns: BTreeSet<_> = columns.collect();
+        let columns: Vec<_> = columns.into_iter().map(column).collect();
         let narrowed = narrow(&solver.context, &columns, self.narrow_until)?;
         if !matches!(narrowed, Narrowed::Changed { further: true }) {
             self.narrow_until = Instant::now();
@@ -315,7 +319,7 @@ impl ScipConstraintHandler for Physics {
             return Ok(result);
         }
         if let Some(column) = state.division(&node.region, bound, integral) {
-            node.divide(&mut solver.context, &state.energy.laws, column)?;
+            node.divide(&mut solver.context, column)?;
             return Ok(ConshdlrResult::Branched);
         }
         if integral {
@@ -433,9 +437,11 @@ pub(super) fn search(
         _ => f64::INFINITY,
     };
     let open = open.max(state.removed);
-    // Plans still in work can close what is left of the gap.
+    // Plans still in work can close what is left of the gap. If the steps of the
+    // case allow no plan, dispatch may still find a schedule on finer ones.
     let gap = state.gap;
-    state.dispatcher.finish(|best| open <= target(best, gap))?;
+    let closed = |best: f64| best.is_finite() && open <= target(best, gap);
+    state.dispatcher.finish(closed)?;
     if open == f64::NEG_INFINITY && !state.dispatcher.found() {
         return Err(Error::Infeasible(
             "limits, water balances and operating ranges contradict each other".into(),
