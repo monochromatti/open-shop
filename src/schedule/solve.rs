@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! 1. warm start     reconstruct the starting controls
-//! 2. search         branch and bound over unit, gate and river decisions,
+//! 2. search         until a first schedule is verified, then again from it:
+//!                   branch and bound over unit, gate and river decisions,
 //!                   each complete plan valued by nonlinear dispatch
 //! 3. refine         dispatch the best schedule once more
 //! ```
@@ -16,7 +17,7 @@ use super::{
     outcome::{SearchEvent, SearchLog, SearchStep, Trial, excess},
     search::{Progress, Start},
 };
-use crate::optimization::bound::{Candidate, Relaxation, Search};
+use crate::optimization::bound::{Candidate, Known, Relaxation, Search, relative_gap};
 use crate::{
     Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, VerifiedSchedule,
     deadline::Deadline,
@@ -127,7 +128,7 @@ impl PreparedProblem<'_> {
         }
         let verified = reference.take_if(|s| s.is_verified());
         let mut best = verified.and_then(|s| VerifiedSchedule::new(s).ok());
-        let search = match &best {
+        let first = match &best {
             Some(plan) => Search::Improve(plan, options.scope),
             None => {
                 let seed = match (&reference, &adapted) {
@@ -138,12 +139,27 @@ impl PreparedProblem<'_> {
                 Search::Cold(seed.map(Box::new))
             }
         };
-        let (relaxation, found) =
-            self.search_plans(search, options, max_relative_gap, trace, deadline);
-        if let Some(plan) = found
-            && best.as_ref().is_none_or(|b| plan.objective > b.objective)
+        let cold = matches!(first, Search::Cold(_));
+        let better = |plan: &VerifiedSchedule, than: &Option<VerifiedSchedule>| {
+            than.as_ref().is_none_or(|b| plan.objective > b.objective)
+        };
+        let (mut relaxation, found) =
+            self.search_plans(first, options, max_relative_gap, trace, deadline, None);
+        best = found.filter(|plan| better(plan, &best)).or(best);
+        // The first schedule narrows the volumes that a better one can reach.
+        if cold
+            && let (Ok(bound), Some(plan)) = (&mut relaxation, &best)
+            && relative_gap(bound.upper_bound, plan.objective) > max_relative_gap
+            && deadline.remaining() > 0.
         {
-            best = Some(plan);
+            let again = Search::Improve(plan, options.scope);
+            let known = bound.known.take();
+            let (closer, found) =
+                self.search_plans(again, options, max_relative_gap, trace, deadline, known);
+            if let Ok(closer) = closer {
+                bound.upper_bound = bound.upper_bound.min(closer.upper_bound);
+            }
+            best = found.filter(|plan| better(plan, &best)).or(best);
         }
         let relaxation = match relaxation {
             Err(error) if best.is_none() && !error.failed_attempt() => return Err(error),
@@ -233,6 +249,7 @@ impl PreparedProblem<'_> {
         max_relative_gap: f64,
         trace: &mut Trace<'_>,
         deadline: Deadline,
+        known: Option<Known>,
     ) -> (Result<Relaxation, Error>, Option<VerifiedSchedule>) {
         // The search values plans here, on other threads.
         let shared = std::sync::Mutex::new((trace, None::<VerifiedSchedule>));
@@ -277,7 +294,7 @@ impl PreparedProblem<'_> {
             }
             value
         };
-        let relaxation = self.solve_relaxation(search, deadline, max_relative_gap, &dispatch);
+        let relaxation = self.relax(search, deadline, max_relative_gap, &dispatch, known);
         (relaxation, shared.into_inner().unwrap().1)
     }
 

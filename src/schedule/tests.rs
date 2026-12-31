@@ -753,6 +753,7 @@ fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
         let relaxation = Relaxation {
             upper_bound: schedule.objective * (1. - share),
             coupled_upper_bound: None,
+            known: None,
         };
         ObjectiveBound::new(problem, &schedule, BoundScope::Case, &relaxation)
     };
@@ -851,10 +852,18 @@ fn the_tree_never_cuts_off_the_best_schedule() {
         };
         let solution = public.solve(&options).unwrap();
         let best = solution.schedule.objective;
+        let mut known = Schedule::clone(&solution.schedule);
+        known.objective = 0.98 * best;
+        let known = VerifiedSchedule::new(known).unwrap();
         let understated = |_: &_| Some(0.98 * best);
         let relaxation = public
             .problem
-            .solve_relaxation(Search::Cold(None), limit(20.), 1e-4, &understated)
+            .solve_relaxation(
+                Search::Improve(&known, BoundScope::Case),
+                limit(20.),
+                1e-4,
+                &understated,
+            )
             .unwrap();
         let bound = relaxation.upper_bound;
         assert!(

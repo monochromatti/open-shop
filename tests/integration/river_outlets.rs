@@ -265,6 +265,34 @@ fn a_cheap_outlet_opens_before_the_lake_spills() {
         }
     }
 }
+/// The bypass draws the lake below the crest within a quarter of an hour, so the
+/// mean levels of the first hour and half hour are both below it. The replay
+/// must still see the spill of these minutes.
+#[test]
+fn a_replay_finds_a_spill_that_ends_early_in_a_step() {
+    let rating = TableCurve::new(vec![80., 101., 102.], vec![0., 0., 60.]).unwrap();
+    // Level 101.5 m at 1.95 hm³, crest at 1.9 hm³.
+    let lake = reservoir("Lake", 101.5, 1.95e6, 1e-5);
+    let mut c = outlet_case(vec![lake], outlet("Lake", "Sea", Element::rating(rating)));
+    let mut bypass = river("Lake", "Sea");
+    bypass.name = "Bypass".into();
+    c.system.rivers.push(bypass);
+    let hours = 2;
+    c.grid = vec![0., 1., 2.];
+    c.prices = Series::on_grid(&c.grid, vec![0.; hours]);
+    let problem = Problem::new(&c).unwrap();
+    let plan = Controls {
+        river_withdrawal: vec![vec![0.; hours], vec![100.; hours]],
+        tunnel_opening: vec![vec![1.; hours]],
+        ..Default::default()
+    };
+    let coarse = problem.reconstruct(&plan).unwrap();
+    assert_eq!(coarse.tunnel_flow[0][0], 0.);
+    let accuracy = TimeAccuracy::default();
+    let (_, error) = problem.validate_replay(&coarse, &accuracy).unwrap();
+    assert!(!error.converged(), "{error:?}");
+}
+
 /// A lake that starts half a metre above its crest releases 30 m³/s, whatever
 /// the plan. An upper bound on income must charge for this spill.
 #[test]

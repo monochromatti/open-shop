@@ -58,8 +58,8 @@ impl Master<'_> {
             }
         }
         for (terms, side) in limits {
-            // Every column counts from its least value. Terms that can then only
-            // lower the sum are dropped.
+            // Parts that lower the sum are left out at their least effect, and
+            // the others count from their least value.
             let shift: f64 = terms.iter().map(|&(v, a)| a * least[v.index()]).sum();
             let need = side - shift;
             if !need.is_finite() || need <= PHYSICAL {

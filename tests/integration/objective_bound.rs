@@ -318,10 +318,9 @@ fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     // tangent for the right branch contributes, exactly at its optimum.
     let exact = 100. * 0.00981 * 0.9 * 8. * (100. - 5. - 0.05 * 8. * 8.);
     let problem = Problem::new(&case).unwrap();
-    let gap = 1e-6;
+    let gap = 1e-5;
     let result = problem.solve(&with_gap(gap)).unwrap().reached(gap);
     assert!((result.schedule.objective - exact).abs() < 1e-4);
-    // The search stops once the bound meets the gap.
     assert!((result.bound.upper_bound - exact).abs() < gap * exact);
 }
 

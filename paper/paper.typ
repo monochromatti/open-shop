@@ -1346,6 +1346,10 @@ accuracy of 1%, and each later one ten times as accurately, down to a tenth
 of the requested gap. The bound holds at any accuracy, because it is computed
 from the row prices alone.
 
+A verified schedule narrows the volumes that a better one can reach
+(@sec:narrowing). A search without a schedule therefore stops at the first
+one it verifies and starts again on the volumes that the prices found so far leave.
+
 The first plans come from the program itself, but its rows must hold for
 every schedule and so leave the flow $Q$ of a tunnel a range at given heads
 $h_a$ and $h_b$. Over many days a plan could then count on water that never
@@ -1473,6 +1477,18 @@ of these solutions are near the same plan. Every plan dispatched so far is
 therefore excluded by the row below, so that each completion gives a new one.
 The rows near the simulated trajectory do not hold far from it. If they allow no
 new plan, we complete the solution without them.
+
+Where many units run at a fraction, rounding all of them at once gives a poor
+plan, and the improvement above asks for hundreds of switches together. A search
+that starts from a schedule therefore first improves one station at a time. A
+station holds the units of one plant, with equal units on equal pipes. We fix the
+on/off states of all other stations at those of the best schedule, solve the program,
+round the units left free and dispatch the plan. If the program earns no more than the
+schedule, this station cannot improve it alone. The stations take turns until each
+has tried the best schedule. New solutions are still rounded meanwhile, but
+completions near the relaxation wait. This is a
+large neighbourhood search as in @blom2026, where mine plans are improved by leaving some
+decisions free and fixing the others as in the best plan, on several threads.
 
 Several plans are dispatched at once, one on each processor besides the one
 that searches the tree. The starting point of a dispatch is the relaxation's own trajectory, which already respects
@@ -2109,7 +2125,14 @@ We accept a reconstructed schedule only if it satisfies the interval equations
 and operating restrictions. We repeat the integration on a finer grid using
 the same controls. Schedules and ramps are checked over their original
 operating windows. We compare storage at the original vertices, total water,
-cumulative arrivals and terminal inventory. A single absolute volume tolerance
+cumulative arrivals and terminal inventory. Both grids can miss the same short
+spill, because a lake that falls below a crest early in a step has a mean level
+below it. For a free fall $D(V)$ and a volume that runs from $V_0$ to $V_1$ within a
+step of length $T$ we therefore also require, by Simpson's rule on the finer grid,
+
+$ T/6 abs(D(V_0) - 2 D((V_0+V_1)/2) + D(V_1)) <= epsilon_i. $
+
+A step that fails is divided in the middle. A single absolute volume tolerance
 can hide a large error in a small pond. We therefore use the reservoir's usable
 volume to set a component tolerance,
 
@@ -2786,26 +2809,36 @@ Friction is convex in the discharge, so tangents at a trial flow $x$ give
 
 $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
 
-Some tunnels lead only to machines, with no lake, outlet or other supply
-behind them. Water then flows there only while one of these machines runs. Without
-this knowledge the linear program runs a machine for a fraction $u$ of the time at a fraction of
-the flow, and pays $u^3$ instead of $u$ times the friction. Let $u$ be the
-state of the only machine behind the tunnel, or a column in $[0,1]$ at most the sum of the
-states of all of them. Since $Q=0$ at $u=0$, the constant may be scaled by $u$:
+Such a tangent charges friction for the mean flow of a step. A unit that runs at
+flow $q$ for a fraction $u$ of it would pay $R (u q)^3$, although the water loses
+$u R q^3$. A solution of the program would then rather run all units at a fraction
+than some of them fully. Suppose that all water of the tunnel goes to a set $S$ of
+units, and let $C_m$ add up the $m$ largest capacities among them. For a slope
+$a = 3 R x^2$, no more than
 
-$ ell >= 3 R x abs(x) Q - 2 R abs(x)^3 u. $
+$ F_m = max_(0 <= q <= C_m) (a q - R q^3) $
 
-If all these machines move water in the direction of the tunnel, its flow is also at
-least $a u$, where $a$ is the smallest of their least flows. With head
-range $w=h_max-h_min$, the products $(Q - a u)(h_max - h) >= 0$ and
-$(Q - a u)(h-h_min) >= 0$ give two more planes. Because $u$ is
-zero or one, $u(h_max-h) >= h_max - h - (1-u) w$, and likewise for $h-h_min$. Hence
+is missing from $a abs(Q)$ while $m$ units run. $C_m$ is concave in $m$, and the
+maximum is concave and rising in $C_m$, so $F_m$ is concave in $m$. The line
+through two neighbours $k$ and $k+1$ then lies above $F_m$ at every other whole $m$,
+and
 
-$ Q h &<= Q h_max - a (h_max - h - (1-u) w), \
-  Q h &>= Q h_min + a (h - h_min - (1-u) w). $
+$ ell >= a abs(Q) - F_k - (F_(k+1) - F_k) (sum_(g in S) u_g - k) $ <eq:supplyrow>
 
-They hold for every running and idle machine, and at $u=1$ they are the McCormick
-planes for a flow of at least $a$.
+holds for every plan. For a single unit this is the perspective cut
+$ell >= 3 R x^2 abs(Q) - 2 R abs(x)^3 u$ of @frangioni2006. At a solution
+with $k <= sum u_g <= k+1$ we add the row that gives the loss of $k$ units for
+one part of the step and $k+1$ for the rest.
+
+The state of a unit also brings the planes of its own product closer. A running unit
+draws at least its least flow $a$. With head range $w=h_max-h_min$, the products
+$(q - a u)(h_max - h) >= 0$ and $(q - a u)(h-h_min) >= 0$ give two more planes. Because
+$u$ is zero or one, $u(h_max-h) >= h_max - h - (1-u) w$, and likewise for $h-h_min$. Hence
+
+$ q h &<= q h_max - a (h_max - h - (1-u) w), \
+  q h &>= q h_min + a (h - h_min - (1-u) w). $
+
+At $u=1$ they are the McCormick planes for a flow of at least $a$.
 
 At a node of the search the ranges of flows, heads and volumes are shorter
 than those of the case, and we draw the planes again on them. For
@@ -2869,7 +2902,7 @@ $ sum_g min(a_g X_g, r) u_g + sum_j b_j z_j >= r. $
 
 For one unit and a bypass $z$ this is $z >= r (1-u)$. Terms with a negative
 coefficient are first replaced by their greatest value, which is zero here. This
-row is the coefficient tightening of integer programming, applied after the
+row is the coefficient tightening of integer programming~@mexi2024, applied after the
 bounds $x_g <= X_g u_g$ are inserted.
 
 === Generation from the energy a unit removes
@@ -2999,6 +3032,7 @@ trajectory supplies the lower bound. If the gap remains open, the
 integer and spatial searches can tighten the upper bound further.
 
 === Volumes that a better schedule can reach
+<sec:narrowing>
 
 The products of flow and head in @sec:energy are only as close as the range of
 heads. River capacities would let a lake fill or empty within hours, so the
@@ -3022,6 +3056,10 @@ tightening~@belotti2010. The argument holds for any prices, so a rough
 solution of the first linear program suffices. We then build the relaxation
 again with the narrower ranges. Its bound covers every schedule that earns
 more than $L$, and the larger of the two values bounds all schedules.
+
+The final solution on these ranges has better prices and a smaller $U$. When only
+the bound is wanted, we narrow the ranges with them again and repeat while $U$
+falls by more than a tenth of its distance to $L$.
 
 === Commands from the search relaxation
 <sec:recovery>

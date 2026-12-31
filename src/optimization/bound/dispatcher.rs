@@ -11,11 +11,18 @@
 //!              plan and repeat from the better one          (completion.rs)
 //! ```
 //!
+//! Rounding all units at once gives a poor plan if many run at a fraction. A
+//! search from a schedule therefore also improves one station at a time: it
+//! holds the units of all others as in the best schedule, solves the master,
+//! rounds the units left free and dispatches the plan. The stations take turns
+//! until each has tried the best schedule.
+//!
 //! Rounding takes the least time and gains the most, and improvement the
 //! reverse. The masters grow closer to the physics as cuts are added. So a
 //! thread takes the earliest stage first, and in it the latest master, or the
-//! plan with the greatest income to improve. A complete plan that the search
-//! has reached goes before all of these. The last task in this order that runs
+//! plan with the greatest income to improve. The turns of the stations come after
+//! rounding. A complete plan that the search has reached goes before all of
+//! these. The last task in this order that runs
 //! gives way to an earlier one. An improvement then waits again, while a later
 //! master takes the place of a completion.
 
@@ -25,7 +32,10 @@ use super::{
     master::{Candidate, CommandColumns},
     program::Program,
 };
-use crate::{Controls, Error, deadline::Deadline, optimization::start::DiscreteControls};
+use crate::{
+    Controls, Error, deadline::Deadline, numerics::accuracy::GAP_SHARE,
+    optimization::start::DiscreteControls,
+};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -44,11 +54,21 @@ pub(super) struct Start {
     pub point: Vec<f64>,
 }
 
+/// Relative accuracy of the master in a station's turn, which decides whether
+/// its plan is worth dispatching.
+const TURN: f64 = GAP_SHARE * GAP_SHARE * GAP_SHARE;
+
 /// Work for a dispatch thread.
 enum Task {
     /// Take one step from a plan.
     Improve(Box<Completion>),
     Complete(Box<Start>),
+    /// Improve the units of one station and hold the others as in a plan.
+    Station {
+        program: Arc<Program>,
+        plan: Arc<DiscreteControls>,
+        station: usize,
+    },
     Round(Box<Start>),
     /// Value a complete plan of the search.
     Value(Box<Candidate>),
@@ -59,12 +79,45 @@ enum Task {
 enum Stage {
     Improve,
     Complete,
+    Station,
     Round,
     Value,
 }
 
 /// Stage and number of the master or plan. The greatest turn comes first.
 type Turn = (Stage, usize);
+
+/// The turns of the stations to improve the best schedule.
+#[derive(Default)]
+struct Turns {
+    /// The master with the cuts so far, in a search from a schedule.
+    program: Option<Arc<Program>>,
+    /// The plan of the best schedule.
+    plan: Option<Arc<DiscreteControls>>,
+    stations: usize,
+    /// The station whose turn is next, and how many turns are left until every
+    /// station has tried the best schedule.
+    next: usize,
+    left: usize,
+}
+
+impl Turns {
+    fn wait(&self) -> bool {
+        self.left > 0 && self.program.is_some() && self.plan.is_some()
+    }
+
+    fn take(&mut self) -> Option<Task> {
+        let (program, plan) = (self.program.as_ref()?, self.plan.as_ref()?);
+        self.left = self.left.checked_sub(1)?;
+        let station = self.next;
+        self.next = (station + 1) % self.stations;
+        Some(Task::Station {
+            program: Arc::clone(program),
+            plan: Arc::clone(plan),
+            station,
+        })
+    }
+}
 
 /// What dispatch has made of a plan.
 #[derive(Clone, Copy)]
@@ -79,8 +132,9 @@ struct Queue {
     /// Plans to improve when nothing else waits, the best one last, with the
     /// numbers of their masters.
     improving: Vec<(usize, Box<Completion>)>,
+    turns: Turns,
     running: BTreeSet<Turn>,
-    /// Masters and plans received.
+    /// Masters, plans and turns of stations so far.
     received: usize,
     closed: bool,
     /// Greatest income of a verified schedule, in units of the objective.
@@ -94,6 +148,7 @@ impl Queue {
             Task::Complete(_) => Stage::Complete,
             Task::Round(_) => Stage::Round,
             Task::Value(_) => Stage::Value,
+            Task::Station { .. } => Stage::Station,
             Task::Improve(_) => Stage::Improve,
         };
         let Task::Improve(plan) = task else {
@@ -111,6 +166,13 @@ impl Queue {
     }
 
     fn next(&mut self) -> Option<(Turn, Task)> {
+        let later = self.waiting.last_key_value();
+        if later.is_none_or(|(turn, _)| turn.0 < Stage::Station)
+            && let Some(task) = self.turns.take()
+        {
+            self.received += 1;
+            return Some(((Stage::Station, self.received), task));
+        }
         self.waiting.pop_last().or_else(|| {
             let (number, plan) = self.improving.pop()?;
             Some(((Stage::Improve, number), Task::Improve(plan)))
@@ -125,10 +187,11 @@ struct Work {
 }
 
 impl Work {
-    fn new(best: f64, threads: usize) -> Self {
+    fn new(best: f64, turns: Turns, threads: usize) -> Self {
         let queue = Queue {
             waiting: BTreeMap::new(),
             improving: Vec::new(),
+            turns,
             running: BTreeSet::new(),
             received: 0,
             closed: false,
@@ -172,8 +235,17 @@ impl Work {
     /// Whether a running task should give way to one that waits.
     fn outranked(&self, turn: Turn) -> bool {
         let queue = self.lock();
-        let earlier = queue.waiting.keys().next_back() > Some(&turn);
+        let station = turn.0 == Stage::Improve && queue.turns.wait();
+        let earlier = station || queue.waiting.keys().next_back() > Some(&turn);
         queue.closed || earlier && queue.running.first() == Some(&turn)
+    }
+
+    /// Start the turns of the stations again with a master that has more cuts.
+    fn renew(&self, program: &Program) {
+        let program = Arc::new(program.clone());
+        let turns = &mut self.lock().turns;
+        (turns.program, turns.left) = (Some(program), turns.stations);
+        self.changed.notify_all();
     }
 
     fn close(&self) {
@@ -199,6 +271,8 @@ struct Planner<'a> {
     dispatch: &'a Dispatch<'a>,
     laws: &'a Laws<'a>,
     columns: CommandColumns,
+    /// Units that are decided together.
+    stations: Vec<Vec<usize>>,
     deadline: Deadline,
     scale: f64,
 }
@@ -218,7 +292,13 @@ impl Planner<'_> {
         drop(queue);
         let income = (self.dispatch)(candidate).map(|v| v / self.scale);
         let mut queue = work.lock();
-        queue.best = income.map_or(queue.best, |v| queue.best.max(v));
+        if let Some(income) = income
+            && income > queue.best
+        {
+            queue.best = income;
+            queue.turns.plan = Some(Arc::new(plan.clone()));
+            queue.turns.left = queue.turns.stations;
+        }
         queue.dispatched.insert(plan.clone(), Value::Known(income));
         work.changed.notify_all();
         income
@@ -249,6 +329,24 @@ impl Planner<'_> {
                     self.value(work, &plan);
                 }
                 Some(Task::Complete(start))
+            }
+            Task::Station {
+                program,
+                plan,
+                station,
+            } => {
+                let units = &self.stations[station];
+                let mut program = Program::clone(&program);
+                program.refine(TURN);
+                if !program.hold(&columns.held(&plan, units)) || columns.settled(&program, units) {
+                    return None;
+                }
+                let point = program.optimum(deadline)?.point;
+                if program.value(&point) > work.lock().best {
+                    let plan = Completion::quick_candidate(&program, &point, columns)?;
+                    self.value(work, &plan);
+                }
+                None
             }
             Task::Complete(start) => {
                 let near = |laws: &Laws<'_>| {
@@ -286,24 +384,32 @@ pub(super) struct Dispatcher {
 impl Dispatcher {
     /// Dispatch until the returned handle is dropped, on every processor but
     /// the one that searches. A schedule already known sets the first value
-    /// to exceed.
+    /// to exceed, and its plan takes the first turns.
     pub fn start<'scope, 'env>(
         scope: &'scope std::thread::Scope<'scope, 'env>,
         dispatch: &'env Dispatch<'env>,
         laws: &'env Laws<'env>,
         columns: CommandColumns,
         deadline: Deadline,
-        known: Option<f64>,
+        known: Option<(f64, DiscreteControls)>,
         scale: f64,
     ) -> Self {
         let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
         let threads = processors.saturating_sub(1).max(1);
-        let best = known.map_or(f64::NEG_INFINITY, |v| v / scale);
-        let work = Arc::new(Work::new(best, threads));
+        let (best, plan) = known.unzip();
+        let best = best.map_or(f64::NEG_INFINITY, |v| v / scale);
+        let stations = columns.stations();
+        let turns = Turns {
+            plan: plan.map(Arc::new),
+            stations: stations.len(),
+            ..Default::default()
+        };
+        let work = Arc::new(Work::new(best, turns, threads));
         let planner = Planner {
             dispatch,
             laws,
             columns,
+            stations,
             deadline,
             scale,
         };
@@ -328,6 +434,11 @@ impl Dispatcher {
     /// Queue a point of the master, near which to find plans.
     pub fn plan_near(&mut self, start: Start) {
         self.send(Task::Round(Box::new(start)));
+    }
+
+    /// Let every station try the best schedule with the cuts of `program`.
+    pub fn renew(&self, program: &Program) {
+        self.work.renew(program);
     }
 
     /// Whether a thread has nothing better to do than to improve a plan.
@@ -355,10 +466,11 @@ impl Dispatcher {
         self.best.is_finite()
     }
 
-    /// Wait for all work, or until an income of `enough` is found.
+    /// Wait for all work but the turns of stations, or until an income of `enough` is found.
     pub fn finish(&mut self, enough: impl Fn(f64) -> bool) -> Result<(), Error> {
         let busy = |q: &mut Queue| {
-            let work = q.waiting.len() + q.improving.len() + q.running.len();
+            let running = q.running.iter().filter(|t| t.0 != Stage::Station);
+            let work = q.waiting.len() + q.improving.len() + running.count();
             !q.closed && work > 0 && !enough(q.best)
         };
         let queue = self.work.changed.wait_while(self.work.lock(), busy);

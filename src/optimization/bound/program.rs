@@ -16,10 +16,11 @@ use crate::{
 use oximo::{Model, expr::extract_linear, prelude::VarId};
 use piqp::{CscMatrix, Problem, Settings, Status};
 
-/// `min Σ c x` within the rows and ranges.
+/// `min Σ c x` within the rows and ranges. The master earns `constant − Σ c x`.
 #[derive(Clone)]
 pub(super) struct Program {
     cost: Vec<f64>,
+    constant: f64,
     pub rows: Rows,
     pub lb: Vec<f64>,
     pub ub: Vec<f64>,
@@ -43,10 +44,8 @@ impl Program {
         }
         let arena = model.arena();
         let mut cost = vec![0.; n];
-        for &(v, c) in extract_linear(&arena, model.try_objective().ok()?.expr)?
-            .coeffs
-            .iter()
-        {
+        let objective = extract_linear(&arena, model.try_objective().ok()?.expr)?;
+        for &(v, c) in objective.coeffs.iter() {
             cost[v.index()] -= c;
         }
         let mut rows = Vec::new();
@@ -66,6 +65,7 @@ impl Program {
         rows.propagate(all, &mut lb, &mut ub, &mut work).ok()?;
         Some(Self {
             cost,
+            constant: objective.constant,
             rows,
             lb,
             ub,
@@ -149,9 +149,39 @@ impl Program {
         possible.then_some(nearest.point)
     }
 
+    /// Fix columns. Returns whether the rows allow it.
+    pub fn hold(&mut self, values: &[(VarId, f64)]) -> bool {
+        for &(column, value) in values {
+            let j = column.index();
+            if value < self.lb[j] || value > self.ub[j] {
+                return false;
+            }
+            (self.lb[j], self.ub[j]) = (value, value);
+        }
+        self.propagate()
+    }
+
+    /// Narrow the ranges of all columns. Returns whether the rows allow it.
+    fn propagate(&mut self) -> bool {
+        let count = self.rows.list.len();
+        let mut work = Propagation::new(count);
+        let Self { rows, lb, ub, .. } = self;
+        rows.propagate(0..count, lb, ub, &mut work).is_ok()
+    }
+
+    /// The objective of the master at a point.
+    pub fn value(&self, point: &[f64]) -> f64 {
+        self.income(point) + self.constant
+    }
+
     /// The objective of the master at a point, less its constant.
     pub fn income(&self, point: &[f64]) -> f64 {
         -self.cost.iter().zip(point).map(|(c, x)| c * x).sum::<f64>()
+    }
+
+    /// Solve at least this accurately.
+    pub fn refine(&mut self, accuracy: f64) {
+        self.accuracy = self.accuracy.min(accuracy);
     }
 
     /// Relative accuracy of an optimum.
@@ -184,11 +214,9 @@ impl Program {
         if let Some(switches) = switches {
             near.rows.push(Row::below(distance, reach * switches - on));
         }
-        let mut work = Propagation::new(near.rows.list.len());
-        let all = 0..near.rows.list.len();
-        near.rows
-            .propagate(all, &mut near.lb, &mut near.ub, &mut work)
-            .ok()?;
+        if !near.propagate() {
+            return None;
+        }
         near.optimum(deadline).map(|solution| solution.point)
     }
 
@@ -249,21 +277,28 @@ impl Program {
             {
                 continue;
             }
-            let constant: f64 = row.terms.iter().map(|&(j, a)| a * point[j]).sum();
+            // A fixed column may still move within its range. The scale of a row
+            // with small terms magnifies that, so it widens the row.
+            let (mut least, mut most) = (0., 0.);
+            for &(j, a) in &row.terms {
+                let ends = match place[j] {
+                    Some(_) => [a * point[j]; 2],
+                    None => [a * self.lb[j], a * self.ub[j]],
+                };
+                least += ends[0].min(ends[1]);
+                most += ends[0].max(ends[1]);
+            }
             let terms = || {
                 let terms = row.terms.iter();
                 terms.filter_map(|&(j, a)| place[j].map(|c| (c, a * width(j))))
             };
             let scale = 1. / terms().fold(0., |largest: f64, (_, a)| largest.max(a.abs()));
-            let (columns, k) = if row.equality {
-                rhs.push((row.lower - constant) * scale);
+            let (columns, k) = if row.equality && (most - least) * scale <= LINEAR {
+                rhs.push((row.lower - (least + most) / 2.) * scale);
                 equal.push((i, scale));
                 (&mut equalities, rhs.len() - 1)
             } else {
-                let (l, u) = narrow(
-                    (row.lower - constant) * scale,
-                    (row.upper - constant) * scale,
-                );
+                let (l, u) = narrow((row.lower - most) * scale, (row.upper - least) * scale);
                 lower.push(l);
                 upper.push(u);
                 ranged.push((i, scale));
@@ -365,7 +400,7 @@ mod tests {
         objective!(model, Max, 2. * x - z + 5.);
         let program = Program::new(&model, &[], PHYSICAL).unwrap();
         let optimum = program.optimum(Deadline::default()).unwrap();
-        let bound = optimum.bound(&model, &program.ranges()).unwrap();
+        let (bound, _) = optimum.priced(&model, &program.ranges()).unwrap();
         assert!((7.5..7.50001).contains(&bound), "{bound}");
     }
 
@@ -383,6 +418,22 @@ mod tests {
         (program.lb[1], program.ub[1]) = (0.5, 0.5 + 1e-8);
         let point = program.point(Deadline::default()).ok().unwrap();
         assert!((point[0] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_nearly_fixed_column_still_fills_a_row_of_small_terms() {
+        // The row needs `z`, whose whole range is below the solver's accuracy.
+        let model = Model::new("small terms");
+        variable!(model, 0. <= x <= 1.);
+        variable!(model, 0.5 <= y <= 1.);
+        variable!(model, 0. <= z <= 5e-10);
+        constraint!(model, x + y <= 1.);
+        constraint!(model, 1e-9 * x + z >= 9e-10);
+        objective!(model, Max, y);
+        let program = Program::new(&model, &[], PHYSICAL).unwrap();
+        let optimum = program.optimum(Deadline::default()).unwrap();
+        let (bound, _) = optimum.priced(&model, &program.ranges()).unwrap();
+        assert!((0.6..0.60001).contains(&bound), "{bound}");
     }
 
     #[test]

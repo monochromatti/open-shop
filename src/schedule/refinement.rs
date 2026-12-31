@@ -2,12 +2,16 @@
 //!
 //! The differences are numerical convergence estimates, not rigorous bounds on
 //! continuous-time error. Physical feasibility is checked on the finer replay.
+//!
+//! Both steps can miss the same short spill: a lake that falls below a crest
+//! early in a step has a mean level below it. So the discharge at the mean level
+//! is also compared with its mean over the level path of the step.
 
 use crate::numerics::accuracy::PHYSICAL;
 use crate::{Error, PreparedProblem, Schedule, Validation};
 use crate::{
     deadline::Deadline,
-    model::time_layout::TimeSteps,
+    model::{Fall, PreparedTunnel, time_layout::TimeSteps},
     numerics::time_grid::bisect,
     operation::{
         breaches::{Breaches, Subject},
@@ -384,6 +388,46 @@ impl PreparedProblem<'_> {
 }
 
 impl PreparedProblem<'_> {
+    /// Volume that free falls release beyond their discharge at the mean level
+    /// of a step. With the volume `V` linear in the step of length `T`,
+    ///
+    /// ```text
+    ///   ∫ D(V(t)) dt − T D(V̄) ≈ T (D(V₀) − 2 D(V̄) + D(V₁)) / 6      Simpson
+    /// ```
+    fn fall_error(
+        &self,
+        schedule: &Schedule,
+        accuracy: &TimeAccuracy,
+        error: &mut TimeIntegrationError,
+        events: &mut Vec<(usize, f64)>,
+    ) {
+        for (e, tunnel) in self.data.topology.tunnels.iter().enumerate() {
+            let PreparedTunnel::Fall(Fall { source, .. }) = tunnel else {
+                continue;
+            };
+            let Some(reservoir) = self.case().system.reservoirs.get(*source) else {
+                continue;
+            };
+            let mesh = self.layout.node(*source);
+            for (t, ends) in schedule.storage[*source].windows(2).enumerate() {
+                let start = mesh.grid[t];
+                let opening = schedule.tunnel_opening[e][self.layout.tunnel(e).cell_at(start)];
+                let Some(law) = tunnel.law(opening) else {
+                    continue;
+                };
+                let discharge = |v: f64| law.discharge(|_| reservoir.level.trial_level(v));
+                let (first, last) = (discharge(ends[0]), discharge(ends[1]));
+                let bend = first - 2. * discharge((ends[0] + ends[1]) / 2.) + last;
+                let missed =
+                    3600. * mesh.dt[t] * bend.abs() / 6. / accuracy.storage_limit(reservoir);
+                if missed > 1. {
+                    events.push((*source, start + mesh.dt[t] / 2.));
+                }
+                error.normalized_max = error.normalized_max.max(missed);
+            }
+        }
+    }
+
     /// Mark the cells that contribute most to the estimated integration error.
     /// Restart the coarse steps from the fine trajectory to separate local
     /// integration error from errors propagated out of earlier steps.
@@ -742,6 +786,7 @@ impl PreparedProblem<'_> {
                 deadline,
             )?;
         }
+        problem.fall_error(&replay, accuracy, &mut error, &mut refinement.events);
         if !replay.validation.feasible {
             let ranges = OperatingPoints::operating_ranges(&problem, &replay, deadline)?;
             refinement.ranges = Some(ranges);

@@ -27,8 +27,8 @@ times it prints do not add up to `elapsed`.
 
 ## Current inputs
 
-Results with the inputs that the repository now generates, before the changes under
-“Closing the gap”. The gap is that of
+Results with the inputs that the repository now generates, before the changes
+under “Closing the gap of single days” and “Why Tokke–Vinje kept a wide gap”. The gap is that of
 `check_gap` with a target of 0.1%.
 
 | Case | Allowance (s) | Income | Gap | First schedule (s) | Elapsed (s) |
@@ -68,8 +68,8 @@ and another plan is found.
 
 ### What the remaining gaps consisted of
 
-Measured before the changes under “Closing the gap”. With the plan kept, the gaps of the
-three spring weeks have since fallen to 0.32%, 2.5% and 0.45%.
+Measured before the changes under “Closing the gap of single days” and “Why Tokke–Vinje kept
+a wide gap”.
 
 `objective_bound` with the scope `ScheduleUnitCommitment` keeps the on/off plan of
 the best schedule. The gap that remains comes from the simplified physics of the
@@ -102,96 +102,73 @@ The tree search does not get past its first node on week-long cases: for April
 simplex. The interior-point solver needs 2–7 seconds but cannot warm-start a
 neighbouring node.
 
-### Closing the gap
+### Closing the gap of single days
 
-The bound used to stop improving once every plan near the optimum had been
-dispatched: between 60 and 300 seconds the gaps of the 24-hour cases moved by
-0.003 percentage points at most. These changes made it follow the physics:
+Every plan near the optimum used to be dispatched long before the time limit, after which
+nothing lowered the bound: between 60 and 300 seconds the gaps of the 24-hour cases moved by
+0.003 percentage points at most. Three changes, added to those under “Why Tokke–Vinje kept a
+wide gap”:
 
 | Change | Where | What it is worth |
 | --- | --- | --- |
 | Divide the ranges of flows, heads and volumes, also below a complete plan, and draw the rows around each law again on them | `search.rs`, `local.rs` | One day of `small-forebay` 0.39% → 0.03% |
 | Narrow every range at the root to what a better schedule can reach | `scip.rs` | One day of `small-forebay` 0.30% → 0.03% |
-| A least river flow is met by whole units: `bypass ≥ r (1 − on)` | `minimums.rs` | One day in October 2022 0.15% → 0.02%, in January 2023 2.3% → 1.3% |
-| Friction and flows know the state of the machines behind a tunnel | `energy.rs` | 0.25–0.31 points on the three dry weeks |
-| Round every solution before completing one, and complete before improving | `dispatcher.rs` | 3–11% more income in the dry weeks on two cores, nothing on four |
+| Round every solution of the linear program at once, then let stations take turns, then complete and improve plans | `dispatcher.rs` | 5–12% more income in the dry weeks on two cores, less than 1% on four |
 
-The first four values come from switching off one change at a time in the finished
-version, with 12 seconds for a day and 30–45 for a week.
+`check_gap` without a known schedule, 60 seconds for a week of Tokke–Vinje, 30 for a
+synthetic week and 20 for a day. "Before" has only the changes for Tokke–Vinje. Four cores
+where stated, else both versions side by side on two cores each:
 
-`check_gap` without a known schedule, with 45 seconds on two cores and a target of 0.01%,
-one run each:
+| Case | Income before | Income now | Gap before | Gap now |
+| --- | ---: | ---: | ---: | ---: |
+| 15 April 2020, 7 days, 4 cores | 95,023–95,029 | 95,024 | 0.91–0.92% | 0.92% |
+| 15 March 2024, 7 days, 4 cores | 1,662,634–1,670,790 | 1,676,018 | 3.3–4.5% | 3.1% |
+| 15 April 2021, 7 days, 4 cores | 1,698,279–1,699,926 | 1,702,903 | 1.2–1.3% | 0.98% |
+| 10 October 2022, 7 days, 4 cores | 30,089,711 | 30,090,614 | 0.24% | 0.26% |
+| 15 April 2020, 7 days | 84,745–89,503 | 95,021 | 7.1–12.8% | 0.92% |
+| 15 March 2024, 7 days | 1,593,015 | 1,674,602 | 10.4% | 3.2% |
+| 15 April 2021, 7 days | 1,595,524–1,595,755 | 1,702,606 | 7.9–8.0% | 1.1% |
+| 5 June 2023, 7 days | 33,281,863–33,336,856 | 33,346,798 | 0.07–0.23% | 0.04% |
+| `small-forebay`, 7 days | 435,544 | 435,540 | 3.9% | 2.9% |
+| `adjustable-gates`, 7 days | 599,010 | 598,756 | 2.4% | 2.4% |
+| `distributed`, 7 days | 492,795 | 493,696 | 1.1% | 0.72% |
+| `small-forebay-distributed`, 7 days | 450,082 | 450,263 | 6.0% | 5.2% |
+| `small-forebay`, 1 day | 100,493 | 100,493 | 0.40% | 0.02% |
+| `adjustable-gates`, 1 day | 85,922 | 85,922 | 0.83% | 0.63% |
+| `mixed-valley`, 1 day | 106,925 | 106,925 | 0.044% | 0.010% after 8 s |
+| 16 January 2023, 1 day | 427,696 | 427,422 | 0.97% | 1.11% |
+| 11 July 2022, 1 day | 3,102,432 | 3,102,018 | 0.25% | 0.27% |
+| 5 June 2023, 1 day | 3,798,546 | 3,797,842 | 0.14% | 0.11% |
 
-| Case, 7 days | Income | Gap |
-| --- | ---: | ---: |
-| Tokke–Vinje, 15 April 2020 | 94,002 | 2.3% |
-| Tokke–Vinje, 15 March 2024 | 1,661,233 | 5.7% |
-| Tokke–Vinje, 15 April 2021 | 1,700,697 | 1.4% |
-| Tokke–Vinje, 10 October 2022 | 30,089,853 | 0.24% |
-| `adjustable-gates` | 598,756 | 2.4% |
-| `small-forebay` | 435,551 | 2.8% |
-| `mixed-valley` | 658,825 | 0.10% |
-| `small-forebay-distributed` | 432,494–450,263 in five runs | 5.2–9.5% |
-
-One day of `joined-lakes`, `shared-tunnel` and `mixed-valley` closes to 0.01% in 1, 6 and
-7 seconds. `small-forebay` reaches 0.02–0.03% in 15. Tokke–Vinje in October 2022 closes in
-12–17 seconds in some runs and stays at 0.015–0.025% after 20 in others. On that day
-0.02% is thus no difference between versions.
+Five single days of Tokke–Vinje earn 0.004–0.06% less than before, in one run each. On two
+cores one thread serves both the tree's plans and the stations. Whether that is the
+reason was not examined.
 
 What decided the design:
 
-- The spring weeks are dry, so machines run briefly and at part load. The linear
-  program ran half a machine at half the flow, for an eighth of the friction
-  instead of half, or 0.6 of a unit to help supply a least flow.
 - The error of a law times the multipliers of its rows chooses the range to
   divide. The error alone chose badly.
 - A complete plan leaves the tree when the divided laws explain less than a
   quarter of its gap. In twelve cases the share was 33% or more where division
   helped and 15% or less where it did not.
-- A complete plan also leaves once all its laws together are worth less than a
-  thousandth of the requested gap. Without this, a node just above the target divided
+- No range is divided once all laws of a node together are worth less than a
+  thousandth of the requested gap, else a node just above the target divides
   ranges until the time limit. Nor is a node divided whose bound is below that of a
   plan that left the tree, since the result cannot fall below it. That used up the time
-  of SCIP's later stages in up to half of the runs of one small case. The same limit for each law by itself left one
-  day of October 2022 at 0.02%, as many small excesses add up.
-- Improving the first plan took 28 seconds in April 2020 while closer programs waited,
-  whose rounding takes 4 seconds. The first program lacks most friction rows, so it
-  promises gains that the dispatched plan does not have. Each improvement is
-  therefore dispatched, and kept only if it earns more.
+  of SCIP's later stages in up to half of the runs of one small case. The same limit
+  for each law by itself left one day of October 2022 at 0.02%, as many small excesses add up.
+- On two cores a single thread improved its first plan for 28 seconds in April 2020
+  while closer programs waited, whose rounding takes 4 seconds. The first program
+  lacks most friction rows, so it promises gains that the dispatched plan does not have.
+  Each improvement is therefore dispatched, and kept only if it earns more.
 
 What remains:
 
 - Over a week the tree reaches few nodes, and narrowing hardly shrinks a range.
 - `adjustable-gates` improves slowly (0.58% after 120 seconds), since dozens of laws
   hold 2–3% of the gap each.
-- In March 2024 the largest part is Førsvatn, whose level may lie anywhere between
-  828 and 883 m, as a river could empty Langesæ into it.
-- `check_gap` starts without an income and so cannot narrow the reachable volumes.
-  Narrowing them once it has found one was not tried.
-
-**Compared with pull request 238.** It has similar rows for least flows and friction, but
-restarts the search on narrower volumes once it has a schedule, and improves plans one
-station at a time. It does not divide ranges in the tree. `check_gap` with 60 seconds on
-the same machine, two runs on four cores (one for October) and two on two cores (one for
-October and June), where both versions ran side by side:
-
-| Tokke–Vinje, 7 days | Income, 238 | Income, here | Gap, 238 | Gap, here |
-| --- | ---: | ---: | ---: | ---: |
-| 15 April 2020, 4 cores | 95,023–95,029 | 94,002 | 0.9% | 2.3% |
-| 15 March 2024, 4 cores | 1,662,634–1,670,790 | 1,664,717 | 3.3–4.5% | 5.4% |
-| 15 April 2021, 4 cores | 1,698,279–1,699,926 | 1,701,511 | 1.2–1.3% | 1.4% |
-| 10 October 2022, 4 cores | 30,089,711 | 30,090,099 | 0.24% | 0.24% |
-| 15 April 2020, 2 cores | 84,745–89,503 | 94,002 | 7.1–12.8% | 2.3% |
-| 15 March 2024, 2 cores | 1,593,015 | 1,661,195 | 10.4% | 5.7% |
-| 15 April 2021, 2 cores | 1,595,694–1,595,755 | 1,701,511 | 7.9% | 1.4% |
-| 10 October 2022, 2 cores | 30,006,056 | 30,089,917 | 0.53% | 0.24% |
-| 5 June 2023, 2 cores | 33,281,863 | 33,348,580 | 0.23% | 0.04% |
-
-Single days with 20 seconds on two cores: the synthetic ones end closer here
-(`small-forebay` 0.02% against 0.40%), except `shared-tunnel`, which closes in 3 instead of
-7 seconds there. Four of five days of Tokke–Vinje end closer there, by 0.01–0.25 points.
-Neither contains the other: its restart and its rows give the lower bounds of the
-dry weeks, while the order of dispatch here finds good schedules on few cores.
+- One day of October 2022 ends anywhere between 0.010% and 0.025%, so 0.02% is no
+  difference between versions there.
 
 **Checking for a bound that is too low.** A row that cuts off good schedules also
 closes a gap. To look for one, tell the bound that a known schedule earns 0.1% or 2%
@@ -472,6 +449,82 @@ pass less water than the head of the hub drives through it. Two attempts gave
 nothing: friction and head planes for the outlet in the energy account, and treating
 the outlet as no supplier when looking for the lake that feeds a unit.
 
+### Why Tokke–Vinje kept a wide gap
+
+Mostly because the schedules were poor, and less because the bound was loose. With the
+on/off plan kept, the bound of the best known schedules is within 2.0% in March 2024 and
+0.43% in April 2020. SCIP does not finish its root program on these weeks, so the plans come
+from the linear programs alone. Three changes helped, in this order. `check_gap` without a
+known schedule, seven days, 60 s:
+
+| | 15 March 2024 | 15 April 2020 | 1 September 2024 |
+| --- | ---: | ---: | ---: |
+| Before | 1,603,617, gap 10.6% | 83,956, gap 17.0% | 5,775,048, gap 0.39% |
+| Least flows met by whole units (`minimums.rs`) | 1,658,817, gap 6.2% | 93,992, gap 2.8% | 5,774,898, gap 0.38% |
+| Friction by the number of running units (`cuts.rs`) | 1,657,886, gap 6.0% | 93,996, gap 2.4% | 5,776,672, gap 0.32% |
+| Restart on narrowed volumes, one station at a time (`dispatcher.rs`) | 1,673,399, gap 3.3% | 95,029, gap 0.91% | 5,776,884, gap 0.28% |
+
+The first three rows also had the planes of the next section. The last row gives the median of
+ten runs in March, which ranged from 3.2% to 3.8% depending on which thread finished first. Two
+runs before had given 2.8%, so trust no pair of runs here.
+
+**Least flows.** A river below a plant needs a least flow. The linear program ran a unit for a
+fraction of every hour to supply it, where a real plan runs or opens a bypass. SCIP finds
+the same rows only if its presolve may replace columns by sums of others, which the
+search forbids so that it can read the ranges of volumes.
+
+**Friction.** The tangents charged friction for the mean flow of a step, so four units at a
+quarter looked cheaper than one. Leaving the new rows out of the final version widens the gap by
+0.4 points in March, 0.3 in April and 0.07 in September. The tunnels below the merged intakes
+of Songavatn and Bitdalsvatn receive water from two lakes and are not covered.
+
+**One station at a time.** After its first schedule, the search asked for up to 296 switches at once,
+needed 17 to 40 s to repair them and gained nothing. Holding every plant but one at the best
+schedule works: Kjela alone gave 8,900 in March, then Vinje 11,200. It needs volumes narrowed by a
+schedule, since Kjela otherwise runs at 0.7 throughout and rounding changes nothing. A search
+therefore starts again from its first schedule.
+
+Over fourteen days with 120 s, April went from 5.3% to 0.3%. March stayed at 7%. Its first schedule
+takes 31 to 42 s and a dispatch 20 to 40 s, so few stations have a turn and none helped. In three of
+nine runs the narrowed program was solved in time, which gave 5.2 to 5.3%.
+
+In 18 synthetic cases the tree search works and little changes. `small-forebay` over seven days
+gains most, 4.26% → 3.89%. `adjustable-gates` loses 0.02% of income over a day and 0.11 to
+0.19% over a week, in each of three repetitions.
+
+**Narrowing again.** `objective_bound` repeats the narrowing of the volumes with the final prices
+while the bound falls. With the plan kept, March went from 2.76% to 2.34% (60 s, same schedule).
+We had given this up when the schedule was poor.
+
+**What remains** with the plan kept lies for about half in the levels of Våmarvatn and
+Førsvatn. Confining these to 1 m around the schedule, which is no valid bound, takes March from
+2.76% to 1.34%. The relaxation itself allows them several metres late in the week,
+so better estimates of their ranges cannot help there.
+
+**A spill that verification missed.** A lake that starts half a metre above a spillway crest
+fell below it within minutes. The step and the half steps of the replay both evaluate the
+spillway at the mean level, which was below the crest, and saw no spill. The better search
+exploited this. The replay now also compares the spill along the step.
+
+### Planes between two lakes, removed
+
+Two additions tied an open tunnel between two lakes more closely to the levels: planes below the loss
+`Q (H_a − H_b)` in the flow and both levels, and planes above the flow in the volumes with the
+curve of each lake instead of lines around it. They took 1,060 lines (936e3b6 and
+2d1871f). Taking them out again, two alternating rounds:
+
+| | With both | Without the volume planes | With neither |
+| --- | ---: | ---: | ---: |
+| 15 March 2024, `check_gap` 60 s | 3.21%, 3.23% | 3.14%, 2.86% | 3.18%, 3.23% |
+| 15 April 2020, `check_gap` 60 s | 0.91%, 0.91% | 0.90%, 0.91% | 0.91%, 0.91% |
+| 1 September 2024, `check_gap` 60 s | 0.27%, 0.32% | 0.27%, 0.29% | 0.28%, 0.30% |
+| 15 March 2024, `objective_bound` 60 s | 2.59% | 2.69% | 2.72% |
+| The same with the plan kept | 1.88% | 1.98% | 2.01% |
+| `joined-lakes`, 7 days, `check_gap` 15 s | 0.007% after 2 s | 0.007% after 2 s | 0.104% |
+
+They looked better when the schedules were poor: +4% income in April, now nothing. They
+are worth another look if a tunnel between lakes dominates a case.
+
 ### Prices of inflow, removed
 
 A former version priced an extra cubic metre of inflow by reservoir and hour, from
@@ -532,13 +585,13 @@ Vinjevatn, Byrtevatn and Venemo.
 | Keep every processor busy with new plans near the latest linear program | Up to 11% less income in the April 2020 week and 5% or more in two days of March 2024. The processors also solve these programs, and more plans leave less time for each |
 | Remember the dispatched plans when the search starts again on finer steps | The best plan of a small watercourse in 11 instead of 10 of 14 runs, which is within the variation between runs |
 | Bound over time how far a tunnel can lift a lake above its supplier | The bound of the March 2024 week fell by 0.4%, those of four other cases by 0.07% at most. Most linear programs took up to twice as long |
-| Narrow the volumes again with the prices of the final linear program, as if the best income were known from the start | The bound of the March 2024 week fell by 0.4% at first. With the rows for running machines it gains 0.005, 0.04 and 0.16 points on the three dry weeks |
 | Search each day of a known schedule's bound on its own, joined by prices on the stored water | Synthetic weeks 2.67% → 1.97% (`small-forebay`) and 2.36% → 2.21% (`adjustable-gates`). Four weeks of Tokke–Vinje moved by 0.001 points at most, for several hundred lines of code |
 | For these days: 48-hour windows, 6 hours of overlap, stored water priced by energy, prices from a program near the schedule | No better, on `small-forebay` |
 | Draw the planes of turbine power again on the ranges of a node | One day of `small-forebay` 0.022% → 0.010% and of `adjustable-gates` 0.75% → 0.65%, nothing on the days of Tokke–Vinje |
-| Let SCIP find the rows for least flows itself | It does, but only if its presolver may replace columns by sums of others. The search forbids that to read the ranges of volumes |
 | Put a completion that was interrupted by a later program back in the queue | `small-forebay-distributed` earned 432,789 instead of 448,667 |
-| Limit the volumes of key lakes with linear programs of their own, `min ± V` with income at least that of the known schedule | On the March 2024 week Førsvatn's greatest volume fell from 0.38 to 0.29 of its range, but least volumes did not move. The bound after 100 seconds was 1,724,272 against 1,724,045 without, since 14 programs took 26 seconds. Stopping them after 15 iterations gave useless limits, as did an accuracy of 1e-2 without scaling the objective |
+| Seek the highest and lowest volume of Våmarvatn and Førsvatn by linear programs | With the plan kept, the bound of the March 2024 week fell from 2.76% to 2.57% with 84 programs of 2 to 3 s. Narrowing all lakes again gives 2.31% without any |
+| Complete a station's plan under the laws near a simulation, or improve it further | It returned the old plan, or took 10 to 15 s without gain. Dispatch corrects the flows of a rounded plan anyway |
+| Separate violated laws again within a station's turn | 0.5% less income in the March 2024 week and 0.1% less in April 2020, as each turn took longer |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
 One known weakness remains. A dispatch can end where every small change raises

@@ -493,18 +493,31 @@ fn release_history_reconstructs_arrival_jumps_inside_a_control_interval() {
 
 #[test]
 fn restart_keeps_a_forebay_at_its_closed_storage_limit() {
-    let mut c = case(RiverTransport::Fixed { delay: 0. });
-    let reservoir = &mut c.system.reservoirs[0];
-    reservoir.storage.max = 1000.;
-    reservoir.initial_storage = 100.;
-    set_inflow(&mut c, "Lake", vec![(900. + 5e-12) / 3600., 0.]);
-    let problem = Problem::new(&c).unwrap();
-    let schedule = problem.reconstruct(&controls(vec![0., 0.])).unwrap();
-    assert!(schedule.validation.feasible);
-    let next = problem.restart_case(&schedule, 1.).unwrap();
-    let suffix = reconstruct(&next, &controls(vec![0.]));
-    assert!(suffix.validation.feasible);
-    assert!((suffix.storage[0][0] - 1000.).abs() < 1e-10);
+    // A schedule may miss a limit by 1e-7 of the storage range, here 1e-4 m³.
+    for (excess, accepted) in [(5e-12, true), (5e-5, true), (2e-4, false)] {
+        for full in [true, false] {
+            let mut c = case(RiverTransport::Fixed { delay: 0. });
+            let reservoir = &mut c.system.reservoirs[0];
+            reservoir.storage = Bounds::new(0., 1000.);
+            reservoir.initial_storage = if full { 100. } else { 900. };
+            let (inflow, release) = if full {
+                ((900. + excess) / 3600., 0.)
+            } else {
+                (0., (900. + excess) / 3600.)
+            };
+            set_inflow(&mut c, "Lake", vec![inflow, 0.]);
+            let problem = Problem::new(&c).unwrap();
+            let schedule = problem.reconstruct(&controls(vec![release, 0.])).unwrap();
+            assert_eq!(schedule.validation.feasible, accepted);
+            let next = problem.restart_case(&schedule, 1.);
+            assert_eq!(next.is_ok(), accepted, "{excess} {full}");
+            let Ok(next) = next else { continue };
+            let limit = if full { 1000. } else { 0. };
+            assert!((next.system.reservoirs[0].initial_storage - limit).abs() < 1e-10);
+            let suffix = reconstruct(&next, &controls(vec![0.]));
+            assert!(suffix.validation.feasible);
+        }
+    }
 }
 
 #[test]
