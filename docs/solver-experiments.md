@@ -28,7 +28,7 @@ times it prints do not add up to `elapsed`.
 ## Current inputs
 
 Results with the inputs that the repository now generates, before the changes
-under “Closing the gap of single days” and “Why Tokke–Vinje kept a wide gap”. The gap is that of
+under “Closing the gap of single days”. The gap is that of
 `check_gap` with a target of 0.1%.
 
 | Case | Allowance (s) | Income | Gap | First schedule (s) | Elapsed (s) |
@@ -66,10 +66,7 @@ programs received the deadline and stopped between Newton steps. Income varies
 by up to 1.7% between repeated runs, because threads finish in a different order
 and another plan is found.
 
-### What the remaining gaps consisted of
-
-Measured before the changes under “Closing the gap of single days” and “Why Tokke–Vinje kept
-a wide gap”.
+### What the remaining gaps consist of
 
 `objective_bound` with the scope `ScheduleUnitCommitment` keeps the on/off plan of
 the best schedule. The gap that remains comes from the simplified physics of the
@@ -106,94 +103,74 @@ neighbouring node.
 
 Every plan near the optimum used to be dispatched long before the time limit, after which
 nothing lowered the bound: between 60 and 300 seconds the gaps of the 24-hour cases moved by
-0.003 percentage points at most. Three changes, added to those under “Why Tokke–Vinje kept a
-wide gap”:
+0.003 percentage points at most. Now the tree also divides the ranges of flows, heads and
+volumes and draws the rows around each law again on them (`local.rs`). The root narrows
+every range to what a better schedule can reach (`scip.rs`). Every solution of the linear
+program is rounded at once, and only the last is completed (`dispatcher.rs`).
 
-| Change | Where | What it is worth |
-| --- | --- | --- |
-| Divide the ranges of flows, heads and volumes, also below a complete plan, and draw the rows around each law again on them | `search.rs`, `local.rs` | One day of `small-forebay` 0.39% → 0.03% |
-| Narrow every range at the root to what a better schedule can reach | `scip.rs` | One day of `small-forebay` 0.30% → 0.03% |
-| Round every solution of the linear program at once, then let stations take turns, then complete and improve plans | `dispatcher.rs` | 5–12% more income in the dry weeks on two cores, less than 1% on four |
-
-`check_gap` without a known schedule, 60 seconds for a week of Tokke–Vinje, 30 for a
-synthetic week and 20 for a day. "Before" has only the changes for Tokke–Vinje. Four cores
-where stated, else both versions side by side on two cores each:
+`check_gap` with a target gap of 0.01% and without a known schedule, both versions side by
+side on two cores each: 60 seconds for a week of Tokke–Vinje, 30 for a synthetic week and 15
+to 20 for a day. "Before" already has the changes under “Why Tokke–Vinje kept a wide gap”.
 
 | Case | Income before | Income now | Gap before | Gap now |
 | --- | ---: | ---: | ---: | ---: |
-| 15 April 2020, 7 days, 4 cores | 95,023–95,029 | 95,024 | 0.91–0.92% | 0.92% |
-| 15 March 2024, 7 days, 4 cores | 1,662,634–1,670,790 | 1,676,018 | 3.3–4.5% | 3.1% |
-| 15 April 2021, 7 days, 4 cores | 1,698,279–1,699,926 | 1,702,903 | 1.2–1.3% | 0.98% |
-| 10 October 2022, 7 days, 4 cores | 30,089,711 | 30,090,614 | 0.24% | 0.26% |
-| 15 April 2020, 7 days | 84,745–89,503 | 95,021 | 7.1–12.8% | 0.92% |
-| 15 March 2024, 7 days | 1,593,015 | 1,674,602 | 10.4% | 3.2% |
-| 15 April 2021, 7 days | 1,595,524–1,595,755 | 1,702,606 | 7.9–8.0% | 1.1% |
-| 5 June 2023, 7 days | 33,281,863–33,336,856 | 33,346,798 | 0.07–0.23% | 0.04% |
-| `small-forebay`, 7 days | 435,544 | 435,540 | 3.9% | 2.9% |
-| `adjustable-gates`, 7 days | 599,010 | 598,756 | 2.4% | 2.4% |
-| `distributed`, 7 days | 492,795 | 493,696 | 1.1% | 0.72% |
-| `small-forebay-distributed`, 7 days | 450,082 | 450,263 | 6.0% | 5.2% |
+| 15 April 2020, 7 days | 84,745–89,503 | 95,025 | 7.1–12.8% | 0.91% |
+| 15 March 2024, 7 days | 1,593,015 | 1,675,301 | 10.4% | 3.1% |
+| 15 April 2021, 7 days | 1,595,524–1,595,755 | 1,702,805 | 7.9–8.0% | 1.0% |
+| `small-forebay`, 7 days | 435,544 | 435,551 | 3.9% | 2.9% |
+| `adjustable-gates`, 7 days | 599,010 | 598,835 | 2.4% | 2.4% |
+| `distributed`, 7 days | 492,795 | 493,704 | 1.1% | 0.72% |
 | `small-forebay`, 1 day | 100,493 | 100,493 | 0.40% | 0.02% |
-| `adjustable-gates`, 1 day | 85,922 | 85,922 | 0.83% | 0.63% |
-| `mixed-valley`, 1 day | 106,925 | 106,925 | 0.044% | 0.010% after 8 s |
-| 16 January 2023, 1 day | 427,696 | 427,422 | 0.97% | 1.11% |
-| 11 July 2022, 1 day | 3,102,432 | 3,102,018 | 0.25% | 0.27% |
-| 5 June 2023, 1 day | 3,798,546 | 3,797,842 | 0.14% | 0.11% |
+| `adjustable-gates`, 1 day | 85,922 | 85,922 | 0.83% | 0.74% |
+| `mixed-valley`, 1 day | 106,925 | 106,925 | 0.044% | 0.010% |
+| 16 January 2023, 1 day | 427,696 | 427,454 | 0.97% | 1.10% |
+| 11 July 2022, 1 day | 3,102,432 | 3,101,775 | 0.25% | 0.28% |
+| 5 June 2023, 1 day | 3,798,546 | 3,797,790 | 0.14% | 0.12% |
 
-Five single days of Tokke–Vinje earn 0.004–0.06% less than before, in one run each. On two
-cores one thread serves both the tree's plans and the stations. Whether that is the
-reason was not examined.
+On four cores the dry weeks earned less than 1% more than before. The days of
+Tokke–Vinje earn 0.02–0.06% less than before, in one run each, for a reason that was not
+examined.
+
+Without one part at a time, when laws were still ranked by multipliers (see “What did
+not help”), the gap after 15 seconds of a day or 30 of a week:
+
+| Left out | `small-forebay`, 1 day | `adjustable-gates`, 1 day | `mixed-valley`, 1 day | `small-forebay`, 7 days |
+| --- | ---: | ---: | ---: | ---: |
+| Nothing | 0.02% | 0.67% | 0.010% | 2.9% |
+| Narrowing at the root | 0.31% | 1.39% | 0.017% | |
+| Closer lines around levels | 0.28% | 0.67% | 0.010% | |
+| Closer rows for friction | 0.15% | 0.69% | 0.011% | |
+| Closer planes for flow times head | 0.15% | 0.73% | 0.029% | |
+| Planes for the least flow of a running unit (`product_running`) | 0.02% | 0.64% | 0.010% | 4.0% |
+
+The last row looked worthless on every day tried, including three of Tokke–Vinje. Test weeks
+as well before removing anything.
 
 What decided the design:
 
-- The error of a law times the multipliers of its rows chooses the range to
-  divide. The error alone chose badly.
-- A complete plan leaves the tree when the divided laws explain less than a
-  quarter of its gap. In twelve cases the share was 33% or more where division
-  helped and 15% or less where it did not.
-- No range is divided once all laws of a node together are worth less than a
-  thousandth of the requested gap, else a node just above the target divides
-  ranges until the time limit. Nor is a node divided whose bound is below that of a
-  plan that left the tree, since the result cannot fall below it. That used up the time
-  of SCIP's later stages in up to half of the runs of one small case. The same limit
-  for each law by itself left one day of October 2022 at 0.02%, as many small excesses add up.
-- On two cores a single thread improved its first plan for 28 seconds in April 2020
-  while closer programs waited, whose rounding takes 4 seconds. The first program
-  lacks most friction rows, so it promises gains that the dispatched plan does not have.
-  Each improvement is therefore dispatched, and kept only if it earns more.
+- A complete plan leaves the tree when the errors of the divided laws are worth less than
+  2.5 times its gap. Dividing further did not help such plans.
+- A node is not divided once all its errors together are worth less than a hundredth of the
+  requested gap, nor if its bound is below that of a plan that left the tree. Else such nodes
+  are divided until the time limit. The same limit for each law by itself is wrong, as many
+  small errors add up.
 
-What remains:
-
-- Over a week the tree reaches few nodes, and narrowing hardly shrinks a range.
-- `adjustable-gates` improves slowly (0.58% after 120 seconds), since dozens of laws
-  hold 2–3% of the gap each.
-- One day of October 2022 ends anywhere between 0.010% and 0.025%, so 0.02% is no
-  difference between versions there.
+What remains: over a week the tree reaches few nodes, and narrowing hardly shrinks a range.
+In `adjustable-gates` dozens of laws hold 2–3% of the gap each.
 
 **Checking for a bound that is too low.** A row that cuts off good schedules also
 closes a gap. To look for one, tell the bound that a known schedule earns 0.1% or 2%
 less than it does. The bound must stay above the true income on the steps of the
 case. Income on finer steps can exceed it without any error. Over 55 random cases of
-two to eight hours this found an older error. SCIP's linear programs just reach a
-tolerance of 1e-9, and with that tolerance for the coupled equations it cut off the known
-schedule or stopped with an error:
-
-| Tolerance for the coupled equations | Correct of 110 | Median gap |
-| --- | ---: | ---: |
-| 1e-9 (before) | 107 | 0.0051% |
-| 1e-8 | 108 | 0.0044% |
-| 1e-7 | 110 | 0.0025% |
-| 1e-6, SCIP's default (now) | 110 | 0.0016% |
-
+two to eight hours this found an older error: SCIP solved the coupled equations to 1e-9, which its
+linear programs just reach, and 3 of 110 runs cut off the known schedule or stopped with an
+error. With SCIP's default of 1e-6 all are correct, and the median gap falls from 0.005% to 0.002%.
 SCIP's bound for the coupled equations remains a floating-point result, not a proof.
 
-**Mistakes that no test noticed.** We broke rules of the tree on purpose, one at a time. All 502
-tests passed when a row of one node was added to the whole tree, or was declared to SCIP as
-valid there. The first no longer compiles: a row drawn on the ranges of a node is a
-`LocalCut`, which can only be added below that node. The second is a flag in one call to
-SCIP, which types cannot check. In 60 random cases with one or two lakes it made 52 of 120
-bounds too low, by up to 1.9%, so `the_tree_never_cuts_off_the_best_schedule` now searches twelve of these.
-The four price series tested before were too easy to show it.
+We also broke rules of the tree on purpose. No test noticed when a row of one node was
+declared to SCIP as valid everywhere, though it made 52 of 120 bounds of random cases with one
+or two lakes too low, by up to 1.9%. `the_tree_never_cuts_off_a_known_schedule` now searches
+twelve of these.
 
 ## Robustness
 
@@ -596,7 +573,8 @@ Vinjevatn, Byrtevatn and Venemo.
 | Search each day of a known schedule's bound on its own, joined by prices on the stored water | Synthetic weeks 2.67% → 1.97% (`small-forebay`) and 2.36% → 2.21% (`adjustable-gates`). Four weeks of Tokke–Vinje moved by 0.001 points at most, for several hundred lines of code |
 | For these days: 48-hour windows, 6 hours of overlap, stored water priced by energy, prices from a program near the schedule | No better, on `small-forebay` |
 | Draw the planes of turbine power again on the ranges of a node | One day of `small-forebay` 0.022% → 0.010% and of `adjustable-gates` 0.75% → 0.65%, nothing on the days of Tokke–Vinje |
-| Put a completion that was interrupted by a later program back in the queue | `small-forebay-distributed` earned 432,789 instead of 448,667 |
+| Improve a completed plan further by small moves of all its states in a linear program, each step dispatched | No gain once stations take turns, in the cases of “Closing the gap of single days” |
+| Rank laws by the multipliers of their rows instead of by the size of the error times the price of water | One day of `adjustable-gates` 0.75% → 0.66% in three runs each, nothing elsewhere, for 90 lines of code |
 | Seek the highest and lowest volume of Våmarvatn and Førsvatn by linear programs | With the plan kept, the bound of the March 2024 week fell from 2.76% to 2.57% with 84 programs of 2 to 3 s. Narrowing all lakes again gives 2.31% without any |
 | Complete a station's plan under the laws near a simulation, or improve it further | It returned the old plan, or took 10 to 15 s without gain. Dispatch corrects the flows of a rounded plan anyway |
 | Separate violated laws again within a station's turn | 0.5% less income in the March 2024 week and 0.1% less in April 2020, as each turn took longer |

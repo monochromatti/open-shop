@@ -1318,15 +1318,15 @@ program and proceed in one of four ways.
 + If its solution violates the friction or turbine laws, we add the tangent
   planes it violates and solve again. All these laws together may overstate
   income by a tenth of the requested gap, divided equally among them.
-+ If it overstates a law of @sec:energy, such as stored energy, a product of
-  flow and head, or turbine power, we divide the range of a volume, flow or
-  head in that law. On each part the linear bounds are closer. We take the law
-  whose error costs the linear program most, as the multipliers of its rows tell.
++ If it breaks a law of @sec:energy for stored energy, a product of flow and head,
+  or friction, and the error is worth more income than the remaining gap, we divide
+  the range of a volume, flow or head in the law whose error is worth most. On each
+  part the linear bounds are closer.
 + Otherwise we branch on a fractional decision. When none is left we
   submit the plan to nonlinear dispatch, and go on dividing below it while the
-  overstated laws explain at least a quarter of the remaining gap. A plan that
-  is left earlier keeps its bound in the reported gap. Nodes with a lower bound
-  are then no longer divided.
+  errors are worth at least 2.5 times the remaining gap. The linear program loses
+  only part of that income when they vanish. A plan that is left earlier keeps its
+  bound in the reported gap.
 
 Before solving the program we tighten the range of each variable from the
 rows that contain it, as in @belotti2010, and round the range of a decision
@@ -1414,26 +1414,6 @@ piecewise linear inflow, so storage within a step is a piecewise quadratic
 curve. Each piece lies between its smallest and largest Bernstein coefficients,
 and we limit these.
 
-Rounding ignores what a decision earns, so we then improve the plan. Let
-$x^circle.small$ be its on/off states and $V(x)$ the greatest income of the
-completion program with states $x$, a concave function. We solve
-
-$ max V(x) quad "with" quad abs(x_i - x_i^circle.small) <= Delta, quad
-  sum_i abs(x_i - x_i^circle.small) <= Delta n, $
-
-with $Delta = 0.3$, and complete a plan near
-$x^circle.small + (x - x^circle.small) \/ Delta$, which switches the states that
-used most of their room. A whole switch moves $1 \/ Delta$ times the water of
-a small move, so $n$ limits the number of switches. It is first the sum of the
-moves without this limit. Let $s = (V(x) - V(x^circle.small)) \/ Delta$ be the
-slope and let $m$ switches change income by $c$. The parabola through both has
-its top at $m s \/ (2 (s - c))$ switches. Repairs can switch more states than
-asked, $m > n$, so the next limit is $min(m, n) s \/ (2 (s - c))$. The change $c$ comes
-from dispatching both plans, since the program lacks some laws and can promise
-gains that no schedule has. We keep a plan that earns more. Otherwise the limit at least halves. We stop when a small move
-gains less than the accuracy of the programs, when less than one switch is left,
-or when no plan is found.
-
 The rows for tunnels, units and storage within steps are approximate or stricter
 than the physics. They guide the completion of a plan only and never enter the
 bound.
@@ -1470,17 +1450,16 @@ linear program cannot be solved.
 
 These plans supply an early schedule while the tree is being prepared. Rounding by
 tightening ranges alone takes the least time and usually gives most of the income.
-Improving a plan takes the most. The processors therefore round every
-solution before they complete one, and complete before they improve, the latest
-and thus closest solution first. In the tree, idle processors complete the solutions of its nodes in the same way. Many
+The processors therefore round every solution, the latest and thus closest first,
+and complete the last one rounded once nothing else waits. In the
+tree, idle processors do the same with the solutions of its nodes. Many
 of these solutions are near the same plan. Every plan dispatched so far is
 therefore excluded by the row below, so that each completion gives a new one.
 The rows near the simulated trajectory do not hold far from it. If they allow no
 new plan, we complete the solution without them.
 
 Where many units run at a fraction, rounding all of them at once gives a poor
-plan, and the improvement above asks for hundreds of switches together. A search
-that starts from a schedule therefore first improves one station at a time. A
+plan. A search that starts from a schedule therefore also improves one station at a time. A
 station holds the units of one plant, with equal units on equal pipes. We fix the
 on/off states of all other stations at those of the best schedule, solve the program,
 round the units left free and dispatch the plan. If the program earns no more than the
@@ -2851,11 +2830,6 @@ error of these laws therefore vanishes as ranges are divided. Laws that are
 bounded over the whole case only, such as the head during delayed arrivals, keep
 their error, so that not every gap closes.
 
-At the root we also find the least and greatest value of each volume, flow and
-junction head in the linear program with the added row "income at least that of
-the target". A schedule outside these ranges cannot improve the best one by more
-than the requested gap.
-
 === Power limits at the ends of a step
 
 The variable for power is a mean over the step, but its limit holds at every
@@ -3060,6 +3034,11 @@ more than $L$, and the larger of the two values bounds all schedules.
 The final solution on these ranges has better prices and a smaller $U$. When only
 the bound is wanted, we narrow the ranges with them again and repeat while $U$
 falls by more than a tenth of its distance to $L$.
+
+At the root of the search tree, linear programs then find the least and greatest value
+of each volume, flow and junction head in the relaxation with the added row "income is
+at least the best verified one plus the requested gap". A schedule outside these ranges
+cannot improve on the best one by more than that gap.
 
 === Commands from the search relaxation
 <sec:recovery>

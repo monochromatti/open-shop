@@ -30,7 +30,6 @@ fn solver_options(
     feasible: Option<f64>,
     max_relative_gap: f64,
     scale: f64,
-    tolerance: f64,
 ) -> ScipOptions {
     let options = ScipOptions::default()
         .time_limit(time_limit)
@@ -41,9 +40,6 @@ fn solver_options(
         // Presolving after a restart reports a dual bound below the optimum,
         // which the limit below would accept.
         .int_param("presolving/maxrestarts", 0)
-        // Its presolver counts on rows holding within this tolerance. The
-        // reachable volumes can be a narrow part of a column's unit.
-        .real_param("numerics/feastol", tolerance)
         .heuristics(oximo::ScipSetting::Off)
         .verbose(false);
     // SCIP's relative MIP gap uses its own primal solution. Here
@@ -206,13 +202,8 @@ impl PreparedProblem<'_> {
         }
         let mut solver = Scip::new();
         let mut solve = |tolerance: f64| -> Result<Option<UpperBound>, Error> {
-            let options = solver_options(
-                remaining(),
-                feasible,
-                max_relative_gap,
-                income.unit,
-                tolerance,
-            );
+            let options = solver_options(remaining(), feasible, max_relative_gap, income.unit)
+                .real_param("numerics/feastol", tolerance);
             let result = solver
                 .solve(&model, &options)
                 .map_err(|error| Error::Solver(error.to_string()))?;
@@ -393,7 +384,7 @@ impl Cuts<'_> {
             return Err(Error::TimeLimit);
         }
         std::thread::scope(|scope| {
-            let mut dispatcher = Dispatcher::start(
+            let dispatcher = Dispatcher::start(
                 scope,
                 dispatch,
                 laws,
@@ -413,13 +404,12 @@ impl Cuts<'_> {
                     dispatcher.renew(&start.program);
                 }
                 dispatcher.plan_near(start);
-                dispatcher.collect();
                 rounds += 1;
                 !(cold && rounds >= PRICED_CUT_ROUNDS && dispatcher.found())
             })?;
             let upper = match upper {
                 Some(bound) if cold && dispatcher.found() => {
-                    let value = dispatcher.best * self.income.unit;
+                    let value = dispatcher.best() * self.income.unit;
                     return Ok((bound.upper, Some((value, bound))));
                 }
                 upper => upper.map(|bound| bound.upper),

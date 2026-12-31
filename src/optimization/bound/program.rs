@@ -184,42 +184,6 @@ impl Program {
         self.accuracy = self.accuracy.min(accuracy);
     }
 
-    /// Relative accuracy of an optimum.
-    pub fn accuracy(&self) -> f64 {
-        self.accuracy
-    }
-
-    /// The optimum with every state within `reach` of a plan and, together,
-    /// at most `reach · switches` from it.
-    pub fn near(
-        &self,
-        states: &[VarId],
-        plan: &[f64],
-        reach: f64,
-        switches: Option<f64>,
-        deadline: Deadline,
-    ) -> Option<Vec<f64>> {
-        let mut near = self.clone();
-        near.rows.whole.fill(false);
-        // |x − 0| = x and |x − 1| = 1 − x
-        let (mut distance, mut on) = (vec![], 0.);
-        for state in states {
-            let j = state.index();
-            let now = plan[j].round();
-            near.lb[j] = near.lb[j].max(now - reach);
-            near.ub[j] = near.ub[j].min(now + reach);
-            distance.push((j, 1. - 2. * now));
-            on += now;
-        }
-        if let Some(switches) = switches {
-            near.rows.push(Row::below(distance, reach * switches - on));
-        }
-        if !near.propagate() {
-            return None;
-        }
-        near.optimum(deadline).map(|solution| solution.point)
-    }
-
     pub fn fixed(&self, column: VarId) -> bool {
         self.lb[column.index()] == self.ub[column.index()]
     }

@@ -7,10 +7,9 @@
 //!   passage     Q ≤ α H_s + β H_r + γ                        passages.rs
 //!   unit        P ≤ α x + a q + c · on                       surface.rs
 //!   plant       Σ P ≤ α Σ x + Σ a_g q_g + Σ c_g on_g + c₀    units share a head
-//!   storage     E ≤ chord of Ψ over the volumes of one part of the tree
 //! ```
 
-use super::local::{Friction, Product};
+use super::local::Law;
 use super::passages::PassageStep;
 use super::surface::{Plane, PowerSurface, Reach};
 use crate::hydraulics::physics::WATER_WEIGHT;
@@ -129,16 +128,13 @@ pub(super) struct EnergyRows {
     pub stations: Vec<Vec<usize>>,
     pub tunnels: Vec<TunnelStep>,
     pub passages: Vec<PassageStep>,
-    pub stores: Vec<Store>,
     pub hours: Vec<f64>,
     /// Highest price, currency per MWh.
     pub price: f64,
-    /// Price that ranks the laws of each step, currency per MWh.
-    pub prices: Vec<f64>,
     pub flow_scale: f64,
     pub energy_scale: f64,
-    pub products: Vec<Product>,
-    pub frictions: Vec<Friction>,
+    /// The laws that get closer rows in the tree.
+    pub laws: Vec<Law>,
 }
 
 impl EnergyRows {
@@ -534,8 +530,8 @@ impl EnergyRows {
             (step.loss, -1.),
         ];
         let upper = match step.chosen {
-            Some(chosen) => {
-                terms.push((chosen, -constant));
+            Some(w) => {
+                terms.push((w, -constant));
                 0.
             }
             None => constant,

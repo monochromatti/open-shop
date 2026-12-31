@@ -1,8 +1,8 @@
 //! What the tree needs from SCIP beyond the safe interface of oximo.
 
 use super::{
-    cuts::{Cut, EnergyRows},
-    local::{Division, Law, Region},
+    cuts::Cut,
+    local::{Law, Region},
 };
 use crate::Bounds;
 use crate::numerics::accuracy::PHYSICAL;
@@ -14,7 +14,7 @@ use oximo::{
     },
     solver::SolverError,
 };
-use std::{collections::HashMap, ffi::CStr, time::Instant};
+use std::time::Instant;
 
 fn call(status: ffi::SCIP_RETCODE) -> Result<(), SolverError> {
     if status == ffi::SCIP_Retcode_SCIP_OKAY {
@@ -28,8 +28,7 @@ fn call(status: ffi::SCIP_RETCODE) -> Result<(), SolverError> {
 /// solution of its linear program.
 pub(super) struct Node {
     native: native::Node,
-    pub point: Vec<f64>,
-    ranges: Vec<Bounds>,
+    pub region: Region,
 }
 
 /// A row that holds in the subtree of one node only. It can be added nowhere
@@ -37,7 +36,6 @@ pub(super) struct Node {
 pub(super) struct LocalCut {
     node: native::Node,
     row: Cut,
-    name: String,
 }
 
 impl Node {
@@ -50,19 +48,10 @@ impl Node {
             point.push(context.value(id).ok_or_else(left)?);
             ranges.push(Bounds::new(column.lb_local(), column.ub_local()));
         }
-        let native = context.native().focus_node();
         Ok(Self {
-            native,
-            point,
-            ranges,
+            native: context.native().focus_node(),
+            region: Region { point, ranges },
         })
-    }
-
-    pub fn region(&self) -> Region<'_> {
-        Region {
-            point: &self.point,
-            ranges: &self.ranges,
-        }
     }
 
     pub fn number(&self) -> usize {
@@ -74,25 +63,27 @@ impl Node {
     }
 
     /// Declare that a row was drawn on the ranges of this node.
-    pub fn confine(&self, row: Cut, name: String) -> LocalCut {
+    pub fn confine(&self, row: Cut) -> LocalCut {
         LocalCut {
             node: self.native.clone(),
             row,
-            name,
         }
     }
 
-    /// Divide the range of one column near the solution. A volume gets a closer
-    /// chord on each side.
+    /// Divide the range of one column near the solution. If it is a volume, the
+    /// energy stored in it gets a closer chord on each side.
     pub fn divide(
         &self,
         context: &mut ScipContext<'_>,
-        energy: &EnergyRows,
-        Division { column: id, range }: Division,
+        laws: &[Law],
+        id: VarId,
     ) -> Result<(), SolverError> {
+        let Region { point, ranges } = &self.region;
+        let range = ranges[id.index()];
         let margin = 0.2 * (range.max - range.min);
-        let at = self.point[id.index()].clamp(range.min + margin, range.max - margin);
+        let at = point[id.index()].clamp(range.min + margin, range.max - margin);
         let native_column = column(context, id)?;
+        let stored = |law: &&Law| matches!(law, Law::Store(store) if store.volume == id);
         for part in [Bounds::new(range.min, at), Bounds::new(at, range.max)] {
             let native = context.native_mut();
             let child = native.create_child();
@@ -100,12 +91,13 @@ impl Node {
             native.set_ub_node(&child, &native_column, part.max);
             let mut child = Self {
                 native: child,
-                point: self.point.clone(),
-                ranges: self.ranges.clone(),
+                region: self.region.clone(),
             };
-            child.ranges[id.index()] = part;
-            for chord in energy.chords(id, &child) {
-                chord.add(context)?;
+            child.region.ranges[id.index()] = part;
+            for law in laws.iter().filter(stored) {
+                if let Some(chord) = law.closer(&child) {
+                    chord.add(context)?;
+                }
             }
         }
         Ok(())
@@ -149,7 +141,6 @@ impl LocalCut {
     /// draws conclusions from it for the whole tree; the safe wrappers have no
     /// such declaration.
     pub fn add(self, context: &ScipContext<'_>) -> Result<(), SolverError> {
-        let name = std::ffi::CString::new(self.name).expect("a name without zeros");
         let mut columns = Vec::with_capacity(self.row.terms.len());
         let mut values = Vec::with_capacity(self.row.terms.len());
         for &(v, a) in &self.row.terms {
@@ -168,7 +159,7 @@ impl LocalCut {
             call(ffi::SCIPcreateConsLinear(
                 scip,
                 &raw mut row,
-                name.as_ptr(),
+                c"local".as_ptr(),
                 count,
                 columns.as_mut_ptr(),
                 values.as_mut_ptr(),
@@ -196,32 +187,6 @@ impl LocalCut {
     }
 }
 
-/// Income, in units of the objective, that one unit of each law withholds in the
-/// linear program of the node: the multipliers of the rows around it.
-pub(super) fn multipliers(context: &ScipContext<'_>) -> HashMap<Law, f64> {
-    let mut sums = HashMap::new();
-    let scip = context.native().scip_ptr();
-    // SAFETY: `scip` is at a node with a solved linear program, whose rows and
-    // names it owns for the duration of this call. A program without rows may
-    // have no array.
-    unsafe {
-        let count = usize::try_from(ffi::SCIPgetNLPRows(scip)).unwrap_or(0);
-        let rows = ffi::SCIPgetLPRows(scip);
-        for i in 0..count {
-            let row = *rows.add(i);
-            let price = ffi::SCIProwGetDualsol(row).abs();
-            if price == 0. || price >= ffi::SCIP_INVALID {
-                continue;
-            }
-            let name = CStr::from_ptr(ffi::SCIProwGetName(row)).to_str();
-            if let Some(law) = name.ok().and_then(Law::of_row) {
-                *sums.entry(law).or_default() += price;
-            }
-        }
-    }
-    sums
-}
-
 /// Tell SCIP the bound at which a node may be dropped, so that its reduced
 /// costs narrow the ranges of what remains.
 pub(super) fn set_cutoff(context: &ScipContext<'_>, target: f64) -> Result<(), SolverError> {
@@ -236,38 +201,30 @@ pub(super) fn set_cutoff(context: &ScipContext<'_>, target: f64) -> Result<(), S
     Ok(())
 }
 
-/// A column with the range it had and the one that the linear program leaves.
-struct Narrowed {
-    column: *mut ffi::SCIP_VAR,
-    old: Bounds,
-    new: Bounds,
-}
+/// Mean share by which ranges must shrink for another round.
+const LEAST_SHRINK: f64 = 0.02;
 
-impl Narrowed {
-    /// Share by which the range shrinks.
-    fn share(&self) -> f64 {
-        1. - (self.new.max - self.new.min) / (self.old.max - self.old.min)
-    }
+pub(super) enum Narrowed {
+    /// No point is left.
+    Empty,
+    /// Another round may narrow the ranges further.
+    Shrunk,
+    Settled,
 }
 
 /// Narrow the range of each column to its least and greatest value in the
-/// linear program of the node. Returns the mean share by which they shrink,
-/// or `None` if no point is left. Stops early if a sample from the whole case
-/// shrinks by less than `least` on average.
+/// linear program of the node. Stops early if a sample from the whole case
+/// hardly shrinks.
 pub(super) fn narrow(
     context: &ScipContext<'_>,
     columns: &[VarId],
-    least: f64,
     end: Instant,
-) -> Result<Option<f64>, SolverError> {
+) -> Result<Narrowed, SolverError> {
     let scip = context.native().scip_ptr();
     let sample = (columns.len() / 16).max(8);
     let stride = columns.len().div_ceil(sample).max(1);
     let spread = (0..stride).flat_map(|first| columns.iter().skip(first).step_by(stride));
-    let mut found: Vec<Narrowed> = Vec::new();
-    let mean = |found: &[Narrowed]| {
-        found.iter().map(Narrowed::share).sum::<f64>() / found.len().max(1) as f64
-    };
+    let (mut found, mut shrunk) = (Vec::new(), 0.);
     // SAFETY: `scip` is at a node with a solved linear program and owns every
     // column. Probing is ended before anything else is changed.
     unsafe {
@@ -282,7 +239,7 @@ pub(super) fn narrow(
         }
     }
     for &v in spread {
-        if Instant::now() >= end || found.len() == sample && mean(&found) < least {
+        if Instant::now() >= end || found.len() == sample && shrunk < LEAST_SHRINK * sample as f64 {
             break;
         }
         let column = column(context, v)?;
@@ -292,34 +249,39 @@ pub(super) fn narrow(
             // SAFETY: as above, and `column` belongs to `scip`.
             let new = unsafe { extremes(scip, column, old)? };
             if new.min <= new.max {
-                found.push(Narrowed { column, old, new });
+                shrunk += 1. - (new.max - new.min) / (old.max - old.min);
+                found.push((column, new));
             }
         }
     }
     // SAFETY: as above. The range of a column may change once probing has ended.
     unsafe {
         call(ffi::SCIPendProbing(scip))?;
-        for Narrowed { column, new, .. } in &found {
+        for &(column, new) in &found {
             let (mut empty, mut tightened) = (0, 0);
             let (empty, tightened) = (&raw mut empty, &raw mut tightened);
             call(ffi::SCIPtightenVarLb(
-                scip, *column, new.min, 1, empty, tightened,
+                scip, column, new.min, 1, empty, tightened,
             ))?;
             if *empty == 0 {
                 call(ffi::SCIPtightenVarUb(
-                    scip, *column, new.max, 1, empty, tightened,
+                    scip, column, new.max, 1, empty, tightened,
                 ))?;
             }
             if *empty != 0 {
-                return Ok(None);
+                return Ok(Narrowed::Empty);
             }
         }
     }
-    Ok(Some(mean(&found)))
+    Ok(if shrunk > LEAST_SHRINK * found.len() as f64 {
+        Narrowed::Shrunk
+    } else {
+        Narrowed::Settled
+    })
 }
 
 /// Least and greatest value of a column in the linear program of a probing node
-/// without an objective, padded by more than the error of that program.
+/// without an objective, padded by more than the tolerance of its rows.
 ///
 /// # Safety
 /// `scip` must be probing and own `column`.

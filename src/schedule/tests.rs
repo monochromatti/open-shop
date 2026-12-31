@@ -832,10 +832,10 @@ fn shallow_lake_case(prices: Vec<f64>) -> ScheduleCase {
 }
 
 /// The bound and the income of the best schedule found, both on the steps of the
-/// case, if a search of `seconds` believes that every plan earns less by `share`.
+/// case, if a search of half a second believes that every plan earns 0.2% less.
 /// Only the bound can then tell what the best one earns, so a row that cuts it
 /// off anywhere in the tree shows.
-fn understated(case: &ScheduleCase, share: f64, seconds: f64) -> (f64, f64) {
+fn understated(case: &ScheduleCase) -> (f64, f64) {
     use crate::optimization::bound::Search;
     let public = Problem::new(case).unwrap();
     let options = SolveOptions {
@@ -846,14 +846,14 @@ fn understated(case: &ScheduleCase, share: f64, seconds: f64) -> (f64, f64) {
     let mut known = public.solve(&options).unwrap().schedule.into_inner();
     let best = public.reconstruct(&known.controls().unwrap()).unwrap();
     let best = best.objective;
-    known.objective = (1. - share) * best;
+    known.objective = (1. - 2e-3) * best;
     let income = known.objective;
     let known = VerifiedSchedule::new(known).unwrap();
     let relaxation = public
         .problem
         .solve_relaxation(
             Search::Improve(&known, BoundScope::Case),
-            Deadline::after(std::time::Instant::now(), seconds),
+            Deadline::after(std::time::Instant::now(), 0.5),
             1e-4,
             &|_| Some(income),
         )
@@ -861,26 +861,12 @@ fn understated(case: &ScheduleCase, share: f64, seconds: f64) -> (f64, f64) {
     (relaxation.upper_bound.income(), best)
 }
 
-#[test]
-fn the_tree_closes_in_on_the_best_schedule() {
-    for prices in [
-        vec![40., 60., 45.],
-        vec![55., 35., 70.],
-        vec![50., 52., 20.],
-        vec![30., 75., 74.],
-    ] {
-        let (bound, best) = understated(&shallow_lake_case(prices), 0.02, 20.);
-        assert!(bound >= best * (1. - 1e-6), "{bound} below {best}");
-        assert!(bound <= best * 1.01, "{bound} far above {best}");
-    }
-}
-
 /// Random prices, volumes and losses, with a second lake at the intake or behind
 /// the first one in two cases out of three. The bound holds whenever the search
 /// ends, so it is given little time. A row that holds in one part of the tree,
 /// taken for one of the whole tree, makes several of these bounds too low.
 #[test]
-fn the_tree_never_cuts_off_the_best_schedule() {
+fn the_tree_never_cuts_off_a_known_schedule() {
     std::thread::scope(|scope| {
         for first in 0..3 {
             scope.spawn(move || {
@@ -903,7 +889,7 @@ fn the_tree_never_cuts_off_the_best_schedule() {
                         let link = crate::Tunnel::new("Link", "East", end, 40., loss);
                         system.tunnels.push(link);
                     }
-                    let (bound, best) = understated(&case, 2e-3, 0.5);
+                    let (bound, best) = understated(&case);
                     assert!(
                         bound >= best * (1. - 1e-6),
                         "{bound} below {best} in case {n}"

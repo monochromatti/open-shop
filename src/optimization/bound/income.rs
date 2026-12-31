@@ -46,18 +46,14 @@ impl Objective {
     /// The bound on the case that follows from one on the objective, or `None`
     /// if that is not finite.
     pub fn bound(&self, value: f64) -> Option<UpperBound> {
-        self.of(value * self.unit)
+        let income = value * self.unit;
+        let case = self.exceeds.map_or(income, |v| income.max(v));
+        income.is_finite().then_some(UpperBound(case))
     }
 
     /// The same for the dual bound of a solver, raised by the error of replay.
     pub fn dual_bound(&self, value: f64) -> Option<UpperBound> {
-        let income = value * self.unit;
-        self.of(income + margin(income))
-    }
-
-    fn of(&self, income: f64) -> Option<UpperBound> {
-        let case = self.exceeds.map_or(income, |v| income.max(v));
-        income.is_finite().then_some(UpperBound(case))
+        self.bound(value + margin(value * self.unit) / self.unit)
     }
 }
 

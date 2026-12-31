@@ -11,17 +11,19 @@
 //!                 stop if (U − v) / max(1, |v|) meets the target
 //!                 the prices also limit the volumes that a better schedule
 //!                 can reach, and the relaxation is built again on these
+//!                 (dual.rs)
 //! 3. plan search  the relaxation with energy conserved through the pressure
 //!                 network (energy.rs), gate positions (gates.rs) and planes
 //!                 around the discharge of passages (passages.rs); branch
 //!                 on decisions, volumes, flows and heads         (search.rs),
 //!                 with closer rows on each part of the tree      (local.rs),
 //!                 and value each complete plan by nonlinear dispatch;
-//!                 from a schedule, stations first improve it in turns;
-//!                 completion.rs finds and improves plans near the relaxation,
+//!                 other threads round and complete the solutions of the
+//!                 relaxation and improve the best schedule station by
+//!                 station                                       (dispatcher.rs);
+//!                 completion.rs finds plans near the relaxation,
 //!                 with the tunnel laws near a simulation        (linearized.rs)
-//!                 and what contradictions teach                 (decisions.rs),
-//!                 in the order of their value                   (dispatcher.rs)
+//!                 and what contradictions teach                 (decisions.rs)
 //! 4. bound only   without dispatch, add pressure envelopes and the coupled
 //!                 hydraulics (hydraulics.rs) and let SCIP branch spatially
 //!                 on the resulting MINLP
