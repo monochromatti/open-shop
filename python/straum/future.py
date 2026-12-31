@@ -11,6 +11,8 @@ future = op.value_future(outlook, case_of, {pond.storage: [0, 2e5, 4e5, 6e5, 8e5
 today.expect({valley.future_income: future.value}).solve()
 ```
 
+Today's case must not state a `water_value` for the pond too.
+
 Today is planned in detail for its known prices and inflows. Each later day can have several
 states. Its plan may wait until its state is known, and knows no more about the days after it
 than the probabilities of their states.
@@ -20,24 +22,40 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import asdict, dataclass
-from itertools import product
+from datetime import datetime
+from itertools import pairwise, product
 from typing import Self
 
 from . import _native
 from ._clock import Duration, Time, seconds
 from ._errors import InputError, about
 from .case import Accuracy, Case
-from .expected import Column, number
-from .quantities import LeastValue, Storage, Transits, Volumes, from_native
+from .expected import Column, number, points
+from .quantities import LeastValue, Storage, Transit, Transits, Volumes, from_native
 
 
 def _course(values: Column) -> tuple[float, ...]:
+    if isinstance(values, (str, Mapping, Set)) or not isinstance(values, Iterable):
+        raise InputError("a course is a list or column with a value for each interval of the day")
+    labels = [t for t, _ in points(values) or ()]
+    if labels != sorted(labels, key=_order):
+        raise InputError("the times of a course are not in order")
     found = tuple(number(v) for v in values)
     if not found or not all(map(math.isfinite, found)):
         raise InputError("a course over a day has a finite value for each interval")
     return found
+
+
+def _order(time: Time) -> float:
+    return time.timestamp() if isinstance(time, datetime) else time
+
+
+def _same_length(courses: Iterable[tuple[float, ...]]) -> None:
+    lengths = sorted({len(course) for course in courses})
+    if len(lengths) != 1:
+        raise InputError(f"a forecast needs courses of one length, not {lengths or 'none'}")
 
 
 class Percentiles:
@@ -53,8 +71,25 @@ class Percentiles:
     """
 
     def __init__(self, courses: Mapping[float, Column] | Mapping[int, Column]) -> None:
-        given = sorted((float(level), _course(values)) for level, values in courses.items())
+        given = sorted((number(level), _course(values)) for level, values in courses.items())
         self.courses: Mapping[float, tuple[float, ...]] = dict(given)
+        """By percentile."""
+        if len(given) < 2 or not all(0 < level < 100 for level, _ in given):
+            raise InputError("give at least two percentiles between 0 and 100")
+        if given[-1][0] <= 1:
+            raise InputError("percentiles go from 0 to 100, such as 10, 50 and 90")
+        _same_length(self.courses.values())
+        for (a, low), (b, high) in pairwise(given):
+            for k, (x, y) in enumerate(zip(low, high, strict=True)):
+                if x > y:
+                    raise InputError(
+                        f"in interval {k}, percentile {a:g} is {x:g}, above percentile {b:g} "
+                        f"with {y:g}; sort the values of each interval"
+                    )
+
+    def __repr__(self) -> str:
+        levels = ", ".join(f"{level:g}" for level in self.courses)
+        return f"Percentiles({levels}; {len(next(iter(self.courses.values())))} intervals)"
 
     def _json(self) -> dict[str, object]:
         levels = [level / 100 for level in self.courses]
@@ -69,6 +104,10 @@ class Ensemble:
 
     def __init__(self, members: Iterable[Column]) -> None:
         self.members = tuple(_course(member) for member in members)
+        _same_length(self.members)
+
+    def __repr__(self) -> str:
+        return f"Ensemble({len(self.members)} members; {len(self.members[0])} intervals)"
 
     def _json(self) -> dict[str, object]:
         return {"kind": "ensemble", "members": self.members}
@@ -90,11 +129,13 @@ class Reliability:
     several times `standard_error`, consider adding it to the forecasts. Errors in the
     mean cost more than errors in the probabilities."""
     standard_error: float
-    """Uncertainty of `error`, as if the mornings were independent. Mornings that forecast
-    the same days are not, and then it is larger."""
+    """Uncertainty of `error`. The forecasts of successive mornings for a day several days
+    ahead share most of their surprises, which is counted if the archive is in order."""
     spread: float
-    """Standard deviation of the scores: 1 if the forecasts are as wide as they should be,
-    more if they are too narrow, and less if they are too wide."""
+    """Standard deviation of the scores. It is near 1 if the mean over the day varies as
+    much as forecast, larger if it varies more, up to about 2.3, and smaller if it varies
+    less. Percentiles of single hours are taken to be reached together. If the hours vary
+    separately, their mean varies less, and `spread` is below 1 although each hour is right."""
 
 
 class Persistence:
@@ -120,14 +161,21 @@ class Persistence:
         self.reliability = reliability or {}
         """By quantity and day ahead, if there is an archive."""
         self._repeats = False
+        self._kinds: Mapping[str, type] = {}
+        """The kind of forecast in the archive."""
+
+    def __repr__(self) -> str:
+        source = "assumed" if self._repeats else f"{len(self.same_day)} days ahead"
+        return f"Persistence({', '.join(self.names)}; {source})"
 
     @classmethod
     def from_archive(cls, archive: Iterable[Morning]) -> Self:
         """Learn from past forecasts and what came.
 
-        Each morning has the forecasts for the same number of days ahead. All days of one
-        quantity need the same kind of forecast as you will use, because the scores depend
-        on it. A few hundred mornings give correlations within about 0.05.
+        Each morning has the forecasts for the same number of days ahead, and the mornings
+        are in order. All days of one quantity need the same kind of forecast as you will
+        use, because the scores depend on it. A few hundred mornings give correlations
+        within about 0.05 to 0.1.
         """
         mornings = [*archive]
         if not mornings:
@@ -135,6 +183,7 @@ class Persistence:
         names = tuple(mornings[0])
         scores: _native.Matrices = []
         errors: dict[str, list[list[float]]] = {name: [] for name in names}
+        kinds: dict[str, type] = {}
         for k, morning in enumerate(mornings):
             with about(f"morning {k} of the archive"):
                 if set(morning) != set(names):
@@ -143,25 +192,32 @@ class Persistence:
                 for name in names:
                     column = []
                     row = []
-                    for forecast, outcome in morning[name]:
-                        course = _course(outcome)
-                        score, mean = _native.score(json.dumps(forecast._json()), [*course])
+                    for day, (forecast, outcome) in enumerate(morning[name]):
+                        with about(f"{name}, day {day}"):
+                            if kinds.setdefault(name, type(forecast)) is not type(forecast):
+                                raise InputError("the archive mixes percentiles and ensembles")
+                            course = _course(outcome)
+                            score, mean = _native.score(json.dumps(forecast._json()), [*course])
                         column.append(score)
                         row.append(math.fsum(course) / len(course) - mean)
                     columns.append(column)
                     errors[name].append(row)
                 if len({len(column) for column in columns}) != 1:
                     raise InputError("the quantities have different numbers of days")
+                if scores and len(columns[0]) != len(scores[0]):
+                    raise InputError("it has another number of days ahead than the first")
                 scores.append([[*day] for day in zip(*columns, strict=True)])
         same_day, next_day = _native.persistence(scores)
         reliability = {
             name: tuple(
-                _reliability([row[d] for row in errors[name]], [m[d][q] for m in scores])
+                _reliability([row[d] for row in errors[name]], [m[d][q] for m in scores], d)
                 for d in range(len(same_day))
             )
             for q, name in enumerate(names)
         }
-        return cls(names, same_day, next_day, reliability)
+        found = cls(names, same_day, next_day, reliability)
+        found._kinds = kinds
+        return found
 
     @classmethod
     def constant(
@@ -184,9 +240,11 @@ class Persistence:
         for pair in together:
             if len(set(pair)) != 2 or not set(pair) <= set(names):
                 raise InputError(f"same_day: {pair} are not two of {', '.join(names)}")
+            if pair[::-1] in together:
+                raise InputError(f"same_day: {pair} is given twice, in both orders")
 
         def correlation(a: str, b: str) -> float:
-            return 1.0 if a == b else float(together.get((a, b)) or together.get((b, a)) or 0.0)
+            return 1.0 if a == b else together.get((a, b), 0.0) + together.get((b, a), 0.0)
 
         same = [[correlation(a, b) for b in names] for a in names]
         step = [[next_day[a] * c for c in row] for a, row in zip(names, same, strict=True)]
@@ -208,7 +266,8 @@ class Persistence:
         return sorted_as(self.same_day, days), sorted_as(self.next_day, days - 1)
 
 
-def _reliability(errors: Sequence[float], scores: Sequence[float]) -> Reliability:
+def _reliability(errors: Sequence[float], scores: Sequence[float], day: int) -> Reliability:
+    """Mornings up to `day` apart have forecasts that share some of the days to come."""
     count = len(errors)
 
     def moments(values: Sequence[float]) -> tuple[float, float]:
@@ -216,7 +275,12 @@ def _reliability(errors: Sequence[float], scores: Sequence[float]) -> Reliabilit
         return mean, math.sqrt(math.fsum((v - mean) ** 2 for v in values) / (count - 1))
 
     error, deviation = moments(errors)
-    return Reliability(error, deviation / math.sqrt(count), moments(scores)[1])
+    off = [e - error for e in errors]
+    shared = 2 * math.fsum(
+        a * b for lag in range(1, day + 1) for a, b in zip(off, off[lag:], strict=False)
+    )
+    variance = max(deviation**2, deviation**2 + shared / count)
+    return Reliability(error, math.sqrt(variance / count), moments(scores)[1])
 
 
 class Outlook:
@@ -249,6 +313,19 @@ class Outlook:
         (self.days,) = lengths
         if set(bands) != set(self.names):
             raise InputError(f"bands: expected {', '.join(self.names)}")
+        for name, edges in bands.items():
+            inside = [0.0, *edges[1:-1], 100.0]
+            if [*edges] != inside or any(a >= b for a, b in pairwise(inside)):
+                raise InputError(f"bands of {name}: give rising percentages from 0 to 100")
+        for name, days in forecasts.items():
+            for day, forecast in enumerate(days):
+                known = persistence._kinds.get(name, type(forecast))
+                if not isinstance(forecast, (Percentiles, Ensemble)) or type(forecast) is not known:
+                    raise InputError(
+                        f"{name}, day {day}: expected {known.__name__}, as in the archive"
+                        if name in persistence._kinds
+                        else f"{name}, day {day}: expected Percentiles or an Ensemble"
+                    )
         by_day = [[forecasts[name][day]._json() for name in self.names] for day in range(self.days)]
         self._native = _native.Outlook(
             json.dumps(by_day),
@@ -268,8 +345,13 @@ class Outlook:
             raise InputError(f"there are {self.days} days with {self.states} states")
         return dict(zip(self.names, self._native.courses(day, state), strict=True))
 
+    def __repr__(self) -> str:
+        return f"Outlook({', '.join(self.names)}; {self.days} days, {self.states} states)"
+
     def probabilities(self, day: int) -> list[float]:
         """Probability of each state on a day, seen from today."""
+        if not 0 <= day < self.days:
+            raise InputError(f"there are {self.days} days")
         found = self.initial
         for step in self.transitions[:day]:
             found = [
@@ -302,7 +384,7 @@ class FutureValue:
 def value_future[T: Time](
     outlook: Outlook,
     case: Callable[[int, Mapping[str, list[float]]], Case[T]],
-    volumes: Mapping[Storage, Sequence[float]],
+    volumes: Mapping[Storage, Column],
     *,
     transit: Transits | None = None,
     time_limit: Duration = "60s",
@@ -340,12 +422,12 @@ def value_future[T: Time](
     Args:
         case: Gives the case of a day, counted from 0, for the values of a state. Each says
             what water is worth after the last day. On earlier days, the computed value
-            takes its place for the sampled reservoirs. Their observed level is
-            replaced by the samples.
+            takes its place for the sampled reservoirs. Their level need not be observed,
+            since the samples replace it.
         volumes: Volumes to sample of each reservoir, m³. They should span what can be
             reached, and every combination needs a feasible schedule.
         transit: `{river.storage: pond.storage}` counts water on its way with the reservoir
-            that it will reach. Otherwise it keeps the water value of its river.
+            that it will reach. Otherwise it keeps the water value of its river, 0 if unstated.
         time_limit: For each schedule.
         gap: As in `Case.solve`, but a schedule outside it is no error. See `largest_gap`.
         absolute_gap: Prefer this one, small beside the differences between samples.
@@ -354,22 +436,33 @@ def value_future[T: Time](
     Raises:
         InputError: A case or the samples are invalid.
         InfeasibleError: A day has no schedule in some state from some volume, which the
-            message names. Allow spill, price a limit, or change the volumes.
+            message names. Allow spill, price a limit, or change the volumes. Unlike in
+            `Case.solve`, `nearest` is None: solve that day alone to see what it breaks.
         NoSolutionError: The same, without a proof that there is none.
     """
     if not volumes:
         raise InputError("volumes: sample at least one reservoir")
     storages = tuple(volumes)
-    samples = [*product(*(sorted({float(v) for v in volumes[s]}) for s in storages))]
+    if not all(isinstance(s, Storage) for s in storages):
+        raise InputError("volumes: sample storages, such as {pond.storage: [0, 5e5, 1e6]}")
+    for river, lake in (transit or {}).items():
+        if not isinstance(river, Transit) or not isinstance(lake, Storage):
+            raise InputError("transit: write {river.storage: pond.storage}")
+    samples = [*product(*(sorted({number(v) for v in volumes[s]}) for s in storages))]
     towards = {
         river._part.name: lake._subject.parts[0].name for river, lake in (transit or {}).items()
     }
+    # A valid level is needed to state a case, and each sample takes its place.
+    middle = dict(zip(storages, samples[len(samples) // 2], strict=True)) if samples else {}
     cases = []
     for day in range(outlook.days):
         row = []
         for state in range(outlook.states):
             with about(f"day {day} in state {state}"):
-                row.append(json.dumps(case(day, outlook.values(day, state))._for_core()[0]))
+                known = case(day, outlook.values(day, state))
+                if not isinstance(known, Case):
+                    raise InputError("the function must return a case")
+                row.append(json.dumps(known.observe(middle)._for_core()[0]))
         cases.append(row)
     tonight, later, incomes, largest_gap, unknown_gaps = _native.value_future(
         cases,

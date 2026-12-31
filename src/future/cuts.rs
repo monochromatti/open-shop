@@ -61,7 +61,9 @@ pub fn cuts_from_incomes(
     }
     let samples = Samples::new(volumes, incomes)
         .ok_or_else(|| invalid("expected at least two volumes of each reservoir, not in a line"))?;
-    let planes = samples.sides().ok_or_else(|| invalid("too many cuts"))?;
+    let planes = samples
+        .sides()
+        .ok_or_else(|| invalid("too many samples to find the cuts; use fewer volumes"))?;
     let heights: Vec<Vec<f64>> = (planes.iter())
         .map(|p| samples.points.iter().map(|x| p.dot(x)).collect())
         .collect();
@@ -101,6 +103,16 @@ pub fn cuts_from_incomes(
     Ok(SampledIncome { cuts, excess })
 }
 
+/// A number between 0 and 1 without any pattern over successive `n`, by the splitmix64
+/// generator. A regular sequence would be linear along the rows of a grid, and leave the
+/// samples of a plane in a plane.
+fn scattered(n: usize) -> f64 {
+    let mut x = (n as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) as f64 / u64::MAX as f64
+}
+
 /// Samples with volumes and incomes between 0 and 1. A point is `(1, V_1, …, V_R)`, and a
 /// plane its coefficients.
 struct Samples {
@@ -133,9 +145,8 @@ impl Samples {
         let (least, most) = range(&mut incomes.iter().copied());
         let unit = if most > least { most - least } else { 1. };
         let incomes: Vec<_> = incomes.iter().map(|w| (w - least) / unit).collect();
-        // Multiples of the golden ratio modulo 1 are far from any common plane.
         let separated = (incomes.iter().enumerate())
-            .map(|(n, w)| w + SEPARATION * ((n + 1) as f64 * 0.618_033_988_749_894_9).fract())
+            .map(|(n, w)| w + SEPARATION * scattered(n))
             .collect();
         let points: Vec<_> = volumes.iter().map(point).collect();
         Some(Self {
@@ -326,6 +337,24 @@ mod tests {
         let incomes: Vec<_> = points.iter().map(|p| 2. * p[0] - p[1]).collect();
         let found = cuts_from_incomes(&names, &points, &incomes).unwrap();
         assert_eq!(found.cuts.len(), 1);
+    }
+
+    #[test]
+    fn flat_parts_of_large_grids_are_few_cuts() {
+        for (size, levels) in [(3, 7), (4, 4)] {
+            let names: Vec<_> = (0..size).map(|r| format!("Lake {r}")).collect();
+            let volume = |n: usize, r: u32| {
+                (n / usize::pow(levels, r) % levels) as f64 * 1e6 / (levels - 1) as f64
+            };
+            let points: Vec<Vec<f64>> = (0..levels.pow(size))
+                .map(|n| (0..size).map(|r| volume(n, r)).collect())
+                .collect();
+            let incomes: Vec<_> = (points.iter())
+                .map(|p| 0.1 * p.iter().sum::<f64>().min(2e6))
+                .collect();
+            let found = cuts_from_incomes(&names, &points, &incomes).unwrap();
+            assert_eq!(found.cuts.len(), 2);
+        }
     }
 
     #[test]

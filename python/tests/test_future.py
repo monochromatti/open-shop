@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from itertools import product
 from statistics import NormalDist
+from typing import Any
 
 import pytest
 
@@ -155,7 +156,7 @@ def test_days_beyond_the_archive_and_other_mistakes_are_refused() -> None:
         op.Outlook({"price": [forecast] * 2}, one_day, bands=WHOLE)
     with pytest.raises(op.InputError, match="bands: expected price"):
         op.Outlook({"price": [forecast]}, one_day, bands={})
-    with pytest.raises(op.InputError, match="from 0 to 1"):
+    with pytest.raises(op.InputError, match="from 0 to 100"):
         op.Outlook({"price": [forecast]}, one_day, bands={"price": (0, 50)})
     with pytest.raises(op.InputError, match="no mornings"):
         op.Persistence.from_archive([])
@@ -170,8 +171,49 @@ def test_days_beyond_the_archive_and_other_mistakes_are_refused() -> None:
             ),
             bands=dict.fromkeys("abc", (0, 50, 100)),
         )
-    with pytest.raises(op.InputError, match="lower value"):
-        op.Outlook({"price": [op.Percentiles({10: [2.0], 90: [1.0]})]}, one_day, bands=WHOLE)
+    with pytest.raises(op.InputError, match="day 0: expected Ensemble"):
+        op.Outlook({"price": [op.Percentiles({10: [1.0], 90: [2.0]})]}, one_day, bands=WHOLE)
+    with pytest.raises(op.InputError, match="interval 1, percentile 10 is 2, above"):
+        op.Percentiles({10: [0.0, 2.0], 90: [1.0, 1.0]})
+    with pytest.raises(op.InputError, match="go from 0 to 100"):
+        op.Percentiles({0.1: [1.0], 0.5: [2.0], 0.9: [3.0]})
+    with pytest.raises(op.InputError, match="one length"):
+        op.Ensemble([[1.0], [1.0, 2.0]])
+    dated: Any = {0: 30.0, 12: 60.0}
+    with pytest.raises(op.InputError, match="value for each interval"):
+        op.Ensemble([dated])
+    with pytest.raises(op.InputError, match="both orders"):
+        op.Persistence.constant({"a": 0.5, "b": 0.5}, {("a", "b"): 0.1, ("b", "a"): 0.2})
+
+
+def test_mistakes_are_found_before_any_schedule_is_solved() -> None:
+    outlook = op.Outlook({"price": [op.Ensemble([[90.0]])] * 2}, CERTAIN, bands=WHOLE)
+    solved = []
+
+    def limited(day: int, values: Mapping[str, list[float]]) -> op.Case[float]:
+        known = later(day, values).observe({lake.storage: 9e5})
+        return known.limit(high=lake.storage <= HOUR) if day == 0 else known
+
+    def value(top: float) -> op.FutureValue:
+        return op.value_future(
+            outlook,
+            limited,
+            {lake.storage: [0, top], upper.storage: [0, HOUR]},
+            transit=TRANSIT,
+            absolute_gap=1.0,
+            progress=lambda done, count: solved.append(done),
+        )
+
+    # The observed level breaks the limit, but the samples replace it.
+    value(HOUR)
+    assert len(solved) == 8
+    solved.clear()
+    with pytest.raises(op.InputError, match="day 0 in state 0"):
+        value(3 * HOUR)
+    assert not solved
+    wrong: Any = {lake: [0, HOUR]}
+    with pytest.raises(op.InputError, match="sample storages"):
+        op.value_future(outlook, later, wrong)
 
 
 def test_cuts_over_two_lakes() -> None:

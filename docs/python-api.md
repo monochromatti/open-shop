@@ -381,19 +381,21 @@ schedule = today.expect(
 ).solve()
 ```
 
-- *Courses.* Each course has one value for each interval of the day, 24 in hourly cases. Percentiles and
+- *Courses.* Each course has one value for each interval of the day: 24 in hourly cases, and 23 or 25 when the clock changes. Percentiles and
   ensembles can be used side by side. The names of the quantities are yours. For the
   inflows of several reservoirs that rise together, join their courses into one and
-  split `values` again.
+  split `values` again, as in `[*upper, *lower]` and `values["inflow"][:n]`. All must have the same unit.
 - *Archive.* `persistence.reliability` compares the forecasts with what came, by day ahead. Correct your
-  forecasts if `error` is several times its `standard_error`. We do not do so by ourselves, because a
+  forecasts if `error` is several times its `standard_error`, which needs the mornings in order. We do not do so by ourselves, because a
   correction learned from a short archive makes good forecasts worse. Without an archive, assume
   `op.Persistence.constant({"price": 0.6, "inflow": 0.9})`.
 - *Bands.* A state is one band of each quantity. More bands follow the forecast more
-  closely, and every state adds schedules. A narrow band at the top keeps a rare flood apart.
+  closely, and every state adds schedules. The single band `(0, 100)` is a mean forecast, which is quick to compare with. A narrow band at the top keeps a rare flood apart.
 - *Volumes.* Sample the reservoirs that fill or empty within the days ahead, over all that
-  they can reach. The observed level of a sampled reservoir is replaced. The value that `later_day` gives to it
+  they can reach. They need no observed level in `later_day`, and no `water_value` today. The value that `later_day` gives to it
   holds after the last day only. Other reservoirs keep the volume and value that you state.
+- *Rivers.* With `transit={river.storage: pond.storage}`, water on its way counts with the pond
+  that it will reach. Without it, a river keeps its own `water_value`, which is 0 if you state none.
 - *Work.* There is one schedule for each day, state and combination of volumes: 180 for four days, nine
   states and five volumes, which takes about 20 seconds on four processors for a lake and a pond.
 

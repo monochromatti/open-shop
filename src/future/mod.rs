@@ -111,11 +111,16 @@ impl From<Error> for FutureError {
     }
 }
 
+fn invalid(error: Error) -> SolveError {
+    match error {
+        Error::Input(message) => SolveError::Input(message),
+        other => SolveError::Input(other.to_string()),
+    }
+}
+
 /// Income from a day on, and what is known of its accuracy.
 struct DayIncome {
     income: f64,
-    /// Water in the rivers of `transit_to` at the start, m³, by reservoir.
-    arriving: Vec<f64>,
     gap: Option<f64>,
 }
 
@@ -148,8 +153,27 @@ pub fn value_future(
     let count = samples.volumes.len();
     // Find unsuitable samples before hours of work.
     cuts_from_incomes(&samples.reservoirs, &samples.volumes, &vec![0.; count])?;
-    for case in cases.iter().flatten() {
-        samples.check(case)?;
+    outlook.validate()?;
+    let mut arriving = Vec::new();
+    for (day, states) in cases.iter().enumerate() {
+        let mut water: Vec<Vec<f64>> = Vec::new();
+        for (state, case) in states.iter().enumerate() {
+            let about = |error: FutureError| match error {
+                FutureError::Input(message) => {
+                    FutureError::Input(format!("day {day} in state {state}: {message}"))
+                }
+                other => other,
+            };
+            samples.check(case).map_err(about)?;
+            water.push(samples.prepare(case, day + 1 < days).map_err(about)?);
+        }
+        let differs = |a: &f64, b: &f64| (a - b).abs() > RIVER_WATER;
+        if (water.iter()).any(|w| w.iter().zip(&water[0]).any(|(a, b)| differs(a, b))) {
+            return Err(FutureError::Input(format!(
+                "the states of day {day} start with different water in the rivers"
+            )));
+        }
+        arriving.push(water.swap_remove(0));
     }
     let total = days * states * count;
     let done = AtomicUsize::new(0);
@@ -173,18 +197,9 @@ pub fn value_future(
                 None => unknown_gaps += 1,
             }
         }
-        let arriving = &solved[0][0].arriving;
-        let differs = |a: &f64, b: &f64| (a - b).abs() > RIVER_WATER;
-        if (solved.iter().flatten())
-            .any(|s| s.arriving.iter().zip(arriving).any(|(a, b)| differs(a, b)))
-        {
-            return Err(FutureError::Input(format!(
-                "the states of day {day} start with different water in the rivers"
-            )));
-        }
         // The cuts of the day before value a lake with the river water that it will receive.
         let volumes: Vec<Vec<f64>> = (samples.volumes.iter())
-            .map(|v| v.iter().zip(arriving).map(|(v, w)| v + w).collect())
+            .map(|v| v.iter().zip(&arriving[day]).map(|(v, w)| v + w).collect())
             .collect();
         let of_day: Vec<Vec<f64>> = (solved.iter())
             .map(|row| row.iter().map(|s| s.income).collect())
@@ -218,6 +233,17 @@ pub fn value_future(
     })
 }
 
+/// Keeps the other threads from finishing a day whose result nobody will see.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Solve a day in every state from every sample.
 fn schedules_of_day(
     day: usize,
@@ -242,20 +268,18 @@ fn schedules_of_day(
             error,
         };
         let case = samples.start_from(&cases[state], n, after.map(|a| &a[state]));
-        let problem =
-            Problem::from_owned(case).map_err(|e| failed(SolveError::Input(e.to_string())))?;
+        let problem = Problem::from_owned(case).map_err(|e| failed(invalid(e)))?;
         let solution = problem.solve(options).map_err(failed)?;
         let schedule = &solution.schedule;
-        let parts = (problem.objective_components(schedule))
-            .map_err(|e| failed(SolveError::Input(e.to_string())))?;
+        let parts = (problem.objective_components(schedule)).map_err(|e| failed(invalid(e)))?;
         let river_water = |r: usize| schedule.river_storage[r][0];
         Ok(DayIncome {
             income: samples.income(problem.case(), &parts, river_water),
-            arriving: samples.arriving(problem.case(), river_water),
             gap: solution.bound.ok().and_then(|b| b.gap).map(|g| g.absolute),
         })
     };
     let work = || {
+        let _guard = StopOnPanic(&stop);
         while !stop.load(Ordering::Relaxed) {
             let task = next.fetch_add(1, Ordering::Relaxed);
             if task >= cases.len() * count {
@@ -322,6 +346,13 @@ impl StorageSamples {
             }
         }
         for group in case.terminal_values.iter().filter(|g| self.concerns(g)) {
+            for (river, to) in &group.transit_to {
+                if self.transit_to.get(river).is_some_and(|lake| lake != to) {
+                    return invalid(format!(
+                        "the case and the samples send {river} to different lakes"
+                    ));
+                }
+            }
             let cuts = group.slices.iter().flat_map(|s| &s.cuts);
             for name in cuts.flat_map(|cut| cut.storage.keys()) {
                 if !self.reservoirs.contains(name) {
@@ -378,15 +409,27 @@ impl StorageSamples {
         case
     }
 
-    /// Water at the start that a sampled reservoir will receive from rivers.
-    fn arriving(&self, case: &ScheduleCase, water: impl Fn(usize) -> f64) -> Vec<f64> {
-        let rivers = &case.system.rivers;
-        let into = |lake: &String| {
-            let from =
-                (0..rivers.len()).filter(|&r| self.transit_to.get(&rivers[r].name) == Some(lake));
-            from.map(&water).sum()
+    /// Find all input errors before any schedule is solved. Returns the water at the start
+    /// that each sampled reservoir will receive from rivers, m³.
+    fn prepare(&self, case: &ScheduleCase, replaced: bool) -> Result<Vec<f64>, FutureError> {
+        let count = self.volumes.len();
+        let nothing = cuts_from_incomes(&self.reservoirs, &self.volumes, &vec![0.; count])?;
+        for sample in 0..count {
+            let start = self.start_from(case, sample, replaced.then_some(&nothing));
+            if let Err(Error::Input(message)) = Problem::from_owned(start) {
+                let volumes = &self.volumes[sample];
+                return Err(FutureError::Input(format!(
+                    "from the sampled volumes {volumes:.0?} m³: {message}"
+                )));
+            }
+        }
+        let problem = Problem::from_owned(self.start_from(case, 0, Some(&nothing)))?;
+        let lakes = &problem.case().system.reservoirs;
+        let water = |name: &String| {
+            let r = lakes.iter().position(|lake| lake.name == *name).unwrap();
+            problem.problem.river_water(r, false).constant
         };
-        self.reservoirs.iter().map(into).collect()
+        Ok(self.reservoirs.iter().map(water).collect())
     }
 
     /// Income of a day with the value of all sampled water that it leaves. The objective

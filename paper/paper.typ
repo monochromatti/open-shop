@@ -2821,10 +2821,10 @@ $ vec(x_k, x_(k+1)) tilde cal(N) (0, mat(C_k, D_k^top; D_k, C_(k+1))), $ <eq:joi
 
 where $C_k$ is the correlation of the quantities on day $k$ and $D_k$ that of day $k+1$ with day $k$. All come from the same
 mornings of the archive, so they cannot contradict each other. Assumed values can, and are then refused. We
-draw $2^16$ evenly spread points (Halton's sequence) from @eq:jointscores and count them in a table
+draw at least $2^16$ evenly spread points (Halton's sequence) from @eq:jointscores and count them in a table
 $N_(s s')$ of pairs of states.
 
-*Fitting.* Scaling $N$ alternately by rows and columns gives a table with two exact properties. Its row sums are the
+*Fitting.* Scaling $N$ alternately by rows and columns until it converges gives a table with two properties. Its row sums are the
 probabilities of the states on day $k$, and every band of every quantity has on day $k+1$ the
 probability that the forecast gives it. Its rows divided by their sums are $bb(P)_k$. Errors of the points
 therefore change how days follow each other, but never the distribution of a day.
@@ -2832,7 +2832,8 @@ therefore change how days follow each other, but never the distribution of a day
 *Courses.* A forecast is ordered by its mean over the day. For percentiles, a band has the mean of the
 quantile function of each hour over the band, linear between percentiles and continued beyond the
 outermost, but not below zero for a quantity without negative values. For an ensemble, it has the member nearest to the
-mean course of the band, scaled to the mean of the band. The mean course itself would smooth out the variation
+mean course of the band. It is moved towards the highest or lowest value of each hour in the band until its mean is that of the band, so it stays
+within the forecast. The mean course itself would smooth out the variation
 within the day.
 
 *Cuts.* With $R$ reservoirs, the envelope @eq:envelope is the upper side of a convex hull in $R+1$ dimensions. The

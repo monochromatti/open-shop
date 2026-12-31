@@ -11,10 +11,9 @@ use serde::{Deserialize, Serialize};
 /// Scores beyond these probabilities say more about the tails that we assume than about
 /// the forecast.
 const TAIL: f64 = 0.01;
-const BAND_NODES: usize = 64;
 
 /// The forecast of a quantity for one day. A course has a value for each interval of the
-/// day. To let several quantities have a common uncertainty, join their courses into one.
+/// day. Inflows that rise together can share their uncertainty: join their courses into one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DayForecast {
@@ -154,15 +153,18 @@ impl DayForecast {
                 Self::Percentiles { levels, courses } => {
                     let (nodes, values) = Self::quantiles(levels, courses);
                     let mut course = vec![0.; self.intervals()];
-                    for i in 0..BAND_NODES {
-                        let part = (i as f64 + 0.5) / BAND_NODES as f64;
-                        let p = edge[0] + part * (edge[1] - edge[0]);
-                        let k = nodes.partition_point(|n| *n < p).clamp(1, nodes.len() - 1);
-                        let share = (p - nodes[k - 1]) / (nodes[k] - nodes[k - 1]);
-                        for (sum, (a, b)) in
+                    // The quantiles are linear between nodes, so the middle of a part has its mean.
+                    for k in 1..nodes.len() {
+                        let (a, b) = (nodes[k - 1].max(edge[0]), nodes[k].min(edge[1]));
+                        if a >= b {
+                            continue;
+                        }
+                        let share = (0.5 * (a + b) - nodes[k - 1]) / (nodes[k] - nodes[k - 1]);
+                        let weight = (b - a) / (edge[1] - edge[0]);
+                        for (sum, (x, y)) in
                             course.iter_mut().zip(values[k - 1].iter().zip(&values[k]))
                         {
-                            *sum += (a + share * (b - a)) / BAND_NODES as f64;
+                            *sum += weight * (x + share * (y - x));
                         }
                     }
                     course
@@ -198,13 +200,22 @@ fn typical(order: &[&Vec<f64>], from: f64, to: f64) -> Vec<f64> {
     let (_, nearest) = (members.iter())
         .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
         .unwrap();
+    // Move towards the highest or lowest value of each interval in the band until the mean
+    // agrees. A factor or a shift could leave the range of the forecast.
     let (found, wanted) = (mean(nearest), mean(&centre));
-    // Scaling keeps an inflow positive. Prices of either sign are shifted.
-    if found > 0. && nearest.iter().all(|v| *v >= 0.) && wanted >= 0. {
-        nearest.iter().map(|v| v * wanted / found).collect()
+    let extreme = if wanted > found { f64::max } else { f64::min };
+    let limit: Vec<f64> = (0..nearest.len())
+        .map(|k| (members.iter().map(|(_, m)| m[k])).fold(nearest[k], extreme))
+        .collect();
+    let range = mean(&limit) - found;
+    let share = if range == 0. {
+        0.
     } else {
-        nearest.iter().map(|v| v + wanted - found).collect()
-    }
+        ((wanted - found) / range).min(1.)
+    };
+    (nearest.iter().zip(&limit))
+        .map(|(v, end)| v + share * (end - v))
+        .collect()
 }
 
 /// `Φ⁻¹(p)` by the rational approximations of Acklam, with a relative error of 1.2e-9.
@@ -293,6 +304,27 @@ mod tests {
         // The continued segments reach 0 and 10.
         let bands = percentiles.bands(&[0., 0.5, 1.]);
         assert!((bands[0][0] - 2.5).abs() < 1e-9 && (bands[1][0] - 7.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_band_stays_within_its_members() {
+        // Nine nearly dry days with a short shower, and a flood.
+        let mut members = vec![vec![0., 0.01, 0., 0.]; 9];
+        members.push(vec![48.; 4]);
+        let band = &DayForecast::Ensemble { members }.bands(&[0., 1.])[0];
+        assert!(band.iter().all(|v| (0. ..=48.).contains(v)), "{band:?}");
+        assert!((mean(band) - (4.8 + 0.9 * 0.0025)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bands_of_percentiles_keep_the_mean() {
+        let forecast = DayForecast::Percentiles {
+            levels: vec![0.1, 0.5, 0.9, 0.99],
+            courses: vec![vec![0.], vec![2.], vec![5.], vec![60.]],
+        };
+        let bands = forecast.bands(&[0., 0.7, 0.9, 1.]);
+        let sum = 0.7 * bands[0][0] + 0.2 * bands[1][0] + 0.1 * bands[2][0];
+        assert!((sum - forecast.mean().unwrap()).abs() < 1e-12);
     }
 
     #[test]

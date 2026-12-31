@@ -17,10 +17,14 @@ use serde::{Deserialize, Serialize};
 
 type Matrix = Vec<Vec<f64>>;
 
-const POINTS: usize = 1 << 16;
+/// Evenly spread points: some for each pair of states, within these limits.
+const POINTS_PER_PAIR: usize = 16;
+const POINTS: [usize; 2] = [1 << 16, 1 << 22];
 /// Bases of the evenly spread points, two for each quantity.
 const BASES: [usize; 8] = [2, 3, 5, 7, 11, 13, 17, 19];
-const FITTING_ROUNDS: usize = 200;
+const FITTING_ROUNDS: usize = 2000;
+/// Relative error of the probability of a band.
+const FITTED: f64 = 1e-10;
 
 /// Correlation of the scores within a day and from each day to the next.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,7 +84,7 @@ impl Persistence {
             let spread = (covariance(a, a) * covariance(b, b)).sqrt();
             // A quantity that always has the same score tells nothing about others.
             if spread > 1e-12 {
-                covariance(a, b) / spread
+                (covariance(a, b) / spread).clamp(-1., 1.)
             } else {
                 0.
             }
@@ -114,6 +118,17 @@ impl Persistence {
                 "persistence: expected correlations between -1 and 1 of {size} quantities on {days} days"
             )));
         }
+        let symmetric = |m: &Matrix| {
+            (0..size).all(|i| {
+                (m[i][i] - 1.).abs() < 1e-9 && (0..i).all(|j| (m[i][j] - m[j][i]).abs() < 1e-9)
+            })
+        };
+        if !self.same_day.iter().all(symmetric) {
+            return Err(Error::Input(
+                "persistence: correlations within a day must be symmetric, and 1 with itself"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -145,7 +160,9 @@ impl Outlook {
             return invalid("expected a forecast and bands for each quantity on each day");
         }
         if 2 * size > BASES.len() {
-            return invalid("at most four uncertain quantities; join the courses of some");
+            return invalid(
+                "at most four uncertain quantities; join the inflows that rise together",
+            );
         }
         for edges in bands {
             if edges.len() < 2
@@ -196,6 +213,26 @@ impl Outlook {
         })
     }
 
+    /// The probabilities are public, so a caller can replace them.
+    pub(super) fn validate(&self) -> Result<(), Error> {
+        let count = self.initial.len();
+        let sums_to_one = |row: &Vec<f64>| {
+            row.len() == count
+                && row.iter().all(|p| *p >= 0.)
+                && (row.iter().sum::<f64>() - 1.).abs() < 1e-6
+        };
+        let rows = self.transitions.iter().flatten();
+        if self.transitions.len() + 1 != self.days()
+            || self.transitions.iter().any(|step| step.len() != count)
+            || !std::iter::once(&self.initial).chain(rows).all(sums_to_one)
+        {
+            return Err(Error::Input(
+                "outlook: expected probabilities of all states that sum to 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn days(&self) -> usize {
         self.courses.len()
     }
@@ -231,13 +268,17 @@ struct States {
     edges: Vec<Vec<f64>>,
     /// Probability of each band.
     shares: Vec<Vec<f64>>,
+    /// The band of each quantity by state.
+    bands: Vec<Vec<usize>>,
 }
 
 impl States {
     fn new(bands: &[Vec<f64>]) -> Self {
         let counts: Vec<_> = bands.iter().map(|e| e.len() - 1).collect();
+        let count = counts.iter().product();
         Self {
-            count: counts.iter().product(),
+            count,
+            bands: (0..count).map(|s| bands_of(&counts, s)).collect(),
             counts,
             edges: (bands.iter())
                 .map(|e| {
@@ -259,29 +300,40 @@ impl States {
         })
     }
 
-    /// Scale a table until each band of each quantity has its share of the columns.
-    fn fit_columns(&self, table: &mut [Vec<f64>]) {
+    /// Scale a table once so that each band of each quantity has its share of the columns.
+    /// Returns the largest relative error before.
+    fn fit_columns(&self, table: &mut [Vec<f64>]) -> f64 {
+        let mut error = 0_f64;
         for (q, shares) in self.shares.iter().enumerate() {
-            let mut sums = vec![0.; shares.len()];
+            let mut factors = vec![0.; shares.len()];
             for row in table.iter() {
-                for (state, x) in row.iter().enumerate() {
-                    sums[bands_of(&self.counts, state)[q]] += x;
+                for (bands, x) in self.bands.iter().zip(row) {
+                    factors[bands[q]] += x;
                 }
             }
+            for (factor, share) in factors.iter_mut().zip(shares) {
+                *factor = share / *factor;
+                error = error.max((*factor - 1.).abs());
+            }
             for row in table.iter_mut() {
-                for (state, x) in row.iter_mut().enumerate() {
-                    let band = bands_of(&self.counts, state)[q];
-                    *x *= shares[band] / sums[band];
+                for (bands, x) in self.bands.iter().zip(row) {
+                    *x *= factors[bands[q]];
                 }
             }
         }
+        error
     }
 
     fn first(&self, same_day: &Matrix) -> Result<Vec<f64>, Error> {
         let mut table = vec![vec![1e-12; self.count]];
-        spread(same_day, |x| table[0][self.of(x)] += 1. / POINTS as f64)?;
+        let points = POINTS[0];
+        spread(same_day, points, |x| {
+            table[0][self.of(x)] += 1. / points as f64
+        })?;
         for _ in 0..FITTING_ROUNDS {
-            self.fit_columns(&mut table);
+            if self.fit_columns(&mut table) < FITTED {
+                break;
+            }
         }
         Ok(table.remove(0))
     }
@@ -309,14 +361,18 @@ impl States {
             .collect();
         // Every move keeps a trace of probability, so that the fitting has a solution.
         let mut table = vec![vec![1e-12; self.count]; self.count];
-        spread(&correlation, |x| {
-            table[self.of(&x[..size])][self.of(&x[size..])] += 1. / POINTS as f64;
+        let points = (POINTS_PER_PAIR * self.count * self.count).clamp(POINTS[0], POINTS[1]);
+        spread(&correlation, points, |x| {
+            table[self.of(&x[..size])][self.of(&x[size..])] += 1. / points as f64;
         })?;
         for _ in 0..FITTING_ROUNDS {
-            self.fit_columns(&mut table);
+            let error = self.fit_columns(&mut table);
             for (row, p) in table.iter_mut().zip(initial) {
                 let sum: f64 = row.iter().sum();
                 row.iter_mut().for_each(|x| *x *= p / sum);
+            }
+            if error < FITTED {
+                break;
             }
         }
         Ok(table)
@@ -324,7 +380,7 @@ impl States {
 }
 
 /// Visit evenly spread points of a normal distribution with these correlations.
-fn spread(correlation: &Matrix, mut visit: impl FnMut(&[f64])) -> Result<(), Error> {
+fn spread(correlation: &Matrix, points: usize, mut visit: impl FnMut(&[f64])) -> Result<(), Error> {
     let size = correlation.len();
     // Lower triangle L with L Lᵀ equal to the correlations. Quantities that follow
     // from others have a zero on the diagonal.
@@ -351,7 +407,7 @@ fn spread(correlation: &Matrix, mut visit: impl FnMut(&[f64])) -> Result<(), Err
     }
     let mut normal = vec![0.; size];
     let mut point = vec![0.; size];
-    for n in 0..POINTS {
+    for n in 0..points {
         for (z, base) in normal.iter_mut().zip(BASES) {
             *z = normal_quantile(radical_inverse(n + 1, base));
         }
@@ -441,6 +497,27 @@ mod tests {
     }
 
     #[test]
+    fn quantities_that_always_move_together_are_accepted() {
+        for (a, b) in [(0.10078, 0.37608), (-0.27204, -0.38094), (0.3, 0.1)] {
+            let scores: Vec<_> = (0..30)
+                .map(|n| {
+                    vec![
+                        if n % 7 < 3 {
+                            vec![a, b]
+                        } else {
+                            vec![b, a / 3.]
+                        };
+                        2
+                    ]
+                })
+                .collect();
+            let persistence = Persistence::from_scores(&scores).unwrap();
+            let days = vec![vec![flat(&[1., 2.]), flat(&[1., 2.])]; 2];
+            Outlook::new(&days, &[vec![0., 0.5, 1.], vec![0., 1.]], &persistence).unwrap();
+        }
+    }
+
+    #[test]
     fn contradictions_and_malformed_bands_are_refused() {
         let days = vec![vec![flat(&[1., 2.]), flat(&[1., 2.])]; 2];
         let halves = vec![0., 0.5, 1.];
@@ -453,6 +530,13 @@ mod tests {
         let persistence = Persistence::constant(2, &[0.5, 0.5], same_day);
         let bands = [halves, vec![0., 0.9]];
         assert!(Outlook::new(&days, &bands, &persistence).is_err());
+        for same_day in [
+            vec![vec![1., 0.9], vec![-0.9, 1.]],
+            vec![vec![0.5, 0.], vec![0., 1.]],
+        ] {
+            let wrong = Persistence::constant(2, &[0.5, 0.5], same_day);
+            assert!(Outlook::new(&days, &[vec![0., 1.], vec![0., 1.]], &wrong).is_err());
+        }
         assert!(Persistence::from_scores(&vec![vec![vec![0.]]; 2]).is_err());
     }
 }

@@ -540,7 +540,7 @@ water value. A group that values sampled and other reservoirs together is refuse
 
 The work is one schedule for each day, state and sample. Set
 `SolveOptions::max_absolute_gap`, an amount well below the differences between samples. The result
-reports the `largest_gap`, the `excess` of the samples below the cuts, and every income. If a day has no
+reports the `largest_gap`, the `excess` of the samples below the cuts, and every income. Input errors of any day are found before the first schedule. If a day has no
 schedule from some sample, the call fails and names it. Only volumes and the state connect the
 days: which units run at midnight is as each case says. The bands keep the mean of a forecast but not all
 of its spread, and an error in the forecast mean costs more than one in the probabilities.
