@@ -8,7 +8,11 @@ use crate::{
         Node, Topology,
         time_layout::{HydraulicLayout, TimeSteps},
     },
-    numerics::{LinearForm, time_grid::TimeDiscretization},
+    numerics::{
+        LinearForm,
+        accuracy::{PHYSICAL, ROUNDING},
+        time_grid::TimeDiscretization,
+    },
     operation::{
         data::OperatingData, gate_interlocks::GateInterlocks, level_windows::LevelEquations,
         limit_equations::LimitEquations, points::OperatingPoints,
@@ -100,12 +104,32 @@ impl<'a> PreparedProblem<'a> {
 
     /// The same case on the steps of a schedule, merged over all components.
     pub fn with_steps_of(&self, schedule: &Schedule) -> Result<Self, Error> {
-        if schedule.operating_grid != self.case().grid {
-            return Err(Error::Input(
-                "schedule operating grid does not match the case".into(),
-            ));
+        let operating = &self.case().grid;
+        schedule.check_grid(self.case())?;
+        // Components can reach the same time with different rounding.
+        let end = operating[operating.len() - 1];
+        let spacing = self.minimum_spacing().max(ROUNDING * end.abs().max(1.));
+        let mut grid = vec![operating[0]];
+        for edges in operating.windows(2) {
+            for &time in &schedule.grid {
+                if time - grid[grid.len() - 1] > spacing && edges[1] - time > spacing {
+                    grid.push(time);
+                }
+            }
+            grid.push(edges[1]);
         }
-        self.on_mesh(&schedule.grid, schedule.time.transport_substeps())
+        self.on_mesh(&grid, schedule.time.transport_substeps())
+    }
+
+    /// Shortest step, in hours, in which rounding of the volumes cannot break the
+    /// water balance. Two rounded endpoint volumes enter `ΔV/(3600·Δt)`. Allow
+    /// for both and for a replay that divides the step.
+    pub fn minimum_spacing(&self) -> f64 {
+        let lakes = self.case().system.reservoirs.iter();
+        let volume = lakes
+            .map(|r| r.storage.max.abs().max(r.storage.min.abs()))
+            .fold(0., f64::max);
+        4. * f64::EPSILON * volume / (3600. * PHYSICAL)
     }
 
     /// The same case with one grid for all components.

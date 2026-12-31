@@ -246,6 +246,8 @@ def test_a_simulation_says_what_it_breaks() -> None:
     assert "below its limit" in repr(empty)
     assert empty.trace(lake.level)[-1] < 60  # The curve continues below its first point.
     assert "lake.level" in empty._repr_html_()
+    with pytest.raises(op.InputError, match="feasible schedule"):
+        empty.find_bound()
 
 
 def test_a_broken_total_has_the_unit_of_the_total() -> None:

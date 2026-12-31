@@ -53,8 +53,10 @@ impl<'a> Problem<'a> {
     /// The same case and decisions on the time steps of a schedule. The steps of
     /// all pressure systems are merged, so a system can get finer ones than it had.
     ///
-    /// A bound and a gap on these steps concern the schedule even if it needs finer
-    /// steps than the case. Compare schedules through one such problem.
+    /// A bound on these steps concerns the schedule even if it needs finer steps than
+    /// the case. Only if merging them puts it just past a limit is there still no
+    /// gap. Bounds on different steps are not comparable, so use one
+    /// such problem to compare schedules.
     pub fn with_steps_of(&self, schedule: &Schedule) -> Result<Problem<'a>, Error> {
         let problem = self.problem.with_steps_of(schedule)?;
         Ok(Problem { problem })

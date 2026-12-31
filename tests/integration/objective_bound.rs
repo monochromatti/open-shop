@@ -1028,14 +1028,11 @@ fn a_tiny_forebay_below_a_slow_river_gets_a_schedule() {
     // The search goes on after the gap is met, so the limit is what ends it.
     let options = SolveOptions {
         time_limit: 10.,
-        ..Default::default()
+        ..with_gap(0.03)
     };
-    let problem = Problem::new(&case).unwrap();
-    let result = problem.solve(&SolveOptions {
-        max_relative_gap: Some(0.03),
-        ..options.clone()
-    });
-    // Some of the plans that can win need finer steps and have no gap.
+    let result = Problem::new(&case).unwrap().solve(&options);
+    // Some of the plans that can win need finer steps and have no gap, but their
+    // income is still near the bound.
     let bound = result.unwrap().bound.expect("a finite bound");
     assert!(bound.upper_bound <= 1.03 * bound.objective, "{bound:?}");
 }

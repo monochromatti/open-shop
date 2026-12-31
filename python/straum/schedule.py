@@ -67,11 +67,11 @@ class Income:
 
 @dataclass(frozen=True)
 class Bound:
-    """No schedule on the same time steps earns more than `upper`."""
+    """No schedule on the time steps of this bound earns more than `upper`."""
 
     upper: float
     gap: float | None
-    """Distance from the schedule to the bound, relative to the objective. None if the
+    """Distance to the bound, relative to the income on these time steps. None if the
     schedule breaks a limit on these time steps, so that the bound does not concern it."""
 
 
@@ -250,7 +250,11 @@ class Schedule[T: Time = datetime]:
         """Calculate what any schedule on the time steps of this one can earn at most.
 
         These can be finer than the steps of the case. Schedules that need other steps can
-        still earn more. None if no bound was found in time.
+        still earn more. There is still no `gap` if a limit is just missed when all parts
+        of the watercourse get the same steps. None if no bound was found in time.
+
+        Raises:
+            InputError: The schedule breaks a limit, as a simulation can.
         """
         found = self._solution.find_bound(seconds(time_limit))
         return Bound(*found) if found else None

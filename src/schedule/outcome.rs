@@ -236,7 +236,7 @@ impl fmt::Display for SolveError {
             Self::Infeasible { reason, search } => {
                 write!(
                     f,
-                    "no schedule on the time steps of the problem can keep every limit: {reason}"
+                    "no schedule on these time steps can keep every limit: {reason}"
                 )?;
                 search.write_nearest(f)
             }

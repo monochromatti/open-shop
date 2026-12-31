@@ -504,18 +504,7 @@ impl PreparedProblem<'_> {
         let mut next = old.clone();
         if let Some(replayed) = replayed {
             let refinement = &replayed.refinement;
-            let minimum_spacing = {
-                // Two rounded endpoint volumes enter ΔV/(3600·Δt).
-                // Allow for both roundoff terms and a replay bisection.
-                let volume = self
-                    .case()
-                    .system
-                    .reservoirs
-                    .iter()
-                    .map(|r| r.storage.max.abs().max(r.storage.min.abs()))
-                    .fold(0., f64::max);
-                4. * f64::EPSILON * volume / (3600. * PHYSICAL)
-            };
+            let minimum_spacing = self.minimum_spacing();
             // Each defect has its own remedy. Apply all in one round, because
             // a new partition can require another dispatch.
             next.components =

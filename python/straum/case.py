@@ -356,7 +356,7 @@ class Case[T: Time = datetime]:
             if found is None:
                 message = (
                     "the gap is unknown, as the schedule needs finer time steps than the case: "
-                    "calculate it with `find_bound`"
+                    "try `find_bound` of the schedule"
                 )
                 raise GapNotReachedError(message, schedule)
             if math.isnan(found) or found > gap:
