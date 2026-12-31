@@ -111,12 +111,8 @@ pub(super) struct Solution {
 
 impl Solution {
     /// An upper bound on `model` within the column ranges, valid whatever the
-    /// accuracy of the solution.
-    pub fn bound(&self, model: &Model, ranges: &(Vec<f64>, Vec<f64>)) -> Option<f64> {
-        self.priced(model, ranges).map(|(upper, _)| upper)
-    }
-
-    /// The same bound with the income each column loses away from its best end.
+    /// accuracy of the solution, with the income each column loses away from
+    /// its best end.
     pub fn priced(
         &self,
         model: &Model,

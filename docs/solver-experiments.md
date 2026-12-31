@@ -360,6 +360,82 @@ pass less water than the head of the hub drives through it. Two attempts gave
 nothing: friction and head planes for the outlet in the energy account, and treating
 the outlet as no supplier when looking for the lake that feeds a unit.
 
+### Why Tokke–Vinje kept a wide gap
+
+Mostly because the schedules were poor, and less because the bound was loose. With the
+on/off plan kept, the bound of the best known schedules is within 2.0% in March 2024 and
+0.43% in April 2020. SCIP does not finish its root program on these weeks, so the plans come
+from the linear programs alone. Three changes helped, in this order. `check_gap` without a
+known schedule, seven days, 60 s:
+
+| | 15 March 2024 | 15 April 2020 | 1 September 2024 |
+| --- | ---: | ---: | ---: |
+| Before | 1,603,617, gap 10.6% | 83,956, gap 17.0% | 5,775,048, gap 0.39% |
+| Least flows met by whole units (`minimums.rs`) | 1,658,817, gap 6.2% | 93,992, gap 2.8% | 5,774,898, gap 0.38% |
+| Friction by the number of running units (`cuts.rs`) | 1,657,886, gap 6.0% | 93,996, gap 2.4% | 5,776,672, gap 0.32% |
+| Restart on narrowed volumes, one station at a time (`dispatcher.rs`) | 1,673,399, gap 3.3% | 95,029, gap 0.91% | 5,776,884, gap 0.28% |
+
+The first three rows also had the planes of the next section. The last row gives the median of
+ten runs in March, which ranged from 3.2% to 3.8% depending on which thread finished first. Two
+runs before had given 2.8%, so trust no pair of runs here.
+
+**Least flows.** A river below a plant needs a least flow. The linear program ran a unit for a
+fraction of every hour to supply it, where a real plan runs or opens a bypass. SCIP finds
+the same rows only if its presolve may replace columns by sums of others, which the
+search forbids so that it can read the ranges of volumes.
+
+**Friction.** The tangents charged friction for the mean flow of a step, so four units at a
+quarter looked cheaper than one. Leaving the new rows out of the final version widens the gap by
+0.4 points in March, 0.3 in April and 0.07 in September. The tunnels below the merged intakes
+of Songavatn and Bitdalsvatn receive water from two lakes and are not covered.
+
+**One station at a time.** After its first schedule, the search asked for up to 296 switches at once,
+needed 17 to 40 s to repair them and gained nothing. Holding every plant but one at the best
+schedule works: Kjela alone gave 8,900 in March, then Vinje 11,200. It needs volumes narrowed by a
+schedule, since Kjela otherwise runs at 0.7 throughout and rounding changes nothing. A search
+therefore starts again from its first schedule.
+
+Over fourteen days with 120 s, April went from 5.3% to 0.3%. March stayed at 7%. Its first schedule
+takes 31 to 42 s and a dispatch 20 to 40 s, so few stations have a turn and none helped. In three of
+nine runs the narrowed program was solved in time, which gave 5.2 to 5.3%.
+
+In 18 synthetic cases the tree search works and little changes. `small-forebay` over seven days
+gains most, 4.26% → 3.89%. `adjustable-gates` loses 0.02% of income over a day and 0.11 to
+0.19% over a week, in each of three repetitions.
+
+**Narrowing again.** `objective_bound` repeats the narrowing of the volumes with the final prices
+while the bound falls. With the plan kept, March went from 2.76% to 2.34% (60 s, same schedule).
+We had given this up when the schedule was poor.
+
+**What remains** with the plan kept lies for about half in the levels of Våmarvatn and
+Førsvatn. Confining these to 1 m around the schedule, which is no valid bound, takes March from
+2.76% to 1.34%. The relaxation itself allows them several metres late in the week,
+so better estimates of their ranges cannot help there.
+
+**A spill that verification missed.** A lake that starts half a metre above a spillway crest
+fell below it within minutes. The step and the half steps of the replay both evaluate the
+spillway at the mean level, which was below the crest, and saw no spill. The better search
+exploited this. The replay now also compares the spill along the step.
+
+### Planes between two lakes, removed
+
+Two additions tied an open tunnel between two lakes more closely to the levels: planes below the loss
+`Q (H_a − H_b)` in the flow and both levels, and planes above the flow in the volumes with the
+curve of each lake instead of lines around it. They took 1,060 lines (936e3b6 and
+2d1871f). Taking them out again, two alternating rounds:
+
+| | With both | Without the volume planes | With neither |
+| --- | ---: | ---: | ---: |
+| 15 March 2024, `check_gap` 60 s | 3.21%, 3.23% | 3.14%, 2.86% | 3.18%, 3.23% |
+| 15 April 2020, `check_gap` 60 s | 0.91%, 0.91% | 0.90%, 0.91% | 0.91%, 0.91% |
+| 1 September 2024, `check_gap` 60 s | 0.27%, 0.32% | 0.27%, 0.29% | 0.28%, 0.30% |
+| 15 March 2024, `objective_bound` 60 s | 2.59% | 2.69% | 2.72% |
+| The same with the plan kept | 1.88% | 1.98% | 2.01% |
+| `joined-lakes`, 7 days, `check_gap` 15 s | 0.007% after 2 s | 0.007% after 2 s | 0.104% |
+
+They looked better when the schedules were poor: +4% income in April, now nothing. They
+are worth another look if a tunnel between lakes dominates a case.
+
 ### Prices of inflow, removed
 
 A former version priced an extra cubic metre of inflow by reservoir and hour, from
@@ -420,7 +496,9 @@ Vinjevatn, Byrtevatn and Venemo.
 | Keep every processor busy with new plans near the latest linear program | Up to 11% less income in the April 2020 week and 5% or more in two days of March 2024. The processors also solve these programs, and more plans leave less time for each |
 | Remember the dispatched plans when the search starts again on finer steps | The best plan of a small watercourse in 11 instead of 10 of 14 runs, which is within the variation between runs |
 | Bound over time how far a tunnel can lift a lake above its supplier | The bound of the March 2024 week fell by 0.4%, those of four other cases by 0.07% at most. Most linear programs took up to twice as long |
-| Narrow the volumes again with the prices of the final linear program, as if the best income were known from the start | The bound of the March 2024 week fell by 0.4%, and by 0.03% more the next time |
+| Seek the highest and lowest volume of Våmarvatn and Førsvatn by linear programs | With the plan kept, the bound of the March 2024 week fell from 2.76% to 2.57% with 84 programs of 2 to 3 s. Narrowing all lakes again gives 2.31% without any |
+| Complete a station's plan under the laws near a simulation, or improve it further | It returned the old plan, or took 10 to 15 s without gain. Dispatch corrects the flows of a rounded plan anyway |
+| Separate violated laws again within a station's turn | 0.5% less income in the March 2024 week and 0.1% less in April 2020, as each turn took longer |
 | Tighten flow ranges by [auxiliary optimizations](https://doi.org/10.1007/s10898-016-0450-4) | 60 seconds without narrowing the main tunnel |
 
 One known weakness remains. A dispatch can end where every small change raises

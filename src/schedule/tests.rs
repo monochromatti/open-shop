@@ -753,6 +753,7 @@ fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
         let relaxation = Relaxation {
             upper_bound: schedule.objective * (1. - share),
             coupled_upper_bound: None,
+            known: None,
         };
         ObjectiveBound::new(problem, &schedule, BoundScope::Case, &relaxation)
     };
