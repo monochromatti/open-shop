@@ -1029,3 +1029,32 @@ fn a_start_can_lead_to_a_schedule_that_needs_finer_time_steps_than_the_case() {
     let reason = solution.bound.unwrap_err();
     assert!(reason.contains("on the time steps of the case"), "{reason}");
 }
+
+/// Arrivals that change within a step divide it, and the mean level is then a
+/// sum with rounding errors, which must not contradict a constant level.
+#[test]
+fn a_lake_with_constant_level_has_a_bound() {
+    for level in [57.9, 100., 812.35] {
+        let mut case = reservoir_case();
+        free_units(&mut case);
+        let system = &mut case.system;
+        system.reservoirs[0] = lake("Lake", flat(level));
+        system.boundaries[0].head = (level - 60.).into();
+        let crest = level + 5.;
+        let rating = TableCurve::new(vec![0., crest, crest + 1.], vec![0., 0., 60.]).unwrap();
+        let spillway = Tunnel::new("Spillway", "Lake", "Brook", 60., Element::rating(rating));
+        system.tunnels = vec![spillway];
+        let mut inflow = reach("Inflow", "Spring", "Lake", response());
+        inflow.inflow = 1.0.into();
+        inflow.history = History::steps(vec![-3., -1.6, -0.45, 0.], vec![10., 3., 7.]);
+        let brook = reach(
+            "Brook",
+            "Outfall",
+            "Sea",
+            RiverTransport::Fixed { delay: 0. },
+        );
+        system.rivers = vec![inflow, brook];
+        let problem = Problem::new(&case).unwrap();
+        problem.solve(&with_gap(0.01)).unwrap().reached(0.01);
+    }
+}
