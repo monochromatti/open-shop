@@ -2716,15 +2716,81 @@ by itself.
 
 With the slow pond, the recursion earns $20,390 plus.minus 1,915$, or 2.2%, more than the mean forecast over 14 days.
 Replacing only the end value of the mean forecast recovers 17,303 of this. The fast pond can be lowered on the day when the flood
-appears, and there the difference is about 0.1% and not clearly positive. This suggests
-that uncertainty is worth modelling where a reservoir takes longer to lower than the
-warning allows. Sampled futures and the recursion do not differ clearly.
+appears, and there the difference is about 0.1% and not clearly positive. @sec:firstday
+explains when such gains can be expected. Sampled futures and the recursion do not differ clearly.
 
 The standard errors cover the 80 paths only. They omit that the twelve futures were drawn once, and that each
 day was solved to a relative gap of 0.03% or for one second. In an earlier run of the same kind this left 11 to 12 a day, or
 some 230 over 20 days, which matters for the smaller differences. The prices and floods are invented, all methods
 use their true probabilities, and the water left on day 20 is valued by the common $W_D$, which favours the
 methods that use it.
+
+== When uncertainty changes the first day
+<sec:firstday>
+
+A plan for one day with cuts is faster than a plan for the whole horizon. Is it also better? The
+reduction to one day adds nothing by itself. Cuts that reproduce the terminal income of a mean forecast give the same
+first day as a plan for all days on that forecast. What can improve the first day is
+the expectation in @eq:recursion. With the exact $W_1$ and the true probabilities, no plan
+that uses only the information available each morning earns more in this model. This includes a plan on the mean forecast that is
+renewed every day. Its loss is the value of the stochastic solution @birge1982, applied to repeated planning.
+The loss is never negative, but it can be zero.
+
+Uncertainty matters through the slopes. Where the income is differentiable,
+
+$ (partial W_d) / (partial V) (V, omega) =
+  sum_(omega') bb(P)_d (omega' | omega) (partial J_(d+1)) / (partial V) (V, omega'). $ <eq:expectedslope>
+
+The value of a cubic metre tonight is the expected value of a cubic metre tomorrow. A mean forecast takes the value at
+the mean instead. The two agree if the slope changes linearly with the uncertain quantity. The limits of a reservoir make it
+nonlinear, and prices and floods act in opposite directions.
+
+- *Prices.* Take a small volume that can be stored and sold on any later day without displacing other water. If the price is seen before
+  the sale, it earns $sup_tau bb(E) thin pi_tau$ over all rules $tau$ that choose the day from what is known by then.
+  A mean forecast sees only the best fixed day. Since a fixed day is one such rule,
+  $ sup_tau bb(E) thin pi_tau >= max_d bb(E) thin pi_d. $
+  The mean forecast therefore undervalues the option to wait, and sells too early.
+- *Floods.* Water in a full reservoir is worth nothing if it spills. The mean flood hides
+  this, so the mean forecast overvalues water in a nearly full reservoir. Arsenault and Côté @arsenault2019 find
+  the same in simulated operation of reservoirs in Québec, where three deterministic methods kept levels too high.
+  Raising the forecast inflow by about 5% gave the most energy.
+
+One correction of the mean forecast can thus not repair both errors in general.
+
+Forecasts become less certain with lead time. This alone does not make the first day depend on
+the uncertainty. If the reservoir will be full, or empty, on some day $k$ whatever is done and whatever happens before,
+then all that follows adds the same constant to every first day. What counts is how much
+becomes known during the time over which the reservoir can still shift water. Uncertainty beyond that time does
+not matter, and information that arrives before the water must be used is an opportunity.
+
+A small model shows the effect without solver error. A reservoir receives two units of water a day and can release up to four.
+The price is 32, 48 or 64 with probabilities 1/4, 1/2 and 1/4 in the long run, and each morning reveals
+it for one day. A share $alpha$ of today's deviation from the mean remains in the expected price of tomorrow. All volumes are
+whole units, so dynamic programming finds the exact optimum. @tab:firstday compares it with a plan on the mean forecast that is
+renewed every day. The final uncertainty is the same in every column, but it
+grows more slowly to the right.
+
+#figure(
+  table(
+    columns: 5,
+    align: (left, right, right, right, right),
+    table.header([Time to empty], [$alpha = 0$], [$alpha = 0.6$], [$alpha = 0.8$], [$alpha = 0.9$]),
+    [2 days], [4.2%], [1.3%], [0.5%], [0.1%],
+    [6 days], [5.0%], [3.5%], [1.8%], [0.7%],
+    [20 days], [5.0%], [5.0%], [4.2%], [2.7%],
+  ),
+  caption: [Gain of the exact optimum over daily planning on the mean forecast, for uncertain prices and a known inflow.],
+) <tab:firstday>
+
+The gain is large where the forecast loses its value before the reservoir is empty, and small where prices change
+slowly in comparison. With constant prices and random floods the gain is zero in this
+model, because releasing at once is then optimal in any case. Uncertainty needs a reason to wait before it can matter.
+
+Full models agree on the direction, but the size varies widely. Löhndorf et al.~@lohndorf2013 simulate storage plants over a year and gain 0.7% over
+a renewed deterministic plan with small turbines and pumps, which is within the simulation error, and 8.5% with large ones. Séguin et al.~@seguin2017 plan with uncertain inflow only,
+and gain 0.03 to 0.16% of energy in four of six monthly tests. In one of the others the median forecast was better.
+A single realization can favour either method. The theory concerns the average, for
+true probabilities. Wrong probabilities or poor cuts can use up the gain, as @eq:policyloss indicates.
 
 = A forebay with a delayed inflow
 <sec:examples>
