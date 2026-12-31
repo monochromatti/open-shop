@@ -2,8 +2,7 @@
 //! do not insert hydraulic states or create new control decisions.
 
 use super::{
-    DischargeColumns, EnteringFlow, HeadRule, ReleaseSeries, Routing, StorageCell, StoragePath,
-    order_times,
+    DischargeColumns, HeadRule, ReleaseSeries, Routing, StorageCell, StoragePath, order_times,
 };
 use crate::{
     Error, RiverTransport, RiverWave, Schedule, ScheduleCase,
@@ -50,8 +49,6 @@ pub(super) fn build(
         };
         n
     ];
-    let mut entering = Vec::new();
-    entering.resize_with(n, Vec::new);
     let mut arrivals = vec![vec![]; n];
     let mut inventory = vec![vec![]; n];
     let mut transfers = vec![];
@@ -155,23 +152,6 @@ pub(super) fn build(
                 .collect(),
             grid,
         };
-        entering[i] = match &inlet[i] {
-            Some(wave) => {
-                let mut grid = base.clone();
-                grid.extend_from_slice(interior_knots(wave, start, end));
-                order_times(&mut grid);
-                pieces(wave, &grid)
-            }
-            None => {
-                let mut flows = pieces(&emitted, &releases[i].grid);
-                for (flow, mean) in flows.iter_mut().zip(&releases[i].rates) {
-                    if let [rate] = flow.coefficients.as_mut_slice() {
-                        rate.clone_from(mean);
-                    }
-                }
-                flows
-            }
-        };
         waves[i] = Some(emitted);
         routed[i] = Some(arrival);
     }
@@ -253,7 +233,6 @@ pub(super) fn build(
         discharges: columns,
         transfers,
         releases,
-        entering,
         arrivals,
         inventory,
         reservoir_net,
@@ -312,15 +291,6 @@ fn route(
             .collect();
         Ok((emitted, arrival, transit))
     }
-}
-
-fn pieces(wave: &RiverWave, grid: &[f64]) -> Vec<EnteringFlow> {
-    (grid.windows(2))
-        .map(|w| EnteringFlow {
-            start: w[0],
-            coefficients: wave.coefficients_on(w[0], w[1]),
-        })
-        .collect()
 }
 
 pub(super) fn interior_knots(wave: &RiverWave, a: f64, b: f64) -> &[f64] {
@@ -548,6 +518,26 @@ impl RiverPaths {
     /// River flow where the water enters the reach.
     pub(crate) fn entering(&self, river: usize) -> &RiverWave {
         self.inlet[river].as_ref().unwrap_or(&self.release[river])
+    }
+
+    /// Flow entering a river on each piece between its knots, with the operating interval of
+    /// the piece. The Bernstein coefficients start and end with the values at the ends, and
+    /// the flow never exceeds the largest.
+    pub(crate) fn entering_pieces(
+        &self,
+        river: usize,
+        grid: &[f64],
+    ) -> Vec<(usize, Vec<LinearForm>)> {
+        let wave = self.entering(river);
+        let mut pieces = Vec::new();
+        for (t, w) in grid.windows(2).enumerate() {
+            let mut left = w[0];
+            for &right in interior_knots(wave, w[0], w[1]).iter().chain([&w[1]]) {
+                pieces.push((t, wave.coefficients_on(left, right)));
+                left = right;
+            }
+        }
+        pieces
     }
 
     /// Greatest violation of the bounds between two times, at the knots and

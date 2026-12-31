@@ -150,21 +150,6 @@ fn column(steps: &Range<usize>, step: usize) -> usize {
     steps.start + step
 }
 
-/// Flow into a river between two times, a polynomial in Bernstein form, m³/s. The first and
-/// last coefficients are its values at the ends, and it never exceeds the largest. A ramp
-/// has two, and its mean would hide its peak.
-pub(crate) struct EnteringFlow {
-    pub start: f64,
-    pub coefficients: Vec<LinearForm>,
-}
-
-impl EnteringFlow {
-    pub fn ends(&self) -> impl Iterator<Item = &LinearForm> {
-        let step = (self.coefficients.len() - 1).max(1);
-        self.coefficients.iter().step_by(step)
-    }
-}
-
 pub(crate) struct Routing {
     /// Transport subdivisions at junctions and per operating interval at reservoirs.
     pub transport_substeps: usize,
@@ -176,8 +161,6 @@ pub(crate) struct Routing {
     /// order. Each adds one column after the discharges.
     pub transfers: Vec<TransferEquation>,
     pub releases: Vec<ReleaseSeries>,
-    /// Flow at the head of each river, for its capacity, in pieces of one operating interval.
-    pub entering: Vec<Vec<EnteringFlow>>,
     /// Mean downstream arrival rate, reach by hydraulic cell, m³/s.
     pub arrivals: Vec<Vec<LinearForm>>,
 
