@@ -175,10 +175,7 @@ impl ObjectiveBound {
         if !upper_bound.is_finite() {
             return Err(Error::NoSolution("no finite upper bound".into()));
         }
-        let same_steps = model.reconstruct(&schedule.controls()?).ok();
-        let value = same_steps
-            .filter(|s| s.validation.feasible)
-            .map(|s| s.objective);
+        let value = Some(schedule.objective);
         if let Some(value) = value {
             let accuracy = INCOME * (1e-3 * model.income_unit() + upper_bound.abs());
             if value - upper_bound > accuracy {

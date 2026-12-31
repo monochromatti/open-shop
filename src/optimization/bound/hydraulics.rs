@@ -47,7 +47,7 @@ fn equation(model: &Model, residual: Expr<'_>) {
 pub(crate) struct Network<'a, 'm> {
     pub storage_domain: &'a [Vec<Bounds>],
     pub vertex_domain: &'a [Vec<Bounds>],
-    pub mean_level: &'a [Vec<Bounds>],
+    pub wander: &'a [Vec<Wander<'m>>],
     pub storage: &'a [Vec<Expr<'m>>],
     pub flow: &'a [Vec<Expr<'m>>],
     pub power: &'a [Vec<Expr<'m>>],
@@ -69,15 +69,90 @@ pub(crate) struct PressureVariables<'a, 'm> {
     pub running_unit: Vec<Vec<Expr<'m>>>,
 }
 
+/// How far free flows that vary take the mean volume from the path of constant
+/// flows, as a share of the storage range.
+pub(crate) struct Wander<'m> {
+    pub total: Expr<'m>,
+    /// By straight piece of the path.
+    pub pieces: Vec<Expr<'m>>,
+}
+
+impl<'m> Wander<'m> {
+    fn new(
+        problem: &PreparedProblem<'_>,
+        model: &'m Model,
+        master: &Master<'m>,
+        domains: &StorageDomains,
+        r: usize,
+        t: usize,
+    ) -> Result<Self, Error> {
+        let zero = master.zero;
+        let free = domains.free[r][t];
+        let path = &problem.routing.storage_shape[r][t];
+        let terms: Vec<_> = problem.routing.head_rules[r][t].terms(path).collect();
+        if free.max <= free.min {
+            return Ok(Self {
+                total: zero,
+                pieces: vec![zero; terms.len()],
+            });
+        }
+        let storage = problem.case().system.reservoirs[r].storage;
+        let unit = 3600. * problem.mesh.dt[t] / (storage.max - storage.min);
+        let peak = unit * (free.max - free.min) / 4.;
+        let (pieces, total) = if matches!(
+            problem.routing.head_rules[r][t],
+            crate::river::HeadRule::Chords
+        ) && terms.len() > 1
+        {
+            let pieces: Vec<Expr<'m>> = terms
+                .iter()
+                .map(|_| super::energy::column(model, Bounds::new(-peak, peak)))
+                .collect::<Result<_, _>>()?;
+            let total = pieces
+                .iter()
+                .zip(&terms)
+                .fold(zero, |sum, (w, term)| sum + *w * term.2);
+            (pieces, total)
+        } else {
+            let total = super::energy::column(model, Bounds::new(-peak / 2., peak / 2.))?;
+            (vec![total; terms.len()], total)
+        };
+        let topology = &problem.data.topology;
+        let mut mean = zero;
+        for &(g, sign) in &topology.unit_incidence[r] {
+            if problem.case().system.units[g].pump_characteristic.is_some() {
+                mean = mean + master.flow[[g, t]] * (sign * master.flow_scale);
+            }
+        }
+        for &(e, sign) in &topology.tunnel_incidence[r] {
+            mean = mean + master.tunnel[[e, t]] * (sign * master.flow_scale);
+        }
+        for spare in [mean * -1. + free.max, mean - free.min] {
+            constraint!(model, total <= spare * (unit / 2.));
+            constraint!(model, total * -1. <= spare * (unit / 2.));
+        }
+        if pieces.len() > 1 {
+            constraint!(model, -peak / 2. <= total <= peak / 2.);
+        }
+        Ok(Self { total, pieces })
+    }
+}
+
 /// Storage and tunnel rows of the master in the form the
 /// network equations use: storage fractions and flows in m³/s.
 pub(crate) struct MasterRows<'m> {
+    wander: Vec<Vec<Wander<'m>>>,
     storage: Vec<Vec<Expr<'m>>>,
     tunnel: Vec<Vec<Expr<'m>>>,
 }
 
 impl<'m> MasterRows<'m> {
-    pub fn new(problem: &PreparedProblem<'_>, master: &Master<'m>) -> Self {
+    pub fn new(
+        problem: &PreparedProblem<'_>,
+        model: &'m Model,
+        master: &Master<'m>,
+        domains: &StorageDomains,
+    ) -> Result<Self, Error> {
         let nt = problem.mesh.dt.len();
         let s = &problem.case().system;
         let scaled = |x: &IndexedVar<'m, (usize, usize)>, rows: usize| -> Vec<Vec<Expr<'m>>> {
@@ -89,12 +164,19 @@ impl<'m> MasterRows<'m> {
                 })
                 .collect()
         };
-        Self {
+        Ok(Self {
             storage: (0..s.reservoirs.len())
                 .map(|r| (0..=nt).map(|t| master.storage[[r, t]].into()).collect())
                 .collect(),
             tunnel: scaled(&master.tunnel, s.tunnels.len()),
-        }
+            wander: (0..s.reservoirs.len())
+                .map(|r| {
+                    (0..nt)
+                        .map(|t| Wander::new(problem, model, master, domains, r, t))
+                        .collect::<Result<_, _>>()
+                })
+                .collect::<Result<_, _>>()?,
+        })
     }
 }
 
@@ -110,7 +192,7 @@ impl<'a, 'm> Network<'a, 'm> {
             storage: &rows.storage,
             storage_domain: &storage.cell,
             vertex_domain: &storage.vertex,
-            mean_level: &storage.mean_level,
+            wander: &rows.wander,
             flow: &generation.flow,
             power: &generation.power,
             unit_on: &generation.operating.on,

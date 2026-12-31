@@ -112,7 +112,7 @@ impl PreparedProblem<'_> {
             generation.energy + generation.value + master.inventory_value(self, &model)?;
 
         // Heads, energy and gate positions.
-        let rows = hydraulics::MasterRows::new(self, &master);
+        let rows = hydraulics::MasterRows::new(self, &model, &master, &storage)?;
         let head_unit = commitment::head_unit(self);
         let network = hydraulics::Network::new(&rows, &master, &generation, &storage, head_unit);
         let heads = network.reachable_heads(self)?;
@@ -231,7 +231,10 @@ impl PreparedProblem<'_> {
             // `feasible`, so a lower bound there proves no schedule beats it.
             let linear_scip = narrowed_floor(solve()?);
             upper_bound = smallest(upper_bound, linear_scip);
-            if !closed(upper_bound) && remaining().as_secs_f64() > 0.01 {
+            if std::env::var("COUPLED").is_ok()
+                && !closed(upper_bound)
+                && remaining().as_secs_f64() > 0.01
+            {
                 let pressure = network.constrain_envelopes(self, &model, &heads)?;
                 let gate_cost =
                     network.constrain(self, &model, &pressure, &target_levels, &gates)?;

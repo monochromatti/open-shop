@@ -232,7 +232,12 @@ impl<'m> Network<'_, 'm> {
     ) -> Expr<'m> {
         let path = &problem.routing.storage_shape[r][t];
         let terms: Vec<_> = problem.routing.head_rules[r][t].terms(path).collect();
-        self.path_mean(problem, r, t, &terms)
+        let mean = self.path_mean(problem, r, t, &terms);
+        if terms.len() == 1 {
+            return mean;
+        }
+        let storage = problem.case().system.reservoirs[r].storage;
+        mean + self.wander[r][t].total * (storage.max - storage.min)
     }
 
     /// Mean volume over the parts of the volume path in `terms`, each with
@@ -254,7 +259,13 @@ impl<'m> Network<'_, 'm> {
                 let f = (path[left].0 + path[right].0) / 2.;
                 let straight = self.storage[r][t] * (1. - f) + self.storage[r][t + 1] * f;
                 let curved = (correction(left) + correction(right)) / 2.;
-                sum + (straight * (storage.max - storage.min) + curved) * (weight / whole)
+                let wander = if terms.len() == 1 {
+                    self.wander[r][t].pieces[left.min(self.wander[r][t].pieces.len() - 1)]
+                } else {
+                    self.zero
+                };
+                sum + ((straight + wander) * (storage.max - storage.min) + curved)
+                    * (weight / whole)
             })
     }
 
@@ -711,21 +722,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 .map(LinearTerms::into_owned)
                 .ok_or_else(|| Error::Model("a head estimate must be linear".into()))
         };
-        let mut range = self.domains[step.t][n];
-        if let Some(level) = self.network.mean_level.get(n) {
-            range = Bounds::new(
-                range.min.max(level[step.t].min),
-                range.max.min(level[step.t].max),
-            );
-            // The level cannot fall fast enough for the capacity of a tunnel.
-            if range.min > range.max {
-                let name = &self.problem.case().system.reservoirs[n].name;
-                return Err(Error::Infeasible(format!(
-                    "no reachable level of {name} in hydraulic step {}",
-                    step.t
-                )));
-            }
-        }
+        let range = self.domains[step.t][n];
         Ok(End {
             above: linear(step.head[n].above)?,
             below: linear(step.head[n].below)?,

@@ -507,6 +507,7 @@ impl<'m> Master<'m> {
         model: &'m Model,
         path: &[(f64, crate::numerics::LinearForm)],
         capacity: f64,
+        free: f64,
     ) {
         let discharges = &problem.routing.discharges;
         let units = &problem.data.operating.units;
@@ -514,6 +515,7 @@ impl<'m> Master<'m> {
             // Subtract the chord through the outer volumes. This cancels
             // all held local rates and both hydraulic endpoint variables.
             let fraction = (b - a) / (c - a);
+            let capacity = capacity + free * fraction * (c - b);
             let mut deviation = middle.clone();
             deviation.add_scaled(left, fraction - 1.);
             deviation.add_scaled(right, -fraction);
@@ -603,19 +605,49 @@ impl<'m> Master<'m> {
                         * (range / (3600. * mesh.dt[t]) / flow_scale);
                     constraint!(model, change == net + (river + inflow) / flow_scale);
                     let bounds = operating.reservoirs[node].interval_storage[mesh.interval[t]];
+                    let free = storage_domains.free[node][t];
+                    let mut free_mean = zero;
+                    for &(g, sign) in &topology.unit_incidence[node] {
+                        if system.units[g].pump_characteristic.is_some() {
+                            free_mean = free_mean + flow[[g, t]] * (sign * flow_scale);
+                        }
+                    }
+                    for &(e, sign) in &topology.tunnel_incidence[node] {
+                        free_mean = free_mean + tunnel[[e, t]] * (sign * flow_scale);
+                    }
+                    let seconds = 3600. * mesh.dt[t];
                     self.constrain_storage_swings(
                         problem,
                         model,
                         &routing.storage_shape[node][t],
                         range,
+                        seconds * (free.max - free.min),
                     );
                     for (fraction, correction) in &routing.storage_shape[node][t] {
                         if *fraction > 0. && *fraction < 1. {
                             let state = storage[[node, t]] * (1. - fraction)
                                 + storage[[node, t + 1]] * *fraction
                                 + linear_expression(correction, columns, zero) / range;
-                            constraint!(model, state >= (bounds.min - volume.min) / range);
-                            constraint!(model, state <= (bounds.max - volume.min) / range);
+                            // The free flows reach a volume from the start of the
+                            // step, and the volume at its end from there.
+                            let (least, most) = (
+                                (bounds.min - volume.min) / range,
+                                (bounds.max - volume.min) / range,
+                            );
+                            if free.max > free.min {
+                                let (a, b) = (
+                                    seconds * fraction / range,
+                                    seconds * (1. - fraction) / range,
+                                );
+                                let (up, down) = (free_mean * -1. + free.max, free_mean - free.min);
+                                constraint!(model, state + up * a >= least);
+                                constraint!(model, state + down * b >= least);
+                                constraint!(model, state - down * a <= most);
+                                constraint!(model, state - up * b <= most);
+                                continue;
+                            }
+                            constraint!(model, state >= least);
+                            constraint!(model, state <= most);
                         }
                     }
                 } else {
