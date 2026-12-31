@@ -204,7 +204,8 @@ change only if there was one.
 **A solvable case called infeasible.** If no plan is possible on the steps of the case, dispatch
 may still find a schedule on finer ones. The search did not wait for it when the tree had
 finished first: 80 of 800 runs on a busy machine ended with "no schedule". Now it waits, and
-none of 200 did.
+none of 200 did. The same change settles the case of issue 247, whose best schedule also needs finer
+steps: 83 of 300 runs had ended with 153.13 instead of 198.12, and now none of 300 does.
 
 ## Robustness
 
