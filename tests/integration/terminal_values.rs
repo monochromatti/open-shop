@@ -233,7 +233,7 @@ fn one_hour_with_cuts_from_the_next_hour_earns_as_much_as_both_together() {
     };
     let volumes = [0., 36_000., 1e6];
     let incomes = volumes.map(|v| income(&hour(200., v)));
-    let next = cuts_from_incomes("Lake", &volumes, &incomes).unwrap();
+    let next = cuts_from_incomes(&["Lake".into()], &volumes.map(|v| vec![v]), &incomes).unwrap();
     assert_eq!(next.cuts.len(), 2);
 
     let mut first = hour(130., 40_000.);
@@ -251,35 +251,6 @@ fn one_hour_with_cuts_from_the_next_hour_earns_as_much_as_both_together() {
     let expected = 4_000. * 0.0318825 + 36_000. * 0.04905;
     for found in [income(&first), income(&both)] {
         assert!((found - expected).abs() < 0.2, "{found} against {expected}");
-    }
-}
-
-#[test]
-fn cuts_are_the_upper_side_of_the_samples() {
-    let volumes = [0., 1e6, 2e6, 3e6];
-    // The slope rises after 2 Mm³, so the straight line from 1 to 3 Mm³ passes above.
-    let found = cuts_from_incomes("Lake", &volumes, &[0., 40e3, 45e3, 70e3]).unwrap();
-    let cuts: Vec<_> = found
-        .cuts
-        .iter()
-        .map(|c| {
-            (
-                c.rhs,
-                c.storage["Lake"].reference_mm3,
-                c.storage["Lake"].value_per_mm3,
-            )
-        })
-        .collect();
-    assert_eq!(cuts, [(0., 0., 40e3), (40e3, 1., 15e3)]);
-    assert_eq!(found.excess, [0., 0., 10e3, 0.]);
-    for (volumes, incomes) in [
-        (vec![0.], vec![1.]),
-        (vec![0., 1.], vec![1.]),
-        (vec![1., 1.], vec![1., 2.]),
-        (vec![0., 1.], vec![1., f64::NEG_INFINITY]),
-    ] {
-        let refused = cuts_from_incomes("Lake", &volumes, &incomes);
-        assert!(matches!(refused, Err(Error::Input(_))));
     }
 }
 

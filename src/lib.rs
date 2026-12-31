@@ -8,8 +8,13 @@ mod deadline;
 mod economics;
 mod terminal;
 pub use terminal::{
-    BindingCut, PriceSlice, SampledIncome, StorageCoefficient, TerminalIncome, TerminalValueGroup,
-    WaterValueCut, cuts_from_incomes,
+    BindingCut, PriceSlice, StorageCoefficient, TerminalIncome, TerminalValueGroup, WaterValueCut,
+};
+mod future;
+pub use future::{
+    chain::{Outlook, Persistence},
+    cuts::{SampledIncome, cuts_from_incomes},
+    forecast::DayForecast,
 };
 mod hydraulics;
 mod model;
