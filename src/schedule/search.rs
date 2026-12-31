@@ -8,7 +8,7 @@ use super::{
 use crate::{
     BoundScope, Controls, Error, ObjectiveBound, PreparedProblem, Schedule, ScheduleCase,
     ScheduleTime, SolveOptions, VerifiedSchedule,
-    optimization::bound::{Search, relative_gap},
+    optimization::bound::{Search, gap_reached},
 };
 use std::convert::Infallible;
 
@@ -198,22 +198,20 @@ impl PreparedProblem<'_> {
         trace: &mut Trace<'_>,
     ) -> Result<Found, Error> {
         // A gap finer than the time steps can resolve is not sought unless asked.
-        let target_gap = options
-            .max_relative_gap
-            .unwrap_or(options.time_accuracy.relative_objective);
+        let target_gap = options.gap_target();
         let mut found = self.search_schedule(options, start, target_gap, trace)?;
         // When a gap is requested, linear programs can overestimate generation.
         // With a verified schedule, continue with the spatial model. A failure
         // here keeps the bound from the first pass.
-        if let Some(max_relative_gap) = options.max_relative_gap
+        if (options.max_relative_gap.is_some() || options.max_absolute_gap.is_some())
             && options.scope == BoundScope::Case
             && let (Some(schedule), Ok(relaxation)) = (&found.schedule, &found.relaxation)
-            && relative_gap(relaxation.upper_bound, schedule.objective) > max_relative_gap
+            && !gap_reached(relaxation.upper_bound, schedule.objective, target_gap)
             && trace.deadline.remaining() > 0.01
         {
             let search = Search::Tighten(schedule, relaxation.upper_bound);
             if let Ok(tighter) =
-                self.solve_relaxation(search, trace.deadline, max_relative_gap, &|_| None)
+                self.solve_relaxation(search, trace.deadline, target_gap, &|_| None)
                 && tighter.upper_bound < relaxation.upper_bound
             {
                 found.relaxation = Ok(tighter);

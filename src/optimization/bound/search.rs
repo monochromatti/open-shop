@@ -22,7 +22,7 @@ use super::{
     master::CommandColumns,
     program::Program,
 };
-use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
+use crate::numerics::accuracy::{GAP_SHARE, GapTarget, LINEAR, PHYSICAL};
 use crate::{Bounds, Error, deadline::Deadline};
 use oximo::{
     ScipOptions, ScipSetting,
@@ -61,8 +61,8 @@ struct State {
     dispatcher: Dispatcher,
     /// Largest bound of a complete plan that left the tree for dispatch.
     removed: f64,
-    /// Gap relative to the best verified value at which to stop.
-    gap: f64,
+    /// Distance to the best verified value at which to stop.
+    gap: GapTarget,
     /// The node visited last and how often its relaxation was solved.
     node: usize,
     rounds: usize,
@@ -76,7 +76,7 @@ impl State {
             f64::NEG_INFINITY
         } else {
             // Slightly inside the gap, which is computed again in other units.
-            best + (1. - PHYSICAL) * self.gap * best.abs()
+            best + (1. - PHYSICAL) * self.gap.allowed(best)
         }
     }
 
@@ -98,7 +98,7 @@ impl State {
         } else {
             bound
         };
-        budget(self.gap, income)
+        self.gap.budget(income)
     }
 
     /// Value of the energy a point stores beyond the law of one reservoir.
@@ -358,7 +358,7 @@ pub(super) fn search(
     mut dispatcher: Dispatcher,
     upper: f64,
     deadline: Deadline,
-    gap: f64,
+    gap: GapTarget,
 ) -> Result<f64, Error> {
     let (cost, cost_offset) = {
         let arena = model.arena();

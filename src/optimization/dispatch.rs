@@ -220,12 +220,16 @@ pub(crate) fn build_dispatch(
             + problem.data.terminal.income(
                 &m,
                 zero,
-                |r| *volumes[r].last().unwrap() - s.reservoirs[r].initial_storage,
+                |r| {
+                    let change = *volumes[r].last().unwrap() - s.reservoirs[r].initial_storage;
+                    nlp::linear_expression(&problem.river_water(r, true), &columns, change)
+                },
                 |r| {
                     f.start.map_or(0., |p| {
                         *p.storage[r].last().unwrap() - s.reservoirs[r].initial_storage
                     })
                 },
+                |r| problem.river_water(r, false).constant,
             )?;
     }
     revenue = revenue - river_transition_cost;

@@ -107,6 +107,15 @@ pub(crate) fn relative_gap(upper: f64, value: f64) -> f64 {
     (upper - value) / value.abs().max(1.)
 }
 
+/// Whether a bound is as close to a verified objective as requested.
+pub(crate) fn gap_reached(
+    upper: f64,
+    value: f64,
+    target: crate::numerics::accuracy::GapTarget,
+) -> bool {
+    relative_gap(upper, value) <= target.relative || upper - value <= target.absolute
+}
+
 /// Scope of the objective bound. Case-level prescriptions apply in either scope.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

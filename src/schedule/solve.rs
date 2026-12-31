@@ -17,7 +17,7 @@ use super::{
     outcome::{SearchEvent, SearchLog, SearchStep, Trial, excess},
     search::{Progress, Start},
 };
-use crate::optimization::bound::{Candidate, Known, Relaxation, Search, relative_gap};
+use crate::optimization::bound::{Candidate, Known, Relaxation, Search, gap_reached};
 use crate::{
     Controls, Error, PreparedProblem, Schedule, ScheduleTime, SolveOptions, VerifiedSchedule,
     deadline::Deadline,
@@ -84,7 +84,7 @@ impl PreparedProblem<'_> {
         &self,
         options: &SolveOptions,
         start: Option<&Start>,
-        max_relative_gap: f64,
+        target_gap: crate::numerics::accuracy::GapTarget,
         trace: &mut Trace<'_>,
     ) -> Result<Found, Error> {
         let deadline = trace.deadline;
@@ -144,18 +144,18 @@ impl PreparedProblem<'_> {
             than.as_ref().is_none_or(|b| plan.objective > b.objective)
         };
         let (mut relaxation, found) =
-            self.search_plans(first, options, max_relative_gap, trace, deadline, None);
+            self.search_plans(first, options, target_gap, trace, deadline, None);
         best = found.filter(|plan| better(plan, &best)).or(best);
         // The first schedule narrows the volumes that a better one can reach.
         if cold
             && let (Ok(bound), Some(plan)) = (&mut relaxation, &best)
-            && relative_gap(bound.upper_bound, plan.objective) > max_relative_gap
+            && !gap_reached(bound.upper_bound, plan.objective, target_gap)
             && deadline.remaining() > 0.
         {
             let again = Search::Improve(plan, options.scope);
             let known = bound.known.take();
             let (closer, found) =
-                self.search_plans(again, options, max_relative_gap, trace, deadline, known);
+                self.search_plans(again, options, target_gap, trace, deadline, known);
             if let Ok(closer) = closer {
                 bound.upper_bound = bound.upper_bound.min(closer.upper_bound);
             }
@@ -246,7 +246,7 @@ impl PreparedProblem<'_> {
         &self,
         search: Search<'_>,
         options: &SolveOptions,
-        max_relative_gap: f64,
+        target_gap: crate::numerics::accuracy::GapTarget,
         trace: &mut Trace<'_>,
         deadline: Deadline,
         known: Option<Known>,
@@ -294,7 +294,7 @@ impl PreparedProblem<'_> {
             }
             value
         };
-        let relaxation = self.relax(search, deadline, max_relative_gap, &dispatch, known);
+        let relaxation = self.relax(search, deadline, target_gap, &dispatch, known);
         (relaxation, shared.into_inner().unwrap().1)
     }
 

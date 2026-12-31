@@ -14,8 +14,9 @@ pub struct TerminalValueGroup {
     pub name: String,
     /// One price-independent slice or strictly increasing price levels.
     pub slices: Vec<PriceSlice>,
-    /// River name to eventual reservoir. Use its initial binding cut slopes
-    /// for water in transit. Omit a river to retain its own water value.
+    /// River name to the reservoir that its water will reach. The cuts then value the
+    /// water still in the river together with the water in that reservoir. Omit a river
+    /// to retain its own water value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub transit_to: BTreeMap<String, String>,
 }
@@ -146,7 +147,10 @@ pub(crate) struct TerminalValues {
     pub grouped: Vec<bool>,
     /// Per-reservoir coefficient carried by the conserved-flux objective.
     pub linear: Vec<f64>,
+    /// The same by river.
     pub transit: Vec<f64>,
+    /// The grouped reservoir that receives the water of each river.
+    pub destination: Vec<Option<usize>>,
     groups: Vec<Group>,
 }
 
@@ -164,7 +168,7 @@ struct Slice {
 }
 
 struct Plane {
-    /// Difference from the minimum at initial storage.
+    /// Difference from the minimum at initial storage, without river water.
     offset: f64,
     slopes: Vec<(usize, f64)>,
 }
@@ -172,6 +176,7 @@ struct Plane {
 struct ReservoirData {
     index: usize,
     initial: f64,
+    /// Greatest change of the storage and the river water that it will receive, m³.
     range: f64,
     weekly_inflow: f64,
 }
@@ -263,13 +268,14 @@ impl TerminalValues {
             .iter()
             .map(|river| river.water_value)
             .collect();
-        let mut assigned = BTreeSet::new();
+        let mut destination = vec![None; transit.len()];
         if case.terminal_values.is_empty() {
             return Ok(Self {
                 grouped,
                 linear,
                 groups,
                 transit,
+                destination,
             });
         }
         let end = *case.grid.last().unwrap();
@@ -283,7 +289,7 @@ impl TerminalValues {
                 / (end - start)
         };
         let price = mean(&operating.prices);
-        let lakes: BTreeMap<_, _> = reservoirs
+        let mut lakes: BTreeMap<_, _> = reservoirs
             .iter()
             .enumerate()
             .map(|(index, r)| {
@@ -336,6 +342,24 @@ impl TerminalValues {
                     "expected nonempty cuts and increasing finite price levels",
                 ));
             }
+            let mut arriving = Vec::new();
+            for (river, lake) in &group.transit_to {
+                let edge = (case.system.rivers.iter())
+                    .position(|r| &r.name == river)
+                    .ok_or_else(|| invalid("unknown river for transit valuation"))?;
+                if destination[edge].is_some() || !first.storage.contains_key(lake) {
+                    return Err(invalid(
+                        "duplicate river or transit destination outside group",
+                    ));
+                }
+                let reach = &case.system.rivers[edge];
+                let hours = reach.transport.longest_delay().min(end - case.grid[0]);
+                let target = lakes.get_mut(lake.as_str()).unwrap();
+                target.range += 3600. * reach.capacity * hours;
+                destination[edge] = Some(target.index);
+                transit[edge] = 0.;
+                arriving.push((edge, target.index));
+            }
             let mut selected = Vec::new();
             for (i, slice) in slices.iter().enumerate() {
                 let weight = weight(slices, i, price);
@@ -346,37 +370,13 @@ impl TerminalValues {
                     if let [plane] = prepared.planes.as_slice() {
                         for &(r, m) in &plane.slopes {
                             linear[r] += weight * m;
+                            for &(edge, _) in arriving.iter().filter(|a| a.1 == r) {
+                                transit[edge] += weight * m;
+                            }
                         }
                     }
                     selected.push(prepared);
                 }
-            }
-            for (river, lake) in &group.transit_to {
-                if !assigned.insert(river) || !first.storage.contains_key(lake) {
-                    return Err(invalid(
-                        "duplicate river or transit destination outside group",
-                    ));
-                }
-                let edge = case
-                    .system
-                    .rivers
-                    .iter()
-                    .position(|r| &r.name == river)
-                    .ok_or_else(|| invalid("unknown river for transit valuation"))?;
-                let r = lakes[lake.as_str()].index;
-                transit[edge] = selected
-                    .iter()
-                    .map(|s| {
-                        let (active, _) = s.minimum(&|_| 0.);
-                        let slope = s.planes[active]
-                            .slopes
-                            .iter()
-                            .find(|(i, _)| *i == r)
-                            .unwrap()
-                            .1;
-                        s.weight * slope
-                    })
-                    .sum();
             }
             groups.push(Group {
                 name: group.name.clone(),
@@ -388,10 +388,17 @@ impl TerminalValues {
             linear,
             groups,
             transit,
+            destination,
         })
     }
 
-    pub fn evaluate(&self, change: impl Fn(usize) -> f64) -> Vec<TerminalIncome> {
+    /// Income of each group. `change` is the final storage less the initial one, plus the
+    /// river water that will arrive, by reservoir, and `before` the river water at the start.
+    pub fn evaluate(
+        &self,
+        change: impl Fn(usize) -> f64,
+        before: impl Fn(usize) -> f64,
+    ) -> Vec<TerminalIncome> {
         self.groups
             .iter()
             .map(|g| {
@@ -401,7 +408,7 @@ impl TerminalValues {
                 for slice in &g.slices {
                     let (index, value) = slice.minimum(&change);
                     end_value += slice.weight * (slice.initial + value);
-                    delta += slice.weight * value;
+                    delta += slice.weight * (value - slice.minimum(&before).1);
                     binding.push(BindingCut {
                         price: slice.price,
                         weight: slice.weight,
@@ -430,13 +437,15 @@ impl TerminalValues {
     }
 
     /// Maximize a separate income variable under each selected lower envelope.
-    /// A single plane needs no auxiliary variable or constraint.
+    /// A single plane needs no auxiliary variable or constraint. `change` and `before`
+    /// are as in `evaluate`, and `initial` is a guess of the change.
     pub fn income<'m>(
         &self,
         model: &'m oximo::Model,
         zero: oximo::expr::Expr<'m>,
         change: impl Fn(usize) -> oximo::expr::Expr<'m>,
         initial: impl Fn(usize) -> f64,
+        before: impl Fn(usize) -> f64,
     ) -> Result<oximo::expr::Expr<'m>, Error> {
         use oximo::prelude::*;
         let mut total = zero;
@@ -450,13 +459,14 @@ impl TerminalValues {
                     .fold(zero + plane.offset, |sum, &(r, m)| sum + change(r) * m)
             };
             // The minimum of affine functions varies by at most the largest
-            // variation of a constituent plane over the storage box.
+            // variation of a constituent plane over the storage and river water.
+            let start = slice.minimum(&before).1;
             let y = terminal_income[[k]];
             model.set_initial(y, (slice.minimum(&initial).1 / slice.scale).clamp(-1., 1.))?;
             for plane in &slice.planes {
                 constraint!(model, y <= affine(plane) / slice.scale);
             }
-            total = total + y * (slice.weight * slice.scale);
+            total = total + y * (slice.weight * slice.scale) - slice.weight * start;
         }
         Ok(total)
     }

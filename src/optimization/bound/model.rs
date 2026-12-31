@@ -5,15 +5,15 @@ use super::{
     cuts::{Cut, EnergyRows},
     dispatcher::{Dispatch, Dispatcher, Laws, Start},
     dual::Priced,
+    gap_reached,
     gates::Gates,
     hydraulics,
     linearized::LocalLaws,
     master::CommandColumns,
     program::Program,
-    relative_gap,
     search::{order_equal_units, search},
 };
-use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
+use crate::numerics::accuracy::{GAP_SHARE, GapTarget, LINEAR, PHYSICAL};
 use crate::optimization::{commitment, master::Master};
 use crate::{Controls, Error, PreparedProblem, deadline::Deadline};
 use oximo::{ScipOptions, prelude::*, solvers::Scip};
@@ -36,7 +36,7 @@ fn objective_upper_bound(dual: Option<f64>, scale: f64) -> Option<f64> {
 fn solver_options(
     time_limit: Duration,
     feasible: Option<f64>,
-    max_relative_gap: f64,
+    target_gap: GapTarget,
     scale: f64,
 ) -> ScipOptions {
     let options = ScipOptions::default()
@@ -57,9 +57,9 @@ fn solver_options(
     // the verified objective already provides a lower bound. Stop
     // when the dual bound alone meets the requested tolerance.
     if let Some(value) = feasible
-        && max_relative_gap > 0.
+        && (target_gap.relative > 0. || target_gap.absolute > 0.)
     {
-        let target = value + max_relative_gap * value.abs().max(1.);
+        let target = value + target_gap.allowed(value.abs().max(1.));
         let limit = (target - bound_margin(target)) / scale;
         if limit.is_finite() {
             options.real_param("limits/dual", limit)
@@ -84,10 +84,10 @@ impl PreparedProblem<'_> {
         &self,
         search: Search<'_>,
         deadline: Deadline,
-        max_relative_gap: f64,
+        target_gap: GapTarget,
         dispatch: &Dispatch<'_>,
     ) -> Result<Relaxation, Error> {
-        self.relax(search, deadline, max_relative_gap, dispatch, None)
+        self.relax(search, deadline, target_gap, dispatch, None)
     }
 
     /// With a verified schedule, the relaxation is solved roughly first, for
@@ -97,7 +97,7 @@ impl PreparedProblem<'_> {
         &self,
         search: Search<'_>,
         deadline: Deadline,
-        max_relative_gap: f64,
+        target_gap: GapTarget,
         dispatch: &Dispatch<'_>,
         known: Option<Known>,
     ) -> Result<Relaxation, Error> {
@@ -136,7 +136,7 @@ impl PreparedProblem<'_> {
             energy,
             income_unit,
             feasible,
-            gap: max_relative_gap,
+            gap: target_gap,
         };
         cuts.add(cuts.energy.initial());
         let learn = |value: f64, (upper, prices): &Bound| {
@@ -152,7 +152,7 @@ impl PreparedProblem<'_> {
             && let Some(rough) = cuts.priced(deadline)
         {
             let known = Some(learn(value, &rough));
-            return self.relax(search, deadline, max_relative_gap, dispatch, known);
+            return self.relax(search, deadline, target_gap, dispatch, known);
         }
         let known_bound = known.as_ref().map(|k| k.upper_bound);
         let prior = match search {
@@ -197,7 +197,7 @@ impl PreparedProblem<'_> {
         let linear_bound = linear.as_ref().map(|l| l.0);
         let mut upper_bound = smallest(smallest(prior, known_bound), linear_bound);
         let mut coupled_upper_bound = None;
-        let closed = |bound: Option<f64>| matches!((bound, feasible), (Some(b), Some(v)) if relative_gap(b, v) <= max_relative_gap);
+        let closed = |bound: Option<f64>| matches!((bound, feasible), (Some(b), Some(v)) if gap_reached(b, v, target_gap));
         if let (Some(known), Some(bound), Some(value)) = (&known, &linear, feasible)
             && !closed(upper_bound)
             && known.upper_bound - bound.0 > GAP_SHARE * (bound.0 - value)
@@ -209,11 +209,11 @@ impl PreparedProblem<'_> {
                 range.min = range.min.max(before.min);
                 range.max = range.max.min(before.max);
             }
-            return self.relax(search, deadline, max_relative_gap, dispatch, Some(closer));
+            return self.relax(search, deadline, target_gap, dispatch, Some(closer));
         }
         let mut solver = Scip::new();
         let mut solve = || -> Result<Option<f64>, Error> {
-            let options = solver_options(remaining(), feasible, max_relative_gap, income_unit);
+            let options = solver_options(remaining(), feasible, target_gap, income_unit);
             let result = solver
                 .solve(&model, &options)
                 .map_err(|error| Error::Solver(error.to_string()))?;
@@ -270,7 +270,7 @@ struct Cuts<'a> {
     income_unit: f64,
     /// Verified objective.
     feasible: Option<f64>,
-    gap: f64,
+    gap: GapTarget,
 }
 
 impl Cuts<'_> {
@@ -294,6 +294,10 @@ impl Cuts<'_> {
             deadline.within(Instant::now(), deadline.remaining() * PRICED_CUT_TIME_SHARE);
         let mut best: Option<Bound> = None;
         let mut accuracy = GAP_SHARE * GAP_SHARE;
+        let coarse = GapTarget {
+            relative: self.gap.relative.max(accuracy),
+            ..self.gap
+        };
         for round in 0..PRICED_CUT_ROUNDS {
             let limit = if round == 0 { deadline } else { cut_limit };
             let Some(program) = Program::new(self.model, self.implied_upper, accuracy) else {
@@ -314,7 +318,7 @@ impl Cuts<'_> {
             if round + 1 == PRICED_CUT_ROUNDS || cut_limit.check().is_err() {
                 break;
             }
-            let allowed = budget(self.gap.max(GAP_SHARE * GAP_SHARE), value);
+            let allowed = coarse.budget(value);
             let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
             if rows.is_empty() {
                 break;
@@ -339,7 +343,7 @@ impl Cuts<'_> {
         // A linear program between cuts only shows where to cut and which
         // plan to try, so each is solved ten times as accurately as the one
         // before. Successive bounds are compared to a share of the gap.
-        let finest = GAP_SHARE * budget(self.gap, 1.);
+        let finest = GAP_SHARE * self.gap.in_units(self.income_unit).budget(1.);
         let mut accuracy = GAP_SHARE * GAP_SHARE;
         for _ in 0..CUT_ROUNDS {
             if limit.check().is_err() {
@@ -373,7 +377,7 @@ impl Cuts<'_> {
             if !more {
                 break;
             }
-            let allowed = budget(self.gap, self.feasible.unwrap_or(bound));
+            let allowed = self.gap.budget(self.feasible.unwrap_or(bound));
             let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
             let settled = rows.is_empty() || (last - bound).abs() <= allowed;
             if accuracy <= finest && settled {
@@ -450,7 +454,7 @@ impl Cuts<'_> {
             if let Some(start) = waiting {
                 dispatcher.complete(start);
             }
-            let accuracy = GAP_SHARE * budget(self.gap, 1.);
+            let accuracy = GAP_SHARE * self.gap.in_units(self.income_unit).budget(1.);
             let program = Program::new(self.model, self.implied_upper, accuracy);
             search(
                 self.model,
@@ -460,7 +464,7 @@ impl Cuts<'_> {
                 dispatcher,
                 smallest(known, upper).unwrap_or(f64::INFINITY),
                 deadline,
-                self.gap,
+                self.gap.in_units(self.income_unit),
             )
             .map(|bound| (bound, None))
         })?;

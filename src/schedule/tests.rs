@@ -801,7 +801,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         .solve_relaxation(
             Search::Tighten(schedule, bound.upper_bound),
             expired,
-            0.,
+            Default::default(),
             &|_| None,
         )
         .unwrap();
@@ -811,7 +811,7 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         problem.solve_relaxation(
             Search::Bound(schedule, BoundScope::Case),
             expired,
-            0.,
+            Default::default(),
             &|_| None,
         ),
         Err(Error::TimeLimit)

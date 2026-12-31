@@ -47,7 +47,8 @@ pub fn volume_water_value(
 /// revenue. Inventory values measure changes over the scheduling horizon.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ObjectiveComponents {
-    /// The changes for these groups are included in reservoir_value.
+    /// The changes for these groups are included in reservoir_value, also those of
+    /// river water that the groups value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_income: Vec<crate::TerminalIncome>,
     /// Generation revenue less the cost of electricity used for pumping.

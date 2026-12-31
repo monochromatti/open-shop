@@ -154,6 +154,16 @@ impl Default for RiverTransport {
     }
 }
 impl RiverTransport {
+    /// Hours after which a release has left the river.
+    pub(crate) fn longest_delay(&self) -> f64 {
+        match self {
+            Self::Fixed { delay } => *delay,
+            Self::Distributed { curves } => curves
+                .iter()
+                .map(|c| *c.edges().last().unwrap())
+                .fold(0., f64::max),
+        }
+    }
     pub(crate) fn fixed_delay(&self) -> Option<f64> {
         match self {
             Self::Fixed { delay } => Some(*delay),
