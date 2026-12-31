@@ -48,6 +48,8 @@ pub(crate) struct Network<'a, 'm> {
     pub storage_domain: &'a [Vec<Bounds>],
     pub vertex_domain: &'a [Vec<Bounds>],
     pub wander: &'a [Vec<Wander<'m>>],
+    pub leads: &'a [Vec<Expr<'m>>],
+    pub inlet: &'a [f64],
     pub storage: &'a [Vec<Expr<'m>>],
     pub flow: &'a [Vec<Expr<'m>>],
     pub power: &'a [Vec<Expr<'m>>],
@@ -132,7 +134,12 @@ impl<'m> Wander<'m> {
         for &(e, sign) in &topology.tunnel_incidence[r] {
             mean = mean + master.tunnel[[e, t]] * (sign * master.flow_scale);
         }
-        for spare in [mean * -1. + free.max, mean - free.min] {
+        let spare = if domains.inlet[r] > 0. {
+            vec![]
+        } else {
+            vec![mean * -1. + free.max, mean - free.min]
+        };
+        for spare in spare {
             constraint!(model, total <= spare * (unit / 2.));
             constraint!(model, total * -1. <= spare * (unit / 2.));
         }
@@ -146,6 +153,8 @@ impl<'m> Wander<'m> {
 /// Storage and tunnel rows of the master in the form the
 /// network equations use: storage fractions and flows in m³/s.
 pub(crate) struct MasterRows<'m> {
+    leads: Vec<Vec<Expr<'m>>>,
+    inlet: Vec<f64>,
     wander: Vec<Vec<Wander<'m>>>,
     storage: Vec<Vec<Expr<'m>>>,
     tunnel: Vec<Vec<Expr<'m>>>,
@@ -170,6 +179,8 @@ impl<'m> MasterRows<'m> {
                 .collect()
         };
         Ok(Self {
+            leads: master.leads.clone(),
+            inlet: domains.inlet.clone(),
             storage: (0..s.reservoirs.len())
                 .map(|r| (0..=nt).map(|t| master.storage[[r, t]].into()).collect())
                 .collect(),
@@ -198,6 +209,8 @@ impl<'a, 'm> Network<'a, 'm> {
             storage_domain: &storage.cell,
             vertex_domain: &storage.vertex,
             wander: &rows.wander,
+            leads: &rows.leads,
+            inlet: &rows.inlet,
             flow: &generation.flow,
             power: &generation.power,
             unit_on: &generation.operating.on,

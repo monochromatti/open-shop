@@ -897,7 +897,9 @@ impl<'a, 'm> Account<'a, 'm> {
         // Rate, its range at every instant, mean head and share of the step.
         let mut pieces: Vec<(LinearForm, Bounds, Head<'m>, f64)> = Vec::new();
         let mut total = network.zero;
-        if matches!(rule, crate::river::HeadRule::Chords) {
+        let varying = network.inlet[r] > 0.;
+        let seconds_lead = (network.leads[r][t + 1] - network.leads[r][t]) / seconds;
+        if matches!(rule, crate::river::HeadRule::Chords) && !varying {
             for term in &terms {
                 let &(left, right, weight) = term;
                 let head = self.lake_head(r, t, network.path_mean(problem, r, t, &[*term]))?;
@@ -951,15 +953,15 @@ impl<'a, 'm> Account<'a, 'm> {
             pieces.push((arrivals, rate, head, 1.));
         }
         let released = withdrawals.bounds(ranges);
-        for (form, bounds, head, weight) in
+        for (form, bounds, head, weight, lead) in
             pieces.into_iter().flat_map(|(rate, bounds, head, weight)| {
                 [
-                    (rate, bounds, head, weight),
-                    (withdrawals.clone(), released, head, weight),
+                    (rate, bounds, head, weight, seconds_lead),
+                    (withdrawals.clone(), released, head, weight, network.zero),
                 ]
             })
         {
-            if form.coefficients.is_empty() {
+            if form.coefficients.is_empty() && !varying {
                 let h = if form.constant >= 0. {
                     head.above
                 } else {
@@ -971,7 +973,7 @@ impl<'a, 'm> Account<'a, 'm> {
             let most = bounds.min.abs().max(bounds.max.abs());
             let pad = LINEAR * most.max(1.);
             let bounds = Bounds::new(bounds.min - pad, bounds.max + pad);
-            let q = linear_expression(&form, network.columns, network.zero);
+            let q = linear_expression(&form, network.columns, network.zero) + lead;
             let high = head.range.min.abs().max(head.range.max.abs());
             let span = (most + pad) * high / s;
             let arriving = column(self.model, Bounds::new(-span, span))?;

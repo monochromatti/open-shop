@@ -608,6 +608,8 @@ pub(crate) struct StorageDomains {
     pub cell: Vec<Vec<Bounds>>,
     /// Net inflow over each step through flows that follow the levels, m³/s.
     pub free: Vec<Vec<Bounds>>,
+    /// Greatest arrival through rivers from flows that follow the levels, m³/s.
+    pub inlet: Vec<f64>,
 }
 
 pub(crate) fn tog(c: char) -> bool {
@@ -618,6 +620,7 @@ struct TunnelInflow<'a> {
     problem: &'a PreparedProblem<'a>,
     flow: &'a [Bounds],
     r: usize,
+    inlet: f64,
     t: usize,
     /// Head of every node over the step.
     heads: &'a [Bounds],
@@ -662,7 +665,8 @@ impl TunnelInflow<'_> {
                 let c = c.bounds(self.flow);
                 if least { c.max } else { -c.min }
             })
-            .fold(0., f64::max);
+            .fold(0., f64::max)
+            + 0.25 * seconds * self.inlet;
         // `side` turns both limits into the least of `side * V`.
         let gain = |u: f64| {
             let level = level.trial_level(side * (u + swing));
@@ -727,6 +731,11 @@ impl StorageDomains {
                     + 32. * f64::EPSILON * storage.min.abs().max(storage.max.abs())
             })
             .collect();
+        let inlets = super::timing::inlets(problem);
+        let inlet: Vec<f64> = inlets
+            .iter()
+            .map(|i| super::timing::greatest_rate(problem, i, flow))
+            .collect();
         let mut vertex: Vec<Vec<Bounds>> = Vec::with_capacity(nr);
         // Net inflow other than through tunnels.
         let mut rest: Vec<Vec<Bounds>> = Vec::with_capacity(nr);
@@ -744,6 +753,9 @@ impl StorageDomains {
                 let net = routing.reservoir_net[r][t]
                     .bounds(flow)
                     .add_scaled(1., Bounds::new(inflow, inflow));
+                let lead = |k| super::timing::greatest_lead(problem, &inlets[r], flow, k);
+                let shift = inlet[r].min((lead(t) + lead(t + 1)) / (3600. * mesh.dt[t]));
+                let net = Bounds::new(net.min - shift, net.max + shift);
                 topology.unit_incidence[r]
                     .iter()
                     .fold(net, |net, &(g, sign)| {
@@ -767,6 +779,7 @@ impl StorageDomains {
                                 r,
                                 t,
                                 heads: &[],
+                                inlet: 0.,
                             }
                             .at(None),
                         );
@@ -777,7 +790,14 @@ impl StorageDomains {
             .collect();
         // Free flows can vary within a step.
         let free: Vec<Vec<Bounds>> = (0..nr)
-            .map(|r| (0..nt).map(|t| free_inflow(problem, flow, r, t)).collect())
+            .map(|r| {
+                (0..nt)
+                    .map(|t| {
+                        let net = free_inflow(problem, flow, r, t);
+                        Bounds::new(net.min - inlet[r], net.max + inlet[r])
+                    })
+                    .collect()
+            })
             .collect();
         // Volumes that a lake can have during a step.
         let during = |r: usize, t: usize, volume: &[Bounds]| {
@@ -824,6 +844,7 @@ impl StorageDomains {
                     r,
                     t,
                     heads: &heads,
+                    inlet: inlet[r],
                 };
                 let start = vertex[r][t];
                 let least = tunnels.limit(start, rest[r][t], true) - pads[r];
@@ -858,7 +879,12 @@ impl StorageDomains {
             }
             cell.push((0..nt).map(|t| during(r, t, volume)).collect());
         }
-        Ok(Self { vertex, cell, free })
+        Ok(Self {
+            vertex,
+            cell,
+            free,
+            inlet,
+        })
     }
 }
 

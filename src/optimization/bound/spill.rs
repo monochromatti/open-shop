@@ -196,7 +196,8 @@ impl<'m> Network<'_, 'm> {
                     continue;
                 };
                 let path = &problem.routing.storage_shape[r][t];
-                let straight = path.len() == 2
+                let straight = self.inlet[r] == 0.
+                    && path.len() == 2
                     && path
                         .iter()
                         .all(|(_, c)| c.coefficients.is_empty() && c.constant == 0.)

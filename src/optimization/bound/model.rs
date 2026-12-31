@@ -114,7 +114,7 @@ impl PreparedProblem<'_> {
                 model.resolved_variables().len(),
             ))
         };
-        let (master, generation) = Master::new(self, &model, fixed.as_deref())?;
+        let (mut master, generation) = Master::new(self, &model, fixed.as_deref())?;
         stage("commit");
         let storage = master.water_balance(self, &model, known.as_ref().map(|k| &k.volumes[..]))?;
         stage("water");

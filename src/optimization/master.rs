@@ -60,6 +60,9 @@ pub(crate) struct Master<'m> {
     pub(crate) on: Matrix<'m>,
     pub(crate) start: Matrix<'m>,
     pub(crate) plant_on: Matrix<'m>,
+    /// By lake and vertex, see `bound::timing`.
+    pub(crate) leads: Vec<Vec<Expr<'m>>>,
+    lead_value: Expr<'m>,
     pub(crate) zero: Expr<'m>,
     pub(crate) flow_scale: f64,
     pub(crate) columns: Vec<Expr<'m>>,
@@ -102,7 +105,8 @@ impl<'m> Master<'m> {
         problem: &PreparedProblem<'_>,
         model: &'m Model,
     ) -> Result<Expr<'m>, Error> {
-        let scalar = linear_expression(&problem.water_value, &self.columns, self.zero);
+        let scalar =
+            linear_expression(&problem.water_value, &self.columns, self.zero) + self.lead_value;
         if !problem.data.terminal.has_envelopes() {
             return Ok(scalar);
         }
@@ -174,6 +178,8 @@ impl<'m> Master<'m> {
             on,
             start,
             plant_on,
+            leads: vec![],
+            lead_value: zero,
             zero,
             flow_scale,
             columns: vec![],
@@ -553,11 +559,13 @@ impl<'m> Master<'m> {
     }
 
     pub(crate) fn water_balance(
-        &self,
+        &mut self,
         problem: &PreparedProblem<'_>,
         model: &'m Model,
         volumes: Option<&[Vec<Bounds>]>,
     ) -> Result<StorageDomains, Error> {
+        (self.leads, self.lead_value) =
+            crate::optimization::bound::timing::leads(problem, model, self)?;
         let Self {
             storage,
             flow,
@@ -565,7 +573,7 @@ impl<'m> Master<'m> {
             columns,
             column_bounds,
             ..
-        } = self;
+        } = &*self;
         let (zero, flow_scale) = (self.zero, self.flow_scale);
         let case = problem.case();
         let system = &case.system;
@@ -603,7 +611,8 @@ impl<'m> Master<'m> {
                     let volume = &reservoir.storage;
                     let range = volume.max - volume.min;
                     let inflow = operating.reservoirs[node].inflow[mesh.interval[t]];
-                    let river = linear_expression(&routing.reservoir_net[node][t], columns, zero);
+                    let river = linear_expression(&routing.reservoir_net[node][t], columns, zero)
+                        + (self.leads[node][t + 1] - self.leads[node][t]) / (3600. * mesh.dt[t]);
                     let change = (storage[[node, t + 1]] - storage[[node, t]])
                         * (range / (3600. * mesh.dt[t]) / flow_scale);
                     constraint!(model, change == net + (river + inflow) / flow_scale);
@@ -645,7 +654,12 @@ impl<'m> Master<'m> {
                                     seconds * fraction / range,
                                     seconds * (1. - fraction) / range,
                                 );
-                                let (up, down) = (free_mean * -1. + free.max, free_mean - free.min);
+                                let (up, down) = if storage_domains.inlet[node] > 0. {
+                                    let all = zero + (free.max - free.min);
+                                    (all, all)
+                                } else {
+                                    (free_mean * -1. + free.max, free_mean - free.min)
+                                };
                                 constraint!(model, state + up * a >= least);
                                 constraint!(model, state + down * b >= least);
                                 constraint!(model, state - down * a <= most);

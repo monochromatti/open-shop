@@ -50,6 +50,7 @@ mod relaxation;
 mod search;
 mod spill;
 mod surface;
+pub(crate) mod timing;
 
 pub(crate) use master::Candidate;
 
