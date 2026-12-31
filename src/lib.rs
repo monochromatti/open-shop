@@ -12,9 +12,11 @@ pub use terminal::{
 };
 mod future;
 pub use future::{
+    FutureError, FutureValue, StorageSamples,
     chain::{Outlook, Persistence},
     cuts::{SampledIncome, cuts_from_incomes},
     forecast::DayForecast,
+    value_future,
 };
 mod hydraulics;
 mod model;

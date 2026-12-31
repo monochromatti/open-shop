@@ -95,6 +95,17 @@ impl DayForecast {
         (nodes, values)
     }
 
+    /// Mean of the forecast over the day.
+    pub fn mean(&self) -> Result<f64, Error> {
+        self.validate()?;
+        Ok(match self {
+            Self::Percentiles { .. } => mean(&self.bands(&[0., 1.])[0]),
+            Self::Ensemble { members } => {
+                members.iter().map(|m| mean(m)).sum::<f64>() / members.len() as f64
+            }
+        })
+    }
+
     /// Standard normal score of a course in this forecast, by its mean. Values that
     /// several percentiles or members share count half below and half above.
     pub fn score(&self, outcome: &[f64]) -> Result<f64, Error> {
@@ -202,7 +213,7 @@ pub(super) fn normal_quantile(p: f64) -> f64 {
         -3.969683028665376e1,
         2.209460984245205e2,
         -2.759285104469687e2,
-        1.383577518672690e2,
+        1.38357751867269e2,
         -3.066479806614716e1,
         2.506628277459239,
     ];
