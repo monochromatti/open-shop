@@ -50,6 +50,18 @@ impl<'a> Problem<'a> {
         Ok(Self { problem })
     }
 
+    /// The same case and decisions on the time steps of a schedule. The steps of
+    /// all pressure systems are merged, so a system can get finer ones than it had.
+    ///
+    /// A bound on these steps concerns the schedule even if it needs finer steps than
+    /// the case. Only if merging them puts it just past a limit is there still no
+    /// gap. Bounds on different steps are not comparable, so use one
+    /// such problem to compare schedules.
+    pub fn with_steps_of(&self, schedule: &Schedule) -> Result<Problem<'a>, Error> {
+        let problem = self.problem.with_steps_of(schedule)?;
+        Ok(Problem { problem })
+    }
+
     pub fn case(&self) -> &ScheduleCase {
         self.problem.case()
     }
@@ -111,7 +123,8 @@ impl<'a> Problem<'a> {
         self.problem.validate_replay(schedule, accuracy)
     }
 
-    /// Bound the objective on the time steps of the case and compare a schedule.
+    /// Bound the objective on the time steps of the problem and compare a schedule.
+    /// There is no gap if the schedule needs finer steps: see [`Self::with_steps_of`].
     /// The time allowance is for the bound alone.
     pub fn objective_bound(
         &self,

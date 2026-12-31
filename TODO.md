@@ -10,9 +10,8 @@ keeps the smaller points that have no issue.
   ([#112](https://github.com/monochromatti/straum/issues/112)).
 - Within a few seconds, small watercourses can miss their best plan, depending on
   which thread finishes first. Compare versions over repeated runs.
-- A schedule that misses a limit on the time steps of the case is compared with
-  the bound by its income on finer steps, so its gap contains the error of the
-  time steps. `value_on_case_steps` is then `None`. Separate the two.
+- Search on finer time steps when the case needs them
+  ([#248](https://github.com/monochromatti/straum/issues/248)).
 
 ## Model and data
 

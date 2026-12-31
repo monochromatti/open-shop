@@ -139,13 +139,13 @@ not between them.
 
 `problem.objective_bound(&schedule, BoundScope::Case, seconds)?` reconstructs
 the schedule and bounds the income of every schedule on the time steps of the
-case. With a verified plan and finite variable bounds, PIQP first prices the
+problem, which are those of the case unless `with_steps_of` made it. With a verified plan and finite variable bounds, PIQP first prices the
 continuous relaxation of the linear master, and Straum recomputes an upper
 bound from those row prices, including any residual in the dual equations.
 SCIP can tighten it within the remaining allowance.
 `BoundScope::ScheduleUnitCommitment` fixes the supplied unit states; both scopes
-enforce case prescriptions. The report gives the reconstructed value, the best
-upper bound, absolute and relative gaps, and `coupled_upper_bound` from the
+enforce case prescriptions. The report gives the income of the schedule, the
+best upper bound, the `gap` if there is one, and `coupled_upper_bound` from the
 nonlinear pass when available.
 
 To seek a gap:
@@ -157,27 +157,41 @@ let options = straum::SolveOptions {
     ..Default::default()
 };
 let solution = problem.solve(&options)?;
-match &solution.bound {
-    Ok(bound) if bound.relative_gap <= 0.05 => println!("within the gap"),
-    Ok(bound) => println!("gap {} too wide", bound.relative_gap),
+match solution.bound.as_ref().map(|bound| bound.gap) {
+    Ok(Some(gap)) if gap.relative <= 0.05 => println!("within the gap"),
+    Ok(Some(gap)) => println!("gap {} too wide", gap.relative),
+    Ok(None) => println!("the schedule needs finer time steps than the case"),
     Err(reason) => println!("no upper bound: {reason}"),
 }
 ```
 
-The gap is `(upper_bound - feasible_value) / max(1, abs(feasible_value))`,
-checked after reconstruction and finer replay. The solution holds the best
-verified schedule even outside the gap, and the search tightens a finite bound in
-the time that is left. All stages share one cooperative allowance: model
-translation and native solver calls may finish after it.
+The gap is `(upper_bound - value) / max(1, abs(value))`, where `value` is
+`gap.objective`, the income of the schedule's controls on the time steps of the
+case. The solution holds the best verified schedule even outside the gap, and the
+search tightens a finite bound in the time that is left. All stages share one
+cooperative allowance: model translation and native solver calls may finish after
+it.
 
 The bound covers all permitted commitments, whichever plans were tried, but
-only on the time steps of the case, not finer steps or continuous time. A
-schedule that needs finer steps to pass replay is therefore compared through
-`bound.value_on_case_steps`, the income of its controls on the case's steps.
-This differs from `bound.feasible_value` by the time-step error, and is `None`
-if those controls miss a limit on the case's steps; the gap then uses
-`feasible_value`. Ask for a gap no smaller than the time-step error. Adjustable
-gates need no decision of their own: the search chooses their discharge, and
+only on the time steps of the case, not finer steps or continuous time. That is
+why the gap uses the income on those steps, which differs from `bound.objective`
+by the time-step error. Ask for a gap no smaller than that. If the controls miss a
+limit on the steps of the case that finer steps resolve, there is no gap: other
+such schedules can earn more than the bound. Bound the schedule on its own steps
+instead, and search there for a better one:
+
+```rust,ignore
+let fine = problem.with_steps_of(&schedule)?;
+let bound = fine.objective_bound(&schedule, BoundScope::Case, 30.)?;
+let better = fine.search(&options).start(&schedule).run()?;
+```
+
+`fine` has the same case and decisions, with the steps of all pressure systems
+merged. Its bounds hold for these steps only, and the better schedule can need
+finer ones again. To compare two schedules, bound both with the same `fine`:
+bounds on different steps are not comparable.
+
+Adjustable gates need no decision of their own: the search chooses their discharge, and
 dispatch optimizes the opening held in each interval. The
 [benchmark notes](solver-experiments.md) show how to check a cold search or a
 saved schedule.

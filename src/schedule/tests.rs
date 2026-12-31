@@ -742,6 +742,25 @@ fn an_undefined_pressure_error_counts_as_infinite() {
     assert_eq!(checked.validation.pressure_balance, f64::INFINITY);
 }
 
+/// Two pressure systems can divide an hour at the same time but for rounding.
+#[test]
+fn merged_steps_are_long_enough_to_integrate() {
+    let case = reservoir_case();
+    let problem = Problem::new(&case).unwrap();
+    let solution = problem.solve(&SolveOptions::default()).unwrap();
+    let mut schedule = solution.schedule.into_inner();
+    let (start, end) = (case.grid[0], case.grid[1]);
+    let middle = (start + end) / 2.;
+    schedule
+        .grid
+        .extend([middle, middle.next_up(), end.next_down()]);
+    schedule.grid.sort_unstable_by(f64::total_cmp);
+    schedule.grid.dedup();
+    let fine = problem.with_steps_of(&schedule).unwrap();
+    assert!(fine.problem.mesh.dt.iter().all(|&dt| dt > 1e-6));
+    assert!(fine.problem.mesh.grid.contains(&middle));
+}
+
 #[test]
 fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
     use crate::optimization::bound::{Relaxation, UpperBound};

@@ -214,10 +214,13 @@ impl State {
     /// Narrow the ranges at the root to those of schedules that earn more than
     /// the target. The first call at a new target demands that income by a row.
     /// The next one, with the linear program solved again, narrows the ranges.
+    ///
+    /// `None` if nothing changed. SCIP shows the solution of a linear program
+    /// only once, so the node must then be divided or left at once.
     fn narrow(
         &mut self,
         solver: &mut ScipConstraintContext<'_>,
-    ) -> Result<ConshdlrResult, SolverError> {
+    ) -> Result<Option<ConshdlrResult>, SolverError> {
         if self.demanded < self.target() {
             self.demanded = self.target();
             // It cuts off schedules below the target, under which no result falls.
@@ -226,20 +229,19 @@ impl State {
                 upper: self.cost_offset - self.demanded,
             };
             add_everywhere(solver, income, "income")?;
-            return Ok(ConshdlrResult::ConsAdded);
+            return Ok(Some(ConshdlrResult::ConsAdded));
+        }
+        let columns = ranged(&self.energy.laws);
+        let narrowed = narrow(&solver.context, &columns, self.narrow_until)?;
+        if !matches!(narrowed, Narrowed::Changed { further: true }) {
+            self.narrow_until = Instant::now();
         }
         self.rounds = 0;
-        let columns = ranged(&self.energy.laws);
-        Ok(
-            match narrow(&solver.context, &columns, self.narrow_until)? {
-                Narrowed::Empty => ConshdlrResult::CutOff,
-                Narrowed::Shrunk => ConshdlrResult::ReducedDom,
-                Narrowed::Settled => {
-                    self.narrow_until = Instant::now();
-                    ConshdlrResult::ReducedDom
-                }
-            },
-        )
+        Ok(match narrowed {
+            Narrowed::Empty => Some(ConshdlrResult::CutOff),
+            Narrowed::Same => None,
+            Narrowed::Changed { .. } => Some(ConshdlrResult::ReducedDom),
+        })
     }
 }
 
@@ -305,8 +307,12 @@ impl ScipConstraintHandler for Physics {
             let (program, point) = (program.clone(), node.region.point.clone());
             dispatcher.plan_near(Start { program, point });
         }
-        if node.is_root() && state.dispatcher.found() && Instant::now() < state.narrow_until {
-            return state.narrow(solver);
+        if node.is_root()
+            && state.dispatcher.found()
+            && Instant::now() < state.narrow_until
+            && let Some(result) = state.narrow(solver)?
+        {
+            return Ok(result);
         }
         if let Some(column) = state.division(&node.region, bound, integral) {
             node.divide(&mut solver.context, &state.energy.laws, column)?;

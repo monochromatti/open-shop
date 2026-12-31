@@ -293,5 +293,5 @@ fn objective_bound_accounts_for_unavoidable_storage_and_level_costs() {
     let bound = problem
         .objective_bound(&schedule, BoundScope::Case, 3.)
         .unwrap();
-    assert!(bound.absolute_gap < 1e-3, "{bound:?}");
+    assert!(bound.gap.unwrap().absolute < 1e-3, "{bound:?}");
 }

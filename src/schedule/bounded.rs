@@ -1,9 +1,7 @@
 //! An upper bound on the income of every schedule.
 //!
-//! The bound holds for the time steps of the case. A schedule keeps the steps
-//! that each of its hydraulic systems needs, which can be finer. Its income
-//! then differs from that of the same controls on the case's steps by the
-//! error of these. See [`ObjectiveBound::value_on_case_steps`].
+//! The bound holds for the time steps of the problem. A schedule can need finer
+//! ones: see [`ObjectiveBound::gap`].
 
 use crate::{
     BoundScope, Error, ObjectiveBound, PreparedProblem, Schedule, deadline::Deadline,
@@ -12,7 +10,7 @@ use crate::{
 use std::time::{Duration, Instant};
 
 impl PreparedProblem<'_> {
-    /// Bound the objective on the time steps of the case, and compare the
+    /// Bound the objective on the time steps of the problem, and compare the
     /// supplied schedule, reconstructed on its own steps. The bound does not
     /// concern the continuous-time problem. The allowance in seconds covers the
     /// linear and spatial solves.
@@ -38,11 +36,7 @@ impl PreparedProblem<'_> {
     /// A supplied schedule reconstructed on its own steps with the inputs of
     /// this case.
     fn feasible_start(&self, schedule: &Schedule) -> Result<Schedule, Error> {
-        if schedule.operating_grid != self.case().grid {
-            return Err(Error::Input(
-                "schedule operating grid does not match the case".into(),
-            ));
-        }
+        schedule.check_grid(self.case())?;
         self.warm_start(
             &schedule.controls()?,
             Some(&schedule.time),

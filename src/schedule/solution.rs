@@ -56,6 +56,14 @@ pub struct Schedule {
 }
 
 impl Schedule {
+    pub(crate) fn check_grid(&self, case: &ScheduleCase) -> Result<(), crate::Error> {
+        if self.operating_grid == case.grid {
+            return Ok(());
+        }
+        let message = "schedule operating grid does not match the case";
+        Err(crate::Error::Input(message.into()))
+    }
+
     /// Whether the schedule keeps every limit, on its own steps and on finer
     /// ones, and the finer steps change it by no more than the accuracy. This reads
     /// `validation` and `replay`; verify a schedule again after changing it.
@@ -65,11 +73,7 @@ impl Schedule {
     /// Production minus pumping consumption, MW, in control-interval order.
     pub fn net_power(&self, case: &ScheduleCase) -> Result<Vec<f64>, crate::Error> {
         self.time.validate_schedule(self)?;
-        if self.operating_grid != case.grid {
-            return Err(crate::Error::Input(
-                "schedule operating grid does not match the case".into(),
-            ));
-        }
+        self.check_grid(case)?;
         if self.unit_power.len() != case.system.units.len() {
             return Err(crate::Error::Input(
                 "unit power axes do not match the case".into(),

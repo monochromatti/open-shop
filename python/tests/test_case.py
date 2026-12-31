@@ -135,6 +135,7 @@ def test_water_has_exactly_one_value() -> None:
     value = bare.expect({lake.water_value: 0.009}).solve(gap=gap)
     for schedule in same, value:
         assert schedule.bound is not None
+        assert schedule.bound.gap is not None
         assert schedule.bound.gap <= gap
     assert same.objective == pytest.approx(value.objective, rel=gap)
 

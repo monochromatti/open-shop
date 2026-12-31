@@ -207,9 +207,11 @@ const LEAST_SHRINK: f64 = 0.02;
 pub(super) enum Narrowed {
     /// No point is left.
     Empty,
-    /// Another round may narrow the ranges further.
-    Shrunk,
-    Settled,
+    /// No range changed, so the linear program keeps its solution.
+    Same,
+    /// Another round is worth its time if the ranges shrank `further` than
+    /// [`LEAST_SHRINK`].
+    Changed { further: bool },
 }
 
 /// Narrow the range of each column to its least and greatest value in the
@@ -254,6 +256,7 @@ pub(super) fn narrow(
             }
         }
     }
+    let mut changed = false;
     // SAFETY: as above. The range of a column may change once probing has ended.
     unsafe {
         call(ffi::SCIPendProbing(scip))?;
@@ -263,20 +266,24 @@ pub(super) fn narrow(
             call(ffi::SCIPtightenVarLb(
                 scip, column, new.min, 1, empty, tightened,
             ))?;
+            changed |= *tightened != 0;
             if *empty == 0 {
                 call(ffi::SCIPtightenVarUb(
                     scip, column, new.max, 1, empty, tightened,
                 ))?;
+                changed |= *tightened != 0;
             }
             if *empty != 0 {
                 return Ok(Narrowed::Empty);
             }
         }
     }
-    Ok(if shrunk > LEAST_SHRINK * found.len() as f64 {
-        Narrowed::Shrunk
+    Ok(if changed {
+        Narrowed::Changed {
+            further: shrunk > LEAST_SHRINK * found.len() as f64,
+        }
     } else {
-        Narrowed::Settled
+        Narrowed::Same
     })
 }
 
