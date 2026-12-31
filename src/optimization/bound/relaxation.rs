@@ -610,6 +610,9 @@ pub(crate) struct StorageDomains {
     pub free: Vec<Vec<Bounds>>,
 }
 
+pub(crate) fn tog(c: char) -> bool {
+    std::env::var("TOG").is_ok_and(|s| s.contains(c))
+}
 /// The tunnels at one lake over one step.
 struct TunnelInflow<'a> {
     problem: &'a PreparedProblem<'a>,
@@ -667,6 +670,9 @@ impl TunnelInflow<'_> {
         };
         let from = low(start);
         let any = from + seconds * (low(rest) + low(self.at(None)));
+        if tog('L') {
+            return side * any;
+        }
         let here = gain(from);
         // Rising: the largest U with U <= from + gain(U). Falling: the volume at
         // which the lake stops, but no lower than the present rate leads.
@@ -786,7 +792,10 @@ impl StorageDomains {
                     Bounds::new(range.min.min(sample.min), range.max.max(sample.max))
                 },
             );
-            let peak = 900. * mesh.dt[t] * (free[r][t].max - free[r][t].min);
+            let peak = if tog('C') { 1e9 } else { 1. }
+                * 900.
+                * mesh.dt[t]
+                * (free[r][t].max - free[r][t].min);
             let bounds = Bounds::new(bounds.min - peak, bounds.max + peak);
             let allowed = problem.data.operating.reservoirs[r].interval_storage[mesh.interval[t]];
             Bounds::new(bounds.min.max(allowed.min), bounds.max.min(allowed.max))
@@ -819,6 +828,13 @@ impl StorageDomains {
                 let start = vertex[r][t];
                 let least = tunnels.limit(start, rest[r][t], true) - pads[r];
                 let greatest = tunnels.limit(start, rest[r][t], false) + pads[r];
+                if tog('D') {
+                    eprintln!(
+                        "t{t} r{r} start {start:?} rest {:?} heads {:?} least {least} greatest {greatest}",
+                        rest[r][t],
+                        &heads[..3]
+                    );
+                }
                 let next = &mut vertex[r][t + 1];
                 next.min = next.min.max(least);
                 next.max = next.max.min(greatest);

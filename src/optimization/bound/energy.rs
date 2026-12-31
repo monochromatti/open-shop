@@ -96,6 +96,9 @@ fn head_law<'m>(
         source.range.max - target.range.min,
     );
     let largest = branch.range.min.abs().max(branch.range.max.abs());
+    if super::tog('h') {
+        return;
+    }
     for fraction in [0., 0.5, 1.] {
         let slope = 2. * branch.resistance_max * largest * fraction;
         let low = tunnel_residual_bounds(branch.range, branch.resistance, slope);
@@ -232,12 +235,7 @@ impl<'m> Network<'_, 'm> {
     ) -> Expr<'m> {
         let path = &problem.routing.storage_shape[r][t];
         let terms: Vec<_> = problem.routing.head_rules[r][t].terms(path).collect();
-        let mean = self.path_mean(problem, r, t, &terms);
-        if terms.len() == 1 {
-            return mean;
-        }
-        let storage = problem.case().system.reservoirs[r].storage;
-        mean + self.wander[r][t].total * (storage.max - storage.min)
+        self.path_mean(problem, r, t, &terms)
     }
 
     /// Mean volume over the parts of the volume path in `terms`, each with
@@ -259,11 +257,8 @@ impl<'m> Network<'_, 'm> {
                 let f = (path[left].0 + path[right].0) / 2.;
                 let straight = self.storage[r][t] * (1. - f) + self.storage[r][t + 1] * f;
                 let curved = (correction(left) + correction(right)) / 2.;
-                let wander = if terms.len() == 1 {
-                    self.wander[r][t].pieces[left.min(self.wander[r][t].pieces.len() - 1)]
-                } else {
-                    self.zero
-                };
+                let pieces = &self.wander[r][t].pieces;
+                let wander = pieces[left.min(pieces.len() - 1)];
                 sum + ((straight + wander) * (storage.max - storage.min) + curved)
                     * (weight / whole)
             })
@@ -317,7 +312,14 @@ impl<'m> Network<'_, 'm> {
                 let released = (stored[t] - stored[t + 1]) / (3600. * mesh.dt[t]);
                 constraint!(
                     model,
-                    step.leaving[r] / account.s <= released + arriving / account.s
+                    step.leaving[r] / account.s
+                        <= released
+                            + arriving / account.s
+                            + if super::tog(char::from(b'0' + r as u8)) {
+                                100.
+                            } else {
+                                0.
+                            }
                 );
             }
         }
@@ -609,9 +611,15 @@ impl<'a, 'm> Account<'a, 'm> {
         };
         let b = link.ends[1];
         let to = step.head[b];
-        product_ceiling(model, x, q, flow, from, s);
-        product_ceiling(model, x - loss, q, flow, to, s);
-        product_floor(model, x - loss, q, flow, to, s);
+        if !super::tog('x') {
+            product_ceiling(model, x, q, flow, from, s);
+        }
+        if !super::tog('u') {
+            product_ceiling(model, x - loss, q, flow, to, s);
+        }
+        if !super::tog('v') {
+            product_floor(model, x - loss, q, flow, to, s);
+        }
         step.leaving[a] = step.leaving[a] + x;
         step.leaving[b] = step.leaving[b] - x + loss;
 
@@ -627,7 +635,7 @@ impl<'a, 'm> Account<'a, 'm> {
             most * drop.max(0.)
         };
         model.set_bounds(lost, 0., greatest / s)?;
-        if flow.max > flow.min && largest.is_finite() {
+        if !super::tog('c') && flow.max > flow.min && largest.is_finite() {
             let slope = (cube(flow.max) - cube(flow.min)) / (flow.max - flow.min);
             let offset = cube(flow.min) - slope * flow.min;
             constraint!(model, loss / s <= (q * slope + offset) / s);
@@ -826,6 +834,9 @@ impl<'a, 'm> Account<'a, 'm> {
                     e <= ((v - range.min) * chord + (content(range.min) + pad)) / unit
                 );
                 for k in 0..=6 {
+                    if super::tog('t') {
+                        continue;
+                    }
                     let at = range.min + (range.max - range.min) * f64::from(k) / 6.;
                     let slope = lake.level.trial_level(at) - self.datum[r];
                     constraint!(model, e >= ((v - at) * slope + (content(at) - pad)) / unit);
@@ -965,7 +976,7 @@ impl<'a, 'm> Account<'a, 'm> {
             let span = (most + pad) * high / s;
             let arriving = column(self.model, Bounds::new(-span, span))?;
             product_ceiling(self.model, arriving * s, q, bounds, head, s);
-            total = total + arriving * (s * weight);
+            total = total + arriving * (s * weight) + if super::tog('a') { s } else { 0. };
         }
         Ok(total)
     }

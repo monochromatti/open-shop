@@ -28,6 +28,44 @@ pub(super) struct Program {
     accuracy: f64,
 }
 
+pub(super) fn dump(model: &Model, marks: &[(String, usize, usize)], path: &str) {
+    use std::fmt::Write;
+    if std::path::Path::new(path).exists() {
+        return;
+    }
+    let mut out = String::new();
+    for (l, r, c) in marks {
+        writeln!(out, "M {l} {r} {c}").unwrap();
+    }
+    for v in model.resolved_variables().iter() {
+        writeln!(
+            out,
+            "V {} {:?} {:?} {}",
+            v.name.to_string().replace(' ', ""),
+            v.lb,
+            v.ub,
+            v.domain.is_integer()
+        )
+        .unwrap();
+    }
+    let arena = model.arena();
+    for row in model.constraints().algebraic().iter() {
+        let l = extract_linear(&arena, row.lhs).unwrap();
+        write!(
+            out,
+            "R {:?} {:?}",
+            row.lower - l.constant,
+            row.upper - l.constant
+        )
+        .unwrap();
+        for (v, a) in l.coeffs.iter() {
+            write!(out, " {}:{a:?}", v.index()).unwrap();
+        }
+        out.push('\n');
+    }
+    std::fs::write(path, out).unwrap();
+}
+
 impl Program {
     /// A program solved to relative accuracy `accuracy`.
     /// `None` if the model has an unbounded column, a nonlinear row or

@@ -106,20 +106,35 @@ impl PreparedProblem<'_> {
 
         // Conservation of water, commitment and income.
         let model = Model::new("hydropower objective bound");
+        let marks = std::cell::RefCell::new(Vec::new());
+        let stage = |l: &str| {
+            marks.borrow_mut().push((
+                l.to_string(),
+                model.constraints().algebraic().len(),
+                model.resolved_variables().len(),
+            ))
+        };
         let (master, generation) = Master::new(self, &model, fixed.as_deref())?;
+        stage("commit");
         let storage = master.water_balance(self, &model, known.as_ref().map(|k| &k.volumes[..]))?;
+        stage("water");
         let mut value =
             generation.energy + generation.value + master.inventory_value(self, &model)?;
 
         // Heads, energy and gate positions.
         let rows = hydraulics::MasterRows::new(self, &model, &master, &storage)?;
+        stage("wander");
         let head_unit = commitment::head_unit(self);
         let network = hydraulics::Network::new(&rows, &master, &generation, &storage, head_unit);
         let heads = network.reachable_heads(self)?;
         master.power_envelopes(self, &model, &heads, &storage);
+        stage("power");
         let mut gates = Gates::new(self, &model, &master, &generation.operating.on, &heads)?;
+        stage("gates");
         let energy = network.conserve_energy(self, &model, &master, &mut gates, &heads)?;
+        stage("energy");
         network.force_spill(self, &model);
+        stage("spill");
         let target_levels = network.constrain_target_levels(self, &model, &storage)?;
         let volumes = master.vertex_volumes(self);
         let first = model.constraints().algebraic().len();
@@ -127,9 +142,36 @@ impl PreparedProblem<'_> {
             network.constrain_limits(self, &model, &volumes, &target_levels)?;
         let limits = first..model.constraints().algebraic().len();
         master.cover_minimums(self, &model, limits, &generation.implied_upper);
+        stage("limits");
         value = value - limit_cost;
         objective!(model, Max, (value - gates.cost) / income_unit);
 
+        if let Ok(which) = std::env::var("FIX") {
+            let text = std::fs::read_to_string(std::env::var("FIXFILE").unwrap()).unwrap();
+            let sys = &self.case().system;
+            for line in text.lines() {
+                let w: Vec<&str> = line.split(' ').collect();
+                if !which.contains(&w[0][..1]) {
+                    continue;
+                }
+                let (i, t): (usize, usize) = (w[1].parse().unwrap(), w[2].parse().unwrap());
+                let x: f64 = w[3].parse().unwrap();
+                let (e, x): (Expr<'_>, f64) = match w[0] {
+                    "storage" => {
+                        let v = sys.reservoirs[i].storage;
+                        (master.storage[[i, t]].into(), (x - v.min) / (v.max - v.min))
+                    }
+                    "tunnel" => (master.tunnel[[i, t]].into(), x / master.flow_scale),
+                    "flow" => (master.flow[[i, t]].into(), x / master.flow_scale),
+                    _ => continue,
+                };
+                constraint!(model, x - 1e-6 <= e <= x + 1e-6);
+            }
+        }
+        stage("fix");
+        if let Ok(path) = std::env::var("DUMP") {
+            super::program::dump(&model, &marks.borrow(), &path);
+        }
         let cuts = Cuts {
             model: &model,
             implied_upper: &generation.implied_upper,
@@ -147,6 +189,7 @@ impl PreparedProblem<'_> {
             }
         };
         if known.is_none()
+            && !super::relaxation::tog('K')
             && deadline.remaining() > 0.
             && let Some(value) = feasible
             && let Some(rough) = cuts.priced(deadline)

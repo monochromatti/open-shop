@@ -90,6 +90,11 @@ impl<'m> Wander<'m> {
         let free = domains.free[r][t];
         let path = &problem.routing.storage_shape[r][t];
         let terms: Vec<_> = problem.routing.head_rules[r][t].terms(path).collect();
+        let free = if super::relaxation::tog('W') && free.max > free.min {
+            free.add_scaled(1., Bounds::new(-500., 500.))
+        } else {
+            free
+        };
         if free.max <= free.min {
             return Ok(Self {
                 total: zero,

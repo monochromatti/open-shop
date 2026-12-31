@@ -519,6 +519,9 @@ impl<'m> Master<'m> {
             let mut deviation = middle.clone();
             deviation.add_scaled(left, fraction - 1.);
             deviation.add_scaled(right, -fraction);
+            if crate::optimization::bound::tog('S') {
+                continue;
+            }
             let domain = deviation.bounds(&self.column_bounds);
             if domain.min >= -capacity && domain.max <= capacity {
                 continue;
@@ -634,6 +637,9 @@ impl<'m> Master<'m> {
                                 (bounds.min - volume.min) / range,
                                 (bounds.max - volume.min) / range,
                             );
+                            if crate::optimization::bound::tog('P') {
+                                continue;
+                            }
                             if free.max > free.min {
                                 let (a, b) = (
                                     seconds * fraction / range,

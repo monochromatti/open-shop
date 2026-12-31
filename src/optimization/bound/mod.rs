@@ -53,7 +53,7 @@ mod surface;
 
 pub(crate) use master::Candidate;
 
-pub(crate) use relaxation::StorageDomains;
+pub(crate) use relaxation::{StorageDomains, tog};
 
 use crate::{Bounds, Error, Schedule, VerifiedSchedule, numerics::accuracy::INCOME};
 use serde::{Deserialize, Serialize};
