@@ -624,9 +624,9 @@ impl<'m> Master<'m> {
                 }
             }
         }
-        for (r, release) in routing.releases.iter().enumerate() {
-            for (t, rate) in release.rates.iter().enumerate() {
-                let j = problem.layout.operating.cell_at(release.grid[t]);
+        for (r, flows) in routing.entering.iter().enumerate() {
+            for (start, rate) in (flows.iter()).flat_map(|f| f.ends().map(|rate| (f.start, rate))) {
+                let j = problem.layout.operating.cell_at(start);
                 // Many transport cells carry convex combinations of bounded
                 // upstream releases. Omit only rows implied by their domains.
                 let capacity = operating.river_capacity[r][j];

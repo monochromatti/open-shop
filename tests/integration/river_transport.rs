@@ -1058,3 +1058,54 @@ fn a_lake_with_constant_level_has_a_bound() {
         problem.solve(&with_gap(0.01)).unwrap().reached(0.01);
     }
 }
+
+#[test]
+fn a_ramp_from_a_dispersed_reach_fills_the_next_river_at_its_peak() {
+    // The delay is uniform over an hour or two, so a held release arrives as a ramp, and
+    // one that is dispersed again as a parabola. The lower river takes 4 of the 10 m³/s.
+    for (edges, second) in [
+        (vec![0.5, 1.5], None),
+        (vec![0.3, 2.3], None),
+        (vec![0.5, 1.5], Some(vec![0.2, 1.])),
+    ] {
+        let mut upper = lake("Upper", flat(100.));
+        upper.water_value = 0.;
+        let mut lower = lake("Lower", flat(0.));
+        lower.water_value = 0.01;
+        let reach = |name: &str, from: &str, to: &str, capacity: f64, edges: &[f64]| -> River {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "source": from, "target": to, "capacity": capacity,
+                "water_value": 0.01,
+                "transport": {"kind": "distributed", "curves": [
+                    {"reference_flow": 0., "edges": edges, "weights": [1.]}
+                ]}
+            }))
+            .unwrap()
+        };
+        let mut rivers = vec![reach("First", "Upper", "Middle", 10., &edges)];
+        if let Some(second) = &second {
+            rivers.push(reach("Second", "Middle", "Below", 10., second));
+            rivers.push(river("Last", "Below", "Lower", 4.));
+        } else {
+            rivers.push(river("Last", "Middle", "Lower", 4.));
+        }
+        let case = ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![upper, lower],
+                rivers,
+                ..Default::default()
+            },
+            (0..=6).map(f64::from).collect(),
+            vec![0.; 6],
+        );
+        let problem = Problem::new(&case).unwrap();
+        let options = SolveOptions {
+            max_relative_gap: Some(0.01),
+            ..Default::default()
+        };
+        let solution = problem.solve(&options).unwrap();
+        assert!(solution.bound.unwrap().gap.unwrap().relative <= 0.01);
+        // A steady release of 4 m³/s earns nearly all that is possible.
+        assert!(solution.schedule.objective > 0.01 * 4. * 3600. * 5.);
+    }
+}

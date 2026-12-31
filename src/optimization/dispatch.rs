@@ -513,19 +513,21 @@ impl<'a, 'm> Formulation<'a, 'm> {
         limits.constrain_states(self.m, operating, columns, &river_on, &river_starts, zero)
     }
 
-    /// Every routed release within the river capacity of its interval.
+    /// Every river flow within the capacity of its interval, at all moments.
     fn release_capacity(&self, columns: &[Expr<'m>]) -> Result<(), Error> {
         let (m, flow_scale) = (self.m, self.scale.flow);
         let operating = &self.problem.data.operating;
-        for (i, series) in self.problem.routing.releases.iter().enumerate() {
+        for (i, flows) in self.problem.routing.entering.iter().enumerate() {
             self.deadline.check()?;
-            for (k, rate) in series.rates.iter().enumerate() {
-                let j = self.problem.layout.operating.cell_at(series.grid[k]);
-                let release = nlp::linear_expression(rate, columns, self.zero);
-                constraint!(
-                    m,
-                    release / flow_scale <= operating.river_capacity[i][j] / flow_scale
-                );
+            for flow in flows {
+                let j = self.problem.layout.operating.cell_at(flow.start);
+                for rate in &flow.coefficients {
+                    let release = nlp::linear_expression(rate, columns, self.zero);
+                    constraint!(
+                        m,
+                        release / flow_scale <= operating.river_capacity[i][j] / flow_scale
+                    );
+                }
             }
         }
         Ok(())

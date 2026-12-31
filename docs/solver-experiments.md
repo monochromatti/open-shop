@@ -136,6 +136,20 @@ hours, every on/off plan was also dispatched on its own. All gave a schedule and
 no plan earned more than the bound. Within two seconds one case missed the best
 plan by 2.5%.
 
+**Rivers in series.** Below a dispersed reach (one with a spread of travel times) the
+flow arrives as a ramp, and the river after the junction can be fullest within a step.
+Verification checked that peak, but the planner and the dispatch limited only the mean of
+each piece, and further attempts repeated the same mistake. In 131 random cases with a
+lower river of about half to one and a half times the capacity of the upper one, the
+search returned no verified schedule although random simulation found one; `main` did
+the same on all but one of the first 24. With the limit on the polynomial of the flow
+instead of its mean, all 131 are solved, with a median gap of 0.004% and at most 0.45%.
+Another 1,451 random cases gave no false bound, no false proof of infeasibility and no
+search without a schedule. Three alternated 20 s runs on seven-day `distributed`,
+`small-forebay-distributed` and `mixed-valley`, and 30 s runs on Tokke–Vinje over one and
+seven days, showed no difference in income or time beyond the spread. Tokke–Vinje has no
+dispersed rivers, so its equations are unchanged.
+
 **Infeasible after a start.** The seven-day synthetic case
 `small-forebay-distributed` loses its first generating unit for the second half
 of the week. SCIP proves it infeasible in 0.16 s, but from the earlier schedule
