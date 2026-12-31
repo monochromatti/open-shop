@@ -3,6 +3,7 @@
 //!
 //! ```text
 //!   friction    loss ≥ 3 R q|q| Q − 2 R |q|³                 tangent at Q = q
+//!               loss ≥ a |Q| − c₀ − c₁ Σ on_g                supply of units only
 //!   passage     Q ≤ α H_s + β H_r + γ                        passages.rs
 //!   lakes       loss ≥ α H_a + β H_b + κ Q − c               losses.rs
 //!   unit        P ≤ α x + a q + c · on                       surface.rs
@@ -68,6 +69,19 @@ pub(super) struct UnitRows {
 
 /// Friction `loss · w² ≥ R|q|³` of the discharge through one gate position,
 /// with `w = 1` where the gate has no choice.
+///
+/// If all water of the tunnel goes to the units `g ∈ S`, a unit that runs for a
+/// fraction of the step would seem to cost less friction than its flow while
+/// it runs. At most `F_m = max a q − R q³` over `0 ≤ q ≤ C_m` can be missing
+/// from `a |Q|` while `m` units run, where `C_m` adds up the `m` largest
+/// capacities. `F_m` is concave in `m`, so a line through two neighbours lies
+/// above the others:
+///
+/// ```text
+///   loss ≥ a |Q| − F_k − (F_{k+1} − F_k) (Σ_g on_g − k)
+/// ```
+///
+/// For one unit this is `loss ≥ 3 R q² |Q| − 2 R q³ on`.
 pub(super) struct TunnelStep {
     /// Hydraulic step.
     pub t: usize,
@@ -76,6 +90,14 @@ pub(super) struct TunnelStep {
     pub chosen: Option<VarId>,
     pub resistance: f64,
     pub range: Bounds,
+    /// The units that receive all water of the tunnel, if there are such.
+    pub supplied: Option<Supplied>,
+}
+
+pub(super) struct Supplied {
+    pub on: Vec<VarId>,
+    /// Greatest discharge of 0, 1, 2, … units together.
+    pub capacity: Vec<f64>,
 }
 
 /// The law `E = Ψ(V)` of stored energy at one hydraulic vertex. The linear
@@ -165,6 +187,10 @@ impl EnergyRows {
         let mut rows = Vec::new();
         let excess = self.allowance(budget);
         for step in &self.tunnels {
+            if let Some(units) = &step.supplied {
+                rows.extend(self.violated_supply(step, units, &x, excess(step.t)));
+                continue;
+            }
             let share = step.chosen.map_or(1., &x);
             if share < PHYSICAL {
                 continue;
@@ -208,7 +234,12 @@ impl EnergyRows {
                 let mut q = end;
                 for _ in 0..3 {
                     if step.resistance * q.abs().powi(3) > INITIAL_LOSS {
-                        rows.push(self.loss_tangent(step, q));
+                        rows.push(match &step.supplied {
+                            Some(units) if units.on.len() == 1 => {
+                                self.supply_row(step, units, 0, q)
+                            }
+                            _ => self.loss_tangent(step, q),
+                        });
                     }
                     q *= 2. / 3.;
                 }
@@ -492,6 +523,37 @@ impl EnergyRows {
         })
     }
 
+    /// The friction row for units that run for a fraction of the step, if a
+    /// point of the master violates it.
+    fn violated_supply(
+        &self,
+        step: &TunnelStep,
+        units: &Supplied,
+        x: impl Fn(VarId) -> f64,
+        tolerance: f64,
+    ) -> Option<Cut> {
+        let running: f64 = units.on.iter().map(|&on| x(on)).sum();
+        let flow = x(step.flow) * self.flow_scale;
+        if running < PHYSICAL || flow.abs() < PHYSICAL {
+            return None;
+        }
+        let (k, q) = units.touching(flow.abs(), running);
+        let cut = self.supply_row(step, units, k, q.copysign(flow));
+        (cut.excess(x) * self.energy_scale > tolerance / WATER_WEIGHT).then_some(cut)
+    }
+
+    /// `loss ≥ a |Q| − c₀ − c₁ Σ on`, the line of `Supplied::friction`.
+    fn supply_row(&self, step: &TunnelStep, units: &Supplied, k: usize, q: f64) -> Cut {
+        let r = step.resistance / self.energy_scale;
+        let [a, idle, each] = units.friction(r, k, q.abs());
+        let flow = (step.flow, a.copysign(q) * self.flow_scale);
+        let on = units.on.iter().map(|&on| (on, -each));
+        Cut {
+            terms: [flow, (step.loss, -1.)].into_iter().chain(on).collect(),
+            upper: idle,
+        }
+    }
+
     fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Cut {
         // R|Q|³ ≥ 3 R q|q| Q − 2 R |q|³, with equality at Q = q. A gate
         // position not chosen carries no water, which scales the constant.
@@ -509,6 +571,36 @@ impl EnergyRows {
             None => constant,
         };
         Cut { terms, upper }
+    }
+}
+
+impl Supplied {
+    /// `a = 3 R q²`, `c₀ = F_k − k c₁` and `c₁ = F_{k+1} − F_k`, for which
+    /// `R Q³ ≥ a Q − c₀ − c₁ m` wherever `m` units can take the discharge `Q`.
+    fn friction(&self, resistance: f64, k: usize, q: f64) -> [f64; 3] {
+        let a = 3. * resistance * q * q;
+        let missing = |m: usize| {
+            let q = q.min(self.capacity[m]);
+            a * q - resistance * q.powi(3)
+        };
+        let each = missing(k + 1) - missing(k);
+        [a, missing(k) - k as f64 * each, each]
+    }
+
+    /// The `k` and `q` of the strictest line at a mean discharge `flow > 0`
+    /// with `running > 0` units on average. The least loss is reached by `k`
+    /// units for one part of the step and `k + 1` for the rest, at equal
+    /// discharge if `k` units can take theirs.
+    fn touching(&self, flow: f64, running: f64) -> (usize, f64) {
+        let k = (running as usize).min(self.on.len() - 1);
+        let part = (running - k as f64).max(PHYSICAL);
+        let few = self.capacity[k];
+        let q = if flow <= few {
+            flow
+        } else {
+            (flow - (1. - part) * few) / part
+        };
+        (k, q.min(self.capacity[k + 1]))
     }
 }
 
@@ -571,4 +663,60 @@ fn covering_line(on: &[f64], cover: &[(usize, f64)]) -> (Vec<f64>, f64) {
         .fold(0., f64::max);
     common += miss;
     (line, common)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Friction stays above the line whichever units run and however much water
+    /// they take, and the line gives the loss of units that take turns.
+    #[test]
+    fn friction_of_a_supply_exceeds_its_line_for_every_number_of_units() {
+        let resistance = 0.02;
+        for sizes in [
+            vec![9.],
+            vec![20., 12.],
+            vec![8., 8., 8.],
+            vec![15., 15., 4., 1.],
+        ] {
+            let sum = |m: usize| sizes[..m].iter().sum::<f64>();
+            let units = Supplied {
+                on: (0..sizes.len()).map(|g| VarId(g as u32)).collect(),
+                capacity: (0..=sizes.len()).map(sum).collect(),
+            };
+            let parts = |n: usize| (1..=n).map(move |i| i as f64 / n as f64);
+            for running in parts(24).map(|x| x * sizes.len() as f64) {
+                let few = running.floor() as usize;
+                let part = running - few as f64;
+                let most = (1. - part) * sum(few) + part * sum((few + 1).min(sizes.len()));
+                for flow in parts(16).map(|x| x * most) {
+                    let (k, q) = units.touching(flow, running);
+                    let [a, idle, each] = units.friction(resistance, k, q);
+                    for m in 0..=sizes.len() {
+                        for x in (0..=50).map(|i| sum(m) * i as f64 / 50.) {
+                            let line = a * x - idle - each * m as f64;
+                            let loss = resistance * x.powi(3);
+                            assert!(loss >= line - 1e-9 * (1. + loss), "{loss} below {line}");
+                        }
+                    }
+                    // Turns of `few` and one more unit, the first of them full
+                    // where the discharge exceeds what they can take.
+                    let first = flow.min(sum(few));
+                    let rest = if part > 0. {
+                        (flow - (1. - part) * first) / part
+                    } else {
+                        0.
+                    };
+                    let turns = (1. - part) * first.powi(3) + part * rest.powi(3);
+                    let line = a * flow - idle - each * running;
+                    let loss = resistance * turns;
+                    assert!(
+                        (line - loss).abs() <= 1e-6 * (1. + loss),
+                        "{line} against {loss}"
+                    );
+                }
+            }
+        }
+    }
 }

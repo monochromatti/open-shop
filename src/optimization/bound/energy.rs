@@ -30,7 +30,7 @@
 
 use super::{
     curves::upper_envelope,
-    cuts::{EnergyRows, Store, TunnelStep, UnitRows, UnitStep},
+    cuts::{EnergyRows, Store, Supplied, TunnelStep, UnitRows, UnitStep},
     gates::{Branch, Gates, Position},
     hydraulics::Network,
     losses::{Conduit, LossStep},
@@ -629,6 +629,7 @@ impl<'a, 'm> Account<'a, 'm> {
             constraint!(model, loss / s <= (q * slope + offset) / s);
         }
         let several = branches.len() > 1;
+        let supplied = self.supplied(e, step.j);
         let mut sum = zero;
         let mut laws = Vec::new();
         for branch in branches {
@@ -659,6 +660,12 @@ impl<'a, 'm> Account<'a, 'm> {
                     chosen: branch.chosen,
                     resistance: branch.resistance,
                     range: flow,
+                    supplied: supplied.as_ref().filter(|_| branch.chosen.is_none()).map(
+                        |(on, capacity)| Supplied {
+                            on: on.clone(),
+                            capacity: capacity.clone(),
+                        },
+                    ),
                 });
             }
         }
@@ -1031,6 +1038,50 @@ impl<'a, 'm> Account<'a, 'm> {
             total = total + arriving * (s * weight);
         }
         Ok(total)
+    }
+
+    /// The on/off columns of the units that draw all water of tunnel `e` in
+    /// interval `j`, and the greatest discharge of 0, 1, 2, … of them.
+    fn supplied(&self, e: usize, j: usize) -> Option<(Vec<VarId>, Vec<f64>)> {
+        let topology = &self.problem.data.topology;
+        let ends = topology.tunnels[e].receiving_link()?.ends;
+        let units = ends.into_iter().find_map(|end| self.drawn_beyond(e, end))?;
+        let mut capacity: Vec<f64> = units
+            .iter()
+            .map(|&g| self.problem.unit_discharge_bounds(g, j).max.max(0.))
+            .collect();
+        capacity.sort_unstable_by(|a, b| b.total_cmp(a));
+        let mut sum = 0.;
+        let sums = capacity.into_iter().map(|q| {
+            sum += q;
+            sum
+        });
+        let on = units.iter().map(|&g| id(self.master.on[[g, j]].into()));
+        Some((on.collect(), std::iter::once(0.).chain(sums).collect()))
+    }
+
+    /// The units beyond the end `node` of tunnel `e`, if its water can go
+    /// nowhere else and no other water arrives there.
+    fn drawn_beyond(&self, e: usize, node: usize) -> Option<Vec<usize>> {
+        let topology = &self.problem.data.topology;
+        let (mut units, mut seen) = (vec![], vec![]);
+        let mut pending = vec![(e, node)];
+        while let Some((from, n)) = pending.pop() {
+            if !self.is_junction(n) || seen.contains(&n) {
+                return None;
+            }
+            seen.push(n);
+            for &(g, sign) in &topology.unit_incidence[n] {
+                if sign > 0. {
+                    return None;
+                }
+                units.push(g);
+            }
+            for &(k, _) in topology.tunnel_incidence[n].iter().filter(|t| t.0 != from) {
+                pending.push((k, topology.tunnels[k].receiving_link()?.across(n)));
+            }
+        }
+        (!units.is_empty()).then_some(units)
     }
 
     /// The only reservoir or boundary of a junction's network, when no unit
