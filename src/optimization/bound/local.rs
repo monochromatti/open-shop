@@ -16,12 +16,13 @@
 //! of a flow, volume or head again and again closes the distance to the physics.
 
 use super::curves::upper_envelope;
-use super::cuts::{Cut, EnergyRows};
+use super::cuts::{Cut, EnergyRows, Store};
 use super::relaxation::{storage_residual_bounds, tunnel_residual_bounds};
+use super::scip::{LocalCut, Node};
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::{
     VariableForm,
-    accuracy::{PHYSICAL, ROUNDING},
+    accuracy::{LINEAR, PHYSICAL, ROUNDING},
 };
 use crate::{Bounds, StorageCurve};
 use oximo::expr::VarId;
@@ -31,40 +32,53 @@ use std::sync::Arc;
 /// smaller. An error at rest and a point at the end of its range still matter.
 const LEAST_SHARE: f64 = 0.05;
 
-/// A solution at a node of the tree, and the range of every column there.
-pub(super) struct Node<'a> {
+/// The ranges of all columns in one part of the tree, and a point there.
+pub(super) struct Region<'a> {
     pub point: &'a [f64],
     pub ranges: &'a [Bounds],
 }
 
-/// One curved law, by its place in the lists of `EnergyRows`.
+/// The curved laws, each kind with its own list in `EnergyRows`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Law {
-    Store(usize),
-    Product(usize),
-    Friction(usize),
+pub(super) enum Kind {
+    Store,
+    Product,
+    Friction,
+}
+
+impl Kind {
+    /// The search knows no other law than those listed here.
+    const ALL: [Self; 3] = [Self::Store, Self::Product, Self::Friction];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Store => "store",
+            Self::Product => "product",
+            Self::Friction => "friction",
+        }
+    }
+}
+
+/// One curved law, by its place in the list of its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Law {
+    pub kind: Kind,
+    pub i: usize,
 }
 
 impl Law {
-    /// Name of the row `k` around this law, by which the multipliers of a
-    /// linear program find their law.
+    /// Name of the row `k` around this law. SCIP may replace a row by another
+    /// object while it solves, but keeps the name, by which the row's multiplier
+    /// finds the law again.
     pub fn row_name(self, k: usize) -> String {
-        match self {
-            Self::Store(i) => format!("store_{i}_{k}"),
-            Self::Product(i) => format!("product_{i}_{k}"),
-            Self::Friction(i) => format!("friction_{i}_{k}"),
-        }
+        format!("{}_{}_{k}", self.kind.name(), self.i)
     }
 
     pub fn of_row(name: &str) -> Option<Self> {
         let mut parts = name.split('_');
-        let (kind, i) = (parts.next()?, parts.next()?.parse().ok()?);
-        match kind {
-            "store" => Some(Self::Store(i)),
-            "product" => Some(Self::Product(i)),
-            "friction" => Some(Self::Friction(i)),
-            _ => None,
-        }
+        let (name, i) = (parts.next()?, parts.next()?.parse().ok()?);
+        let kind = Kind::ALL.into_iter().find(|kind| kind.name() == name)?;
+        Some(Self { kind, i })
     }
 }
 
@@ -76,33 +90,37 @@ pub(super) struct Division {
 }
 
 impl EnergyRows {
-    pub fn laws(&self) -> impl Iterator<Item = Law> + use<> {
-        (0..self.stores.len())
-            .map(Law::Store)
-            .chain((0..self.products.len()).map(Law::Product))
-            .chain((0..self.frictions.len()).map(Law::Friction))
+    pub fn laws(&self) -> impl Iterator<Item = Law> {
+        Kind::ALL.into_iter().flat_map(|kind| {
+            let count = match kind {
+                Kind::Store => self.stores.len(),
+                Kind::Product => self.products.len(),
+                Kind::Friction => self.frictions.len(),
+            };
+            (0..count).map(move |i| Law { kind, i })
+        })
     }
 
     /// How far a point lies beyond a law, in units of its rows. Not positive if
     /// the point obeys it.
-    pub fn excess(&self, law: Law, point: &[f64]) -> f64 {
-        match law {
-            Law::Store(i) => {
+    pub fn excess(&self, Law { kind, i }: Law, point: &[f64]) -> f64 {
+        match kind {
+            Kind::Store => {
                 let store = &self.stores[i];
                 point[store.energy.index()] - store.law(point[store.volume.index()])
             }
-            Law::Product(i) => self.products[i].excess(point) / self.energy_scale,
-            Law::Friction(i) => self.frictions[i].excess(point) / self.head_scale(),
+            Kind::Product => self.products[i].excess(point) / self.energy_scale,
+            Kind::Friction => self.frictions[i].excess(point) / self.head_scale(),
         }
     }
 
     /// Most income from one unit of this excess, in currency.
-    pub fn income(&self, law: Law, point: &[f64]) -> f64 {
+    pub fn income(&self, Law { kind, i }: Law, point: &[f64]) -> f64 {
         let energy = |t: usize| self.prices[t] * self.hours[t] * WATER_WEIGHT;
-        match law {
-            Law::Store(i) => self.stores[i].gain,
-            Law::Product(i) => self.energy_scale * energy(self.products[i].t),
-            Law::Friction(i) => {
+        match kind {
+            Kind::Store => self.stores[i].gain,
+            Kind::Product => self.energy_scale * energy(self.products[i].t),
+            Kind::Friction => {
                 let friction = &self.frictions[i];
                 self.head_scale() * friction.weighing_flow(point) * energy(friction.t)
             }
@@ -110,28 +128,37 @@ impl EnergyRows {
     }
 
     /// The row around the law over the ranges of a node that its solution
-    /// violates most.
-    pub fn closer(&self, law: Law, node: &Node<'_>) -> Option<Cut> {
-        match law {
-            Law::Store(i) => {
-                let store = &self.stores[i];
-                let range = node.ranges[store.volume.index()];
-                (range.max - range.min > PHYSICAL).then(|| store.chord(range.min, range.max))
-            }
-            Law::Product(i) => self.products[i].closer(node, self.energy_scale),
-            Law::Friction(i) => self.frictions[i].closer(node, self.head_scale()),
-        }
+    /// violates most. It holds below this node only.
+    pub fn closer(&self, law: Law, node: &Node) -> Option<LocalCut> {
+        let (i, region) = (law.i, &node.region());
+        let row = match law.kind {
+            Kind::Store => self.stores[i].closer(region),
+            Kind::Product => self.products[i].closer(region, self.energy_scale),
+            Kind::Friction => self.frictions[i].closer(region, self.head_scale()),
+        };
+        row.map(|row| node.confine(row, law.row_name(2)))
+    }
+
+    /// The closer rows around the energy that is stored in a volume.
+    pub fn chords(&self, volume: VarId, node: &Node) -> impl Iterator<Item = LocalCut> {
+        let stores = self.stores.iter().enumerate();
+        let its = stores.filter(move |(_, store)| store.volume == volume);
+        its.filter_map(|(i, _)| {
+            let kind = Kind::Store;
+            self.closer(Law { kind, i }, node)
+        })
     }
 
     /// The range to divide so that these rows come closer.
-    pub fn division(&self, law: Law, node: &Node<'_>) -> Option<Division> {
-        let (column, range) = match law {
-            Law::Store(i) => {
+    pub fn division(&self, Law { kind, i }: Law, node: &Node) -> Option<Division> {
+        let node = &node.region();
+        let (column, range) = match kind {
+            Kind::Store => {
                 let column = self.stores[i].volume;
                 (column, node.ranges[column.index()])
             }
-            Law::Product(i) => self.products[i].division(node)?,
-            Law::Friction(i) => widest(&self.frictions[i].flow, node)?,
+            Kind::Product => self.products[i].division(node)?,
+            Kind::Friction => widest(&self.frictions[i].flow, node)?,
         };
         (range.max - range.min > PHYSICAL).then_some(Division { column, range })
     }
@@ -180,7 +207,7 @@ fn sum<const N: usize>(parts: [(&VariableForm, f64); N]) -> VariableForm {
 }
 
 /// The column whose range contributes most to that of a form.
-fn widest(form: &VariableForm, node: &Node<'_>) -> Option<(VarId, Bounds)> {
+fn widest(form: &VariableForm, node: &Region<'_>) -> Option<(VarId, Bounds)> {
     let width = |(&i, &a): (&usize, &f64)| {
         let range = node.ranges[i];
         (range.max - range.min) * a.abs()
@@ -194,6 +221,26 @@ fn widest(form: &VariableForm, node: &Node<'_>) -> Option<(VarId, Bounds)> {
 fn meet(a: Bounds, b: Bounds) -> Bounds {
     let min = a.min.max(b.min);
     Bounds::new(min, a.max.min(b.max).max(min))
+}
+
+impl Store {
+    /// `E ≤` chord of `Ψ` over the volumes of a node.
+    fn closer(&self, node: &Region<'_>) -> Option<Cut> {
+        let Bounds {
+            min: low,
+            max: high,
+        } = node.ranges[self.volume.index()];
+        if high - low <= PHYSICAL {
+            return None;
+        }
+        let (a, b) = (self.law(low), self.law(high));
+        let slope = (b - a) / (high - low);
+        let pad = LINEAR * a.abs().max(b.abs()).max(1.);
+        Some(Cut {
+            terms: vec![(self.energy, 1.), (self.volume, -slope)],
+            upper: a - slope * low + pad,
+        })
+    }
 }
 
 /// Lines around a level curve on a range of volumes.
@@ -294,7 +341,7 @@ pub(super) struct LakeLevel {
 
 impl LakeLevel {
     /// The estimates over the volumes of a node, the upper one lowest there.
-    fn lines(&self, node: &Node<'_>) -> HeadLines {
+    fn lines(&self, node: &Region<'_>) -> HeadLines {
         let Level {
             curve,
             path,
@@ -332,7 +379,7 @@ impl HeadTerms {
     }
 
     /// Range of the head at a node.
-    fn range(&self, node: &Node<'_>) -> Bounds {
+    fn range(&self, node: &Region<'_>) -> Bounds {
         let HeadLines {
             above,
             below,
@@ -342,7 +389,7 @@ impl HeadTerms {
         meet(*range, Bounds::new(low.min, high.max))
     }
 
-    fn lines(&self, node: &Node<'_>) -> HeadLines {
+    fn lines(&self, node: &Region<'_>) -> HeadLines {
         let range = self.range(node);
         let mut lines = match &self.level {
             Some(level) => level.lines(node),
@@ -354,7 +401,7 @@ impl HeadTerms {
 
     /// The estimate with the widest range at a node. A level above a curve may
     /// have a column of its own, whose range says nothing about the volumes.
-    fn widest_estimate(&self, node: &Node<'_>) -> &VariableForm {
+    fn widest_estimate(&self, node: &Region<'_>) -> &VariableForm {
         if let Some(level) = &self.level {
             return &level.law.mean;
         }
@@ -435,7 +482,7 @@ impl Product {
         })
     }
 
-    fn closer(&self, node: &Node<'_>, scale: f64) -> Option<Cut> {
+    fn closer(&self, node: &Region<'_>, scale: f64) -> Option<Cut> {
         let flow = meet(self.range, self.flow.bounds(node.ranges));
         let planes = self.corners(flow, &self.head.lines(node), scale);
         most_violated(planes, node.point)
@@ -443,7 +490,7 @@ impl Product {
 
     /// Divide the flow or the head: whichever lies closer to the middle of its
     /// range at the node, relative to the width that the case allows.
-    fn division(&self, node: &Node<'_>) -> Option<(VarId, Bounds)> {
+    fn division(&self, node: &Region<'_>) -> Option<(VarId, Bounds)> {
         let flow = meet(self.range, self.flow.bounds(node.ranges));
         let head = self.head.range(node);
         let candidates = [
@@ -515,7 +562,7 @@ impl Friction {
 
     /// Lines `slope · q + c` on both sides of the law. They hold where the gate
     /// certainly has this position.
-    fn closer(&self, node: &Node<'_>, scale: f64) -> Option<Cut> {
+    fn closer(&self, node: &Region<'_>, scale: f64) -> Option<Cut> {
         let chosen = |v: VarId| node.ranges[v.index()].min > 1. - PHYSICAL;
         if !self.chosen.is_none_or(chosen) {
             return None;
@@ -547,7 +594,7 @@ impl Friction {
 
     /// Slopes of the secant, and of tangents at the solution and where a tangent
     /// passes through the curve at the far end `q` of the range: at `(1 − √2) q`.
-    fn slopes(&self, flow: Bounds, node: &Node<'_>) -> impl Iterator<Item = f64> + use<> {
+    fn slopes(&self, flow: Bounds, node: &Region<'_>) -> impl Iterator<Item = f64> + use<> {
         let q = self.flow.value(node.point).clamp(flow.min, flow.max);
         let far = 1. - 2_f64.sqrt();
         let tangents = [q, far * flow.min, far * flow.max].map(|q| 2. * q.abs());
@@ -649,7 +696,7 @@ mod tests {
                 ranges[FLUX] = case[FLUX];
                 let mut draw = || ranges.map(|range| within(range, next()));
                 let (solution, other) = (draw(), draw());
-                let node = Node {
+                let node = Region {
                     point: &solution,
                     ranges: &ranges,
                 };

@@ -3,7 +3,7 @@
 //! solver are turned into a row that shows it.
 
 use super::{
-    cuts::Cut,
+    cuts::Exclusion,
     dual::Solution,
     ranges::{Propagation, Row, Rows},
 };
@@ -88,7 +88,7 @@ impl Program {
     }
 
     /// Leave the plan out that `other` cuts off.
-    pub fn exclude(&mut self, other: Cut) {
+    pub fn exclude(&mut self, Exclusion(other): Exclusion) {
         let terms = other.terms.iter().map(|&(v, a)| (v.index(), a));
         self.rows.push(Row::below(terms.collect(), other.upper));
     }

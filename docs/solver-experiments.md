@@ -187,6 +187,14 @@ schedule or stopped with an error:
 
 SCIP's bound for the coupled equations remains a floating-point result, not a proof.
 
+**Mistakes that no test noticed.** We broke rules of the tree on purpose, one at a time. All 502
+tests passed when a row of one node was added to the whole tree, or was declared to SCIP as
+valid there. The first no longer compiles: a row drawn on the ranges of a node is a
+`LocalCut`, which can only be added below that node. The second is a flag in one call to
+SCIP, which types cannot check. In 60 random cases with one or two lakes it made 52 of 120
+bounds too low, by up to 1.9%, so `the_tree_never_cuts_off_the_best_schedule` now searches twelve of these.
+The four price series tested before were too easy to show it.
+
 ## Robustness
 
 **Settings.** Each of nine internal constants of the dispatch was multiplied

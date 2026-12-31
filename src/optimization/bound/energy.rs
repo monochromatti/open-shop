@@ -32,7 +32,7 @@ use super::{
     gates::{Branch, Gates, Position},
     hydraulics::Network,
     local::{
-        Friction, HeadLines, HeadTerms, LakeLevel, Law, Level, LevelLines, Product, Side,
+        Friction, HeadLines, HeadTerms, Kind, LakeLevel, Law, Level, LevelLines, Product, Side,
         friction_residual,
     },
     passages::{End, PassageStep},
@@ -431,7 +431,10 @@ impl<'a, 'm> Account<'a, 'm> {
             side,
         };
         let mut products = self.products.borrow_mut();
-        let law = Law::Product(products.len());
+        let law = Law {
+            kind: Kind::Product,
+            i: products.len(),
+        };
         let corners = product.corners(range, &product.head.lines, self.s);
         for (k, plane) in corners.iter().enumerate() {
             if let Some(sum) = plane.sum(self.model) {
@@ -909,6 +912,10 @@ impl<'a, 'm> Account<'a, 'm> {
                 if range.max <= range.min {
                     continue;
                 }
+                let law = Law {
+                    kind: Kind::Store,
+                    i: stores.len(),
+                };
                 stores.push(Store {
                     volume: id(self.master.storage[[r, t]].into()),
                     energy: id(e.into()),
@@ -924,7 +931,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 let chord = (content(range.max) - content(range.min)) / (range.max - range.min);
                 constraint!(
                     model,
-                    name = Law::Store(stores.len() - 1).row_name(0),
+                    name = law.row_name(0),
                     e <= ((v - range.min) * chord + (content(range.min) + pad)) / unit
                 );
                 for k in 0..=6 {

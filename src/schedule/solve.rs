@@ -149,15 +149,17 @@ impl PreparedProblem<'_> {
         // The first schedule narrows the volumes that a better one can reach.
         if cold
             && let (Ok(bound), Some(plan)) = (&mut relaxation, &best)
-            && relative_gap(bound.upper_bound, plan.objective) > max_relative_gap
+            && relative_gap(bound.upper_bound.income(), plan.objective) > max_relative_gap
             && deadline.remaining() > 0.
         {
             let again = Search::Improve(plan, options.scope);
             let known = bound.known.take();
             let (closer, found) =
                 self.search_plans(again, options, max_relative_gap, trace, deadline, known);
-            if let Ok(closer) = closer {
-                bound.upper_bound = bound.upper_bound.min(closer.upper_bound);
+            if let Ok(closer) = closer
+                && closer.upper_bound < bound.upper_bound
+            {
+                bound.upper_bound = closer.upper_bound;
             }
             best = found.filter(|plan| better(plan, &best)).or(best);
         }

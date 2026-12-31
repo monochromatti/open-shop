@@ -23,7 +23,8 @@ use piqp::{CscMatrix, Problem};
 /// waits for separation.
 const INITIAL_LOSS: f64 = 5.;
 
-/// `Σ terms ≤ upper`, found by separation from a point.
+/// `Σ terms ≤ upper`, which every schedule of the case obeys. A row that holds
+/// at a node of the tree only is a [`LocalCut`](super::scip::LocalCut).
 pub(super) struct Cut {
     pub terms: Vec<(VarId, f64)>,
     pub upper: f64,
@@ -42,6 +43,9 @@ impl Cut {
         terms.reduce(|a, b| a + b).map(Into::into)
     }
 }
+
+/// The row that every plan but some obeys. It bounds nothing by itself.
+pub(super) struct Exclusion(pub Cut);
 
 pub(super) struct UnitStep {
     pub power: VarId,
@@ -115,17 +119,6 @@ impl Store {
     pub fn law(&self, fraction: f64) -> f64 {
         let v = self.storage.min + fraction * (self.storage.max - self.storage.min);
         (v - self.start) * (self.curve.trial_mean_level(self.start, v) - self.datum) / self.unit
-    }
-
-    /// `E ≤` chord of `Ψ` between two storage fractions.
-    pub fn chord(&self, low: f64, high: f64) -> Cut {
-        let (a, b) = (self.law(low), self.law(high));
-        let slope = (b - a) / (high - low);
-        let pad = LINEAR * a.abs().max(b.abs()).max(1.);
-        Cut {
-            terms: vec![(self.energy, 1.), (self.volume, -slope)],
-            upper: a - slope * low + pad,
-        }
     }
 }
 

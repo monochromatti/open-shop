@@ -744,14 +744,14 @@ fn an_undefined_pressure_error_counts_as_infinite() {
 
 #[test]
 fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
-    use crate::optimization::bound::Relaxation;
+    use crate::optimization::bound::{Relaxation, UpperBound};
     let case = reservoir_case();
     let public = Problem::new(&case).unwrap();
     let schedule = public.solve(&SolveOptions::default()).unwrap().schedule;
     let problem = &public.problem;
     let compare = |share: f64| {
         let relaxation = Relaxation {
-            upper_bound: schedule.objective * (1. - share),
+            upper_bound: UpperBound::stated(schedule.objective * (1. - share)),
             coupled_upper_bound: None,
             known: None,
         };
@@ -763,7 +763,7 @@ fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
 
 #[test]
 fn interrupted_tightening_keeps_the_existing_case_bound() {
-    use crate::optimization::bound::Search;
+    use crate::optimization::bound::{Search, UpperBound};
     use std::time::Instant;
     let case = reservoir_case();
     let public = Problem::new(&case).unwrap();
@@ -780,13 +780,13 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
     let expired = Deadline::after(Instant::now(), 0.);
     let interrupted = problem
         .solve_relaxation(
-            Search::Tighten(schedule, bound.upper_bound),
+            Search::Tighten(schedule, UpperBound::stated(bound.upper_bound)),
             expired,
             0.,
             &|_| None,
         )
         .unwrap();
-    assert_eq!(interrupted.upper_bound, bound.upper_bound);
+    assert_eq!(interrupted.upper_bound.income(), bound.upper_bound);
     // A first pass has no prior dual, even with a verified primal schedule.
     assert!(matches!(
         problem.solve_relaxation(
@@ -831,50 +831,87 @@ fn shallow_lake_case(prices: Vec<f64>) -> ScheduleCase {
     case
 }
 
-/// If dispatch understates every plan, only the bound can tell what the best
-/// one earns. So a row that cuts it off anywhere in the tree would show.
-#[test]
-fn the_tree_never_cuts_off_the_best_schedule() {
+/// The bound and the income of the best schedule found, both on the steps of the
+/// case, if a search of `seconds` believes that every plan earns less by `share`.
+/// Only the bound can then tell what the best one earns, so a row that cuts it
+/// off anywhere in the tree shows.
+fn understated(case: &ScheduleCase, share: f64, seconds: f64) -> (f64, f64) {
     use crate::optimization::bound::Search;
-    let limit = |seconds| Deadline::after(std::time::Instant::now(), seconds);
+    let public = Problem::new(case).unwrap();
+    let options = SolveOptions {
+        max_relative_gap: Some(0.02),
+        time_limit: 20.,
+        ..Default::default()
+    };
+    let mut known = public.solve(&options).unwrap().schedule.into_inner();
+    let best = public.reconstruct(&known.controls().unwrap()).unwrap();
+    let best = best.objective;
+    known.objective = (1. - share) * best;
+    let income = known.objective;
+    let known = VerifiedSchedule::new(known).unwrap();
+    let relaxation = public
+        .problem
+        .solve_relaxation(
+            Search::Improve(&known, BoundScope::Case),
+            Deadline::after(std::time::Instant::now(), seconds),
+            1e-4,
+            &|_| Some(income),
+        )
+        .unwrap();
+    (relaxation.upper_bound.income(), best)
+}
+
+#[test]
+fn the_tree_closes_in_on_the_best_schedule() {
     for prices in [
         vec![40., 60., 45.],
         vec![55., 35., 70.],
         vec![50., 52., 20.],
         vec![30., 75., 74.],
     ] {
-        let case = shallow_lake_case(prices.clone());
-        let public = Problem::new(&case).unwrap();
-        let options = SolveOptions {
-            max_relative_gap: Some(1e-3),
-            time_limit: 20.,
-            ..Default::default()
-        };
-        let solution = public.solve(&options).unwrap();
-        let best = solution.schedule.objective;
-        let mut known = Schedule::clone(&solution.schedule);
-        known.objective = 0.98 * best;
-        let known = VerifiedSchedule::new(known).unwrap();
-        let understated = |_: &_| Some(0.98 * best);
-        let relaxation = public
-            .problem
-            .solve_relaxation(
-                Search::Improve(&known, BoundScope::Case),
-                limit(20.),
-                1e-4,
-                &understated,
-            )
-            .unwrap();
-        let bound = relaxation.upper_bound;
-        assert!(
-            bound >= best * (1. - 1e-6),
-            "{bound} below {best} at {prices:?}"
-        );
-        assert!(
-            bound <= best * 1.01,
-            "{bound} far above {best} at {prices:?}"
-        );
+        let (bound, best) = understated(&shallow_lake_case(prices), 0.02, 20.);
+        assert!(bound >= best * (1. - 1e-6), "{bound} below {best}");
+        assert!(bound <= best * 1.01, "{bound} far above {best}");
     }
+}
+
+/// Random prices, volumes and losses, with a second lake at the intake or behind
+/// the first one in two cases out of three. The bound holds whenever the search
+/// ends, so it is given little time. A row that holds in one part of the tree,
+/// taken for one of the whole tree, makes several of these bounds too low.
+#[test]
+fn the_tree_never_cuts_off_the_best_schedule() {
+    std::thread::scope(|scope| {
+        for first in 0..3 {
+            scope.spawn(move || {
+                for n in (first..12).step_by(3) {
+                    let mut k = 100. * f64::from(n);
+                    let mut draw = |min: f64, max: f64| {
+                        k += 1.;
+                        min + (max - min) * (k * 0.618_033_988_749_895).fract()
+                    };
+                    let prices = (0..3 + n % 4).map(|_| draw(20., 80.)).collect();
+                    let mut case = shallow_lake_case(prices);
+                    let system = &mut case.system;
+                    system.reservoirs[0].initial_storage = draw(1.2e5, 2.9e5);
+                    if let Some(end) = [None, Some("Intake"), Some("Lake")][first as usize] {
+                        let mut east = system.reservoirs[0].clone();
+                        east.name = "East".into();
+                        east.initial_storage = draw(1.2e5, 2.9e5);
+                        system.reservoirs.push(east);
+                        let loss = crate::Element::loss(draw(0.01, 0.05));
+                        let link = crate::Tunnel::new("Link", "East", end, 40., loss);
+                        system.tunnels.push(link);
+                    }
+                    let (bound, best) = understated(&case, 2e-3, 0.5);
+                    assert!(
+                        bound >= best * (1. - 1e-6),
+                        "{bound} below {best} in case {n}"
+                    );
+                }
+            });
+        }
+    });
 }
 
 #[test]

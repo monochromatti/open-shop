@@ -208,7 +208,7 @@ impl PreparedProblem<'_> {
         if let Some(max_relative_gap) = options.max_relative_gap
             && options.scope == BoundScope::Case
             && let (Some(schedule), Ok(relaxation)) = (&found.schedule, &found.relaxation)
-            && relative_gap(relaxation.upper_bound, schedule.objective) > max_relative_gap
+            && relative_gap(relaxation.upper_bound.income(), schedule.objective) > max_relative_gap
             && trace.deadline.remaining() > 0.01
         {
             let search = Search::Tighten(schedule, relaxation.upper_bound);
@@ -248,7 +248,7 @@ impl PreparedProblem<'_> {
         let (error, upper_bound) = match relaxation {
             Ok(relaxation) => {
                 let error = Error::NoSolution("no plan passed verification".into());
-                (error, Some(relaxation.upper_bound))
+                (error, Some(relaxation.upper_bound.income()))
             }
             Err(error) => (error, None),
         };

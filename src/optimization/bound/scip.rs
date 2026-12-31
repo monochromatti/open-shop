@@ -2,15 +2,15 @@
 
 use super::{
     cuts::{Cut, EnergyRows},
-    local::{Division, Law},
+    local::{Division, Law, Region},
 };
+use crate::Bounds;
 use crate::numerics::accuracy::PHYSICAL;
-use crate::{Bounds, operation::limits::FREE};
 use oximo::{
     prelude::VarId,
     scip::{
-        ScipContext,
-        native::{Node, ffi},
+        ScipConstraintContext, ScipContext, ScipLinearRow, ScipVarId,
+        native::{self, Variable, ffi},
     },
     solver::SolverError,
 };
@@ -24,80 +24,175 @@ fn call(status: ffi::SCIP_RETCODE) -> Result<(), SolverError> {
     }
 }
 
-/// The solution of the current node.
-pub(super) fn node_point(context: &ScipContext<'_>, columns: usize) -> Vec<f64> {
-    let value = |v: VarId| context.value(v).unwrap_or(0.);
-    ids(columns).map(value).collect()
+/// A node of the search tree, with the range of every column there and the
+/// solution of its linear program.
+pub(super) struct Node {
+    native: native::Node,
+    pub point: Vec<f64>,
+    ranges: Vec<Bounds>,
 }
 
-/// The range of every column at the current node.
-pub(super) fn node_ranges(context: &ScipContext<'_>, columns: usize) -> Vec<Bounds> {
-    let range = |v: VarId| {
-        let column = context.variable(v)?.transformed()?;
-        Some(Bounds::new(column.lb_local(), column.ub_local()))
-    };
-    ids(columns).map(|v| range(v).unwrap_or(FREE)).collect()
+/// A row that holds in the subtree of one node only. It can be added nowhere
+/// else, and cannot be turned back into a [`Cut`].
+pub(super) struct LocalCut {
+    node: native::Node,
+    row: Cut,
+    name: String,
 }
 
-fn ids(columns: usize) -> impl Iterator<Item = VarId> {
-    (0..columns).map(|i| VarId(u32::try_from(i).expect("a model has fewer columns")))
+impl Node {
+    /// The node that SCIP visits, for a model with `count` columns.
+    pub fn visited(context: &ScipContext<'_>, count: usize) -> Result<Self, SolverError> {
+        let (mut point, mut ranges) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for i in 0..count {
+            let id = VarId(u32::try_from(i).expect("a model has fewer columns"));
+            let column = column(context, id)?;
+            point.push(context.value(id).ok_or_else(left)?);
+            ranges.push(Bounds::new(column.lb_local(), column.ub_local()));
+        }
+        let native = context.native().focus_node();
+        Ok(Self {
+            native,
+            point,
+            ranges,
+        })
+    }
+
+    pub fn region(&self) -> Region<'_> {
+        Region {
+            point: &self.point,
+            ranges: &self.ranges,
+        }
+    }
+
+    pub fn number(&self) -> usize {
+        self.native.number()
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.native.depth() == 0
+    }
+
+    /// Declare that a row was drawn on the ranges of this node.
+    pub fn confine(&self, row: Cut, name: String) -> LocalCut {
+        LocalCut {
+            node: self.native.clone(),
+            row,
+            name,
+        }
+    }
+
+    /// Divide the range of one column near the solution. A volume gets a closer
+    /// chord on each side.
+    pub fn divide(
+        &self,
+        context: &mut ScipContext<'_>,
+        energy: &EnergyRows,
+        Division { column: id, range }: Division,
+    ) -> Result<(), SolverError> {
+        let margin = 0.2 * (range.max - range.min);
+        let at = self.point[id.index()].clamp(range.min + margin, range.max - margin);
+        let native_column = column(context, id)?;
+        for part in [Bounds::new(range.min, at), Bounds::new(at, range.max)] {
+            let native = context.native_mut();
+            let child = native.create_child();
+            native.set_lb_node(&child, &native_column, part.min);
+            native.set_ub_node(&child, &native_column, part.max);
+            let mut child = Self {
+                native: child,
+                point: self.point.clone(),
+                ranges: self.ranges.clone(),
+            };
+            child.ranges[id.index()] = part;
+            for chord in energy.chords(id, &child) {
+                chord.add(context)?;
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Add a row that holds in the subtree of `node` only. It is declared so to
-/// SCIP, which otherwise draws conclusions from it for the whole tree; the
-/// safe wrappers have no such declaration.
-pub(super) fn add_below(
-    context: &ScipContext<'_>,
-    node: &Node,
-    law: &Cut,
+fn left() -> SolverError {
+    SolverError::Backend("a column left the search".into())
+}
+
+/// The column that SCIP uses for one of the model. The rows and bounds of the
+/// tree are wrong without any one of them.
+fn column(context: &ScipContext<'_>, id: VarId) -> Result<Variable, SolverError> {
+    let column = context.variable(id).and_then(|v| v.transformed());
+    column.ok_or_else(left)
+}
+
+/// Add a row to the whole tree.
+pub(super) fn add_everywhere(
+    solver: &mut ScipConstraintContext<'_>,
+    row: Cut,
     name: &str,
 ) -> Result<(), SolverError> {
-    let name = std::ffi::CString::new(name).expect("a name without zeros");
-    let mut columns = Vec::with_capacity(law.terms.len());
-    let mut values = Vec::with_capacity(law.terms.len());
-    for &(v, a) in &law.terms {
-        let column = context
-            .variable(v)
-            .and_then(|v| v.transformed())
-            .ok_or_else(|| SolverError::Backend("a column left the search".into()))?;
-        columns.push(column.inner());
-        values.push(a);
+    let terms = row.terms.into_iter();
+    solver.add_constraint(&ScipLinearRow {
+        name: name.into(),
+        coefficients: terms.map(|(v, a)| (ScipVarId::Original(v), a)).collect(),
+        lower: f64::NEG_INFINITY,
+        upper: row.upper,
+        local: false,
+    })?;
+    Ok(())
+}
+
+impl LocalCut {
+    pub fn excess(&self, x: impl Fn(VarId) -> f64) -> f64 {
+        self.row.excess(x)
     }
-    let count = i32::try_from(columns.len()).map_err(|e| SolverError::Backend(e.to_string()))?;
-    let scip = context.native().scip_ptr();
-    let mut row = std::ptr::null_mut();
-    let (yes, no) = (1, 0);
-    // SAFETY: `scip` is being solved and owns `node` and every column. The
-    // arrays hold `count` entries and SCIP copies them and the name. The
-    // node keeps its own reference to the row, so ours is released once.
-    unsafe {
-        call(ffi::SCIPcreateConsLinear(
-            scip,
-            &raw mut row,
-            name.as_ptr(),
-            count,
-            columns.as_mut_ptr(),
-            values.as_mut_ptr(),
-            -ffi::SCIP_DEFAULT_INFINITY,
-            law.upper,
-            yes, // initial
-            yes, // separate
-            yes, // enforce
-            yes, // check
-            yes, // propagate
-            yes, // local
-            no,  // modifiable
-            no,  // dynamic
-            no,  // removable
-            no,  // sticking at node
-        ))?;
-        call(ffi::SCIPaddConsNode(
-            scip,
-            node.inner(),
-            row,
-            std::ptr::null_mut(),
-        ))?;
-        call(ffi::SCIPreleaseCons(scip, &raw mut row))
+
+    /// Add the row below its node. It is declared local to SCIP, which otherwise
+    /// draws conclusions from it for the whole tree; the safe wrappers have no
+    /// such declaration.
+    pub fn add(self, context: &ScipContext<'_>) -> Result<(), SolverError> {
+        let name = std::ffi::CString::new(self.name).expect("a name without zeros");
+        let mut columns = Vec::with_capacity(self.row.terms.len());
+        let mut values = Vec::with_capacity(self.row.terms.len());
+        for &(v, a) in &self.row.terms {
+            columns.push(column(context, v)?.inner());
+            values.push(a);
+        }
+        let count =
+            i32::try_from(columns.len()).map_err(|e| SolverError::Backend(e.to_string()))?;
+        let scip = context.native().scip_ptr();
+        let mut row = std::ptr::null_mut();
+        let (yes, no) = (1, 0);
+        // SAFETY: `scip` is being solved and owns `node` and every column. The
+        // arrays hold `count` entries and SCIP copies them and the name. The
+        // node keeps its own reference to the row, so ours is released once.
+        unsafe {
+            call(ffi::SCIPcreateConsLinear(
+                scip,
+                &raw mut row,
+                name.as_ptr(),
+                count,
+                columns.as_mut_ptr(),
+                values.as_mut_ptr(),
+                -ffi::SCIP_DEFAULT_INFINITY,
+                self.row.upper,
+                yes, // initial
+                yes, // separate
+                yes, // enforce
+                yes, // check
+                yes, // propagate
+                yes, // local
+                no,  // modifiable
+                no,  // dynamic
+                no,  // removable
+                no,  // sticking at node
+            ))?;
+            call(ffi::SCIPaddConsNode(
+                scip,
+                self.node.inner(),
+                row,
+                std::ptr::null_mut(),
+            ))?;
+            call(ffi::SCIPreleaseCons(scip, &raw mut row))
+        }
     }
 }
 
@@ -190,9 +285,7 @@ pub(super) fn narrow(
         if Instant::now() >= end || found.len() == sample && mean(&found) < least {
             break;
         }
-        let Some(column) = context.variable(v).and_then(|v| v.transformed()) else {
-            continue;
-        };
+        let column = column(context, v)?;
         let old = Bounds::new(column.lb_local(), column.ub_local());
         if old.max - old.min > PHYSICAL {
             let column = column.inner();
@@ -263,33 +356,4 @@ unsafe fn extremes(
     // SAFETY: the caller's.
     unsafe { call(ffi::SCIPchgVarObjProbing(scip, column, 0.))? };
     Ok(new)
-}
-
-/// Divide the range of one column near `at`. A volume gets a closer chord on
-/// each side.
-pub(super) fn branch(
-    context: &mut ScipContext<'_>,
-    energy: &EnergyRows,
-    Division { column, range }: Division,
-    at: f64,
-) -> Result<(), SolverError> {
-    let margin = 0.2 * (range.max - range.min);
-    let at = at.clamp(range.min + margin, range.max - margin);
-    let native_column = context
-        .variable(column)
-        .and_then(|v| v.transformed())
-        .expect("the column has a node range");
-    for part in [Bounds::new(range.min, at), Bounds::new(at, range.max)] {
-        let native = context.native_mut();
-        let child = native.create_child();
-        native.set_lb_node(&child, &native_column, part.min);
-        native.set_ub_node(&child, &native_column, part.max);
-        for (i, store) in energy.stores.iter().enumerate() {
-            if store.volume == column {
-                let chord = store.chord(part.min, part.max);
-                add_below(context, &child, &chord, &Law::Store(i).row_name(1))?;
-            }
-        }
-    }
-    Ok(())
 }

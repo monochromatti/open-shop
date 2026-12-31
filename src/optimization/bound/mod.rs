@@ -39,6 +39,7 @@ mod dual;
 mod energy;
 mod gates;
 mod hydraulics;
+mod income;
 mod linearized;
 mod local;
 mod master;
@@ -53,11 +54,12 @@ mod search;
 mod spill;
 mod surface;
 
+pub(crate) use income::{Known, UpperBound};
 pub(crate) use master::Candidate;
 
 pub(crate) use relaxation::StorageDomains;
 
-use crate::{Bounds, Error, Schedule, VerifiedSchedule, numerics::accuracy::INCOME};
+use crate::{Error, Schedule, VerifiedSchedule, numerics::accuracy::INCOME};
 use serde::{Deserialize, Serialize};
 
 /// A cold search needs a complete set of control decisions. A bound-only
@@ -70,7 +72,7 @@ pub(crate) enum Search<'a> {
     /// Any feasible schedule on its own steps.
     Bound(&'a Schedule, BoundScope),
     /// Optional second pass on the same case grid, with its existing upper bound.
-    Tighten(&'a VerifiedSchedule, f64),
+    Tighten(&'a VerifiedSchedule, UpperBound),
 }
 
 /// On/off state by unit and operating interval.
@@ -142,17 +144,10 @@ pub struct ObjectiveBound {
 }
 
 pub(crate) struct Relaxation {
-    pub(crate) upper_bound: f64,
-    pub(crate) coupled_upper_bound: Option<f64>,
+    pub(crate) upper_bound: UpperBound,
+    pub(crate) coupled_upper_bound: Option<UpperBound>,
     /// From a search that stopped at its first schedule.
     pub(crate) known: Option<Known>,
-}
-
-/// What the relaxation proves about schedules better than a verified one.
-pub(crate) struct Known {
-    /// Volumes by reservoir and hydraulic vertex that they can reach, m³.
-    volumes: Vec<Vec<Bounds>>,
-    upper_bound: f64,
 }
 
 impl ObjectiveBound {
@@ -170,23 +165,23 @@ impl ObjectiveBound {
         let value_on_case_steps = same_steps
             .filter(|s| s.validation.feasible)
             .map(|s| s.objective);
-        let accuracy = INCOME * (1e-3 * model.income_unit() + relaxation.upper_bound.abs());
+        let upper = relaxation.upper_bound.income();
+        let accuracy = INCOME * (1e-3 * model.income_unit() + upper.abs());
         if let Some(value) = value_on_case_steps
-            && (value - relaxation.upper_bound > accuracy || !relaxation.upper_bound.is_finite())
+            && value - upper > accuracy
         {
             return Err(Error::Numerical(format!(
-                "the numerical upper bound {} is below the reconstructed objective {value}",
-                relaxation.upper_bound
+                "the numerical upper bound {upper} is below the reconstructed objective {value}"
             )));
         }
         let value = value_on_case_steps.unwrap_or(schedule.objective);
-        let upper_bound = relaxation.upper_bound.max(value);
+        let upper_bound = upper.max(value);
         Ok(Self {
             scope,
             feasible_value: schedule.objective,
             value_on_case_steps,
             upper_bound,
-            coupled_upper_bound: relaxation.coupled_upper_bound,
+            coupled_upper_bound: relaxation.coupled_upper_bound.map(UpperBound::income),
             absolute_gap: upper_bound - value,
             relative_gap: relative_gap(upper_bound, value),
         })

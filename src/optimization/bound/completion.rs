@@ -290,7 +290,10 @@ impl Step {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::cuts::Cut, *};
+    use super::{
+        super::cuts::{Cut, Exclusion},
+        *,
+    };
     use oximo::prelude::*;
 
     /// Take steps until none may raise `income` further.
@@ -392,10 +395,10 @@ mod tests {
         ) {
             let on: Vec<_> = plan.iter().map(|x| *x > 0.5).collect();
             let others = (0..3).map(|t| (VarId(t), if on[t as usize] { 1. } else { -1. }));
-            program.exclude(Cut {
+            program.exclude(Exclusion(Cut {
                 terms: others.collect(),
                 upper: on.iter().filter(|on| **on).count() as f64 - 1.,
-            });
+            }));
             assert!(plans.insert(on), "the same plan again");
         }
         assert_eq!(plans.len(), 7);
@@ -464,10 +467,10 @@ mod tests {
         // Excluding (a = 1, b = 0) via `a - b <= 0` makes deciding a = 1 force
         // both b >= 1 and b <= 0, causing a conflict so quick_round returns None.
         let mut excluded = program.clone();
-        excluded.exclude(Cut {
+        excluded.exclude(Exclusion(Cut {
             terms: vec![(VarId(0), 1.0), (VarId(1), -1.0)],
             upper: 0.0,
-        });
+        }));
         assert!(quick_round(&excluded, &[0.9, 0.6], &states).is_none());
     }
 }
