@@ -330,6 +330,43 @@ linear rows only and was not affected: 111 runs with targets below a known incom
 gave no bound that was too low. SCIP's bound for the coupled equations remains
 a floating-point result, not a proof.
 
+### Rounding before improving
+
+After 20 of 45 seconds the search found nothing better on weeks of Tokke–Vinje, and
+on two cores the April 2020 week earned 10% less than on four. A log of the dispatch
+threads showed why. The thread took the first linear program, which still lacks most
+friction and turbine cuts, and improved its plan for 28 seconds. The program saw a gain,
+but the plan's schedule earned 77,649 instead of 84,643, and 66,525 in another run.
+Meanwhile later and closer programs waited. Rounding these takes about 4 seconds with the
+dispatch, and gave 93,496 and 94,001.
+
+Three changes (`dispatcher.rs`, `completion.rs`):
+
+- Every solution of the linear program is rounded and valued, not only until a first schedule exists.
+- Threads round before they complete and complete before they improve, the latest program first.
+- Improvement proceeds in single steps. Each is dispatched, and kept only if the schedule earns more.
+
+`check_gap` without a known schedule, old → new, with 45 seconds for a week and 60 for two:
+
+| Tokke–Vinje case | Income, 2 cores | Gap, 2 cores | Income, 4 cores | Gap, 4 cores |
+| --- | ---: | ---: | ---: | ---: |
+| 15 April 2020, 7 days | +11.1% | 13.7% → 2.3% | +0.5% | 2.3% → 1.9% |
+| 15 March 2024, 7 days | +2.9% | 8.7% → 5.7% | equal | 5.5% |
+| 15 April 2021, 7 days | +4.0% | 5.5% → 1.4% | equal | 1.4% |
+| 10 October 2022, 7 days | +0.22% | 0.46% → 0.24% | equal | 0.24% |
+| 5 June 2023, 7 days | +0.23% | 0.27% → 0.04% | equal | 0.04% |
+| 15 April 2020, 14 days | +2.8% | 3.4% → 0.6% | +2.8% | 3.4% → 0.6% |
+| 1 September 2024, 14 days | −0.02% | 0.48% → 0.50% | +0.02% | 0.41% → 0.40% |
+
+- Synthetic weeks on two cores, 15–20 seconds: `small-forebay-distributed` +1.4%, but its first
+  schedule takes 5 instead of 3 seconds. `adjustable-gates` −0.05% and
+  `distributed` −0.03%; the others, and all single days, within 0.03%.
+- Without improvement `small-forebay-distributed` earned 2.4% less in both of two runs, and one day in June 2023
+  0.02% less. It is worth keeping, but last.
+- Completing a plan without excluding those dispatched since its program arrived made no consistent difference.
+- March 2024 finds a plan worth 1.2% more only when completing the third program, which takes
+  40 seconds.
+
 ## Robustness
 
 **Settings.** Each of nine internal constants of the dispatch was multiplied

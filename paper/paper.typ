@@ -1421,7 +1421,9 @@ $x^circle.small + (x - x^circle.small) \/ Delta$, which switches the states that
 used most of their room. A whole switch moves $1 \/ Delta$ times the water of
 a small move, so $n$ limits the number of switches. It is first the sum of the
 moves without this limit. Let $s = (V(x) - V(x^circle.small)) \/ Delta$ be the
-slope and let $m$ switches change income by $c$. The parabola through both has
+slope and let $m$ switches change income by $c$, found by dispatching both plans.
+The program lacks some laws, and by its own account it could keep gaining from
+them while the schedules get worse. The parabola through both has
 its top at $m s \/ (2 (s - c))$ switches. Repairs can switch more states than
 asked, $m > n$, so the next limit is $min(m, n) s \/ (2 (s - c))$. We keep a plan
 that earns more. Otherwise the limit at least halves. We stop when a small move
@@ -1462,7 +1464,13 @@ first. There are finitely many sets of decisions, so the completion ends with a
 plan or with the proof that these rows allow none, unless time runs out or a
 linear program cannot be solved.
 
-These plans supply an early schedule while the tree is being prepared. In the
+These plans supply an early schedule while the tree is being prepared. Every
+solution first gives a plan by tightening ranges alone, without a further linear
+program. That takes the least time and usually gives most of the income, while
+improving a plan takes the most time. Later programs contain more tangent planes and
+so lie closer to the physics. The processors therefore round every solution
+before they complete one, and complete before they improve. They take the latest solution first,
+and improve the plan that earns the most. In the
 tree, idle processors complete the solutions of its nodes in the same way. Many
 of these solutions are near the same plan. Every plan dispatched so far is
 therefore excluded by the row below, so that each completion gives a new one.

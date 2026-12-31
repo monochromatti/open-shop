@@ -18,9 +18,10 @@
 //!                 around the discharge of passages (passages.rs); branch
 //!                 on decisions and reservoir volumes, and value each complete
 //!                 plan by nonlinear dispatch                     (search.rs);
-//!                 completion.rs finds first plans near the relaxation,
+//!                 completion.rs finds and improves plans near the relaxation,
 //!                 with the tunnel laws near a simulation        (linearized.rs)
-//!                 and what contradictions teach                 (decisions.rs)
+//!                 and what contradictions teach                 (decisions.rs),
+//!                 in the order of their value                   (dispatcher.rs)
 //! 4. bound only   without dispatch, search each day of a longer horizon on
 //!                 its own, joined to the others by row prices    (windows.rs);
 //!                 then add pressure envelopes and the coupled hydraulics

@@ -514,20 +514,11 @@ impl Cuts<'_> {
             }
             // The tree continues these cuts, so leave it half of the time.
             let half = deadline.within(Instant::now(), deadline.remaining() / 2.);
-            let mut waiting = None;
             let upper = self.tighten(half, deadline, |program, solution| {
                 let start: Start = Box::new((program, solution.point));
-                if dispatcher.idle() {
-                    dispatcher.complete(start);
-                    waiting = None;
-                } else {
-                    waiting = Some(start);
-                }
+                dispatcher.complete(start);
                 ControlFlow::Continue(())
             })?;
-            if let Some(start) = waiting {
-                dispatcher.complete(start);
-            }
             let accuracy = GAP_SHARE * budget(self.gap, 1.);
             let program = Program::new(self.model, self.implied_upper, accuracy);
             search(

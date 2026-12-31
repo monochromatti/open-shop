@@ -46,10 +46,12 @@
 //!   n ← min(m, n) s / (2 (s − c))
 //! ```
 //!
-//! A repaired plan can switch more states than asked, `m > n`. A plan that
-//! earns no more is dropped, and the limit then falls to `n / 2` or less. A
-//! gain below the accuracy of the linear programs counts as none, so the
-//! search ends: there are finitely many plans, and less than one switch is
+//! Here `c` comes from the dispatch of both plans. The master lacks some laws,
+//! and by its own account it can keep gaining from them while the schedules
+//! get worse. A repaired plan can switch more states than asked, `m > n`. A
+//! plan that earns no more is dropped, and the limit then falls to `n / 2` or
+//! less. A gain below the accuracy of the linear programs counts as none, so
+//! the search ends: there are finitely many plans, and less than one switch is
 //! soon left.
 
 use super::{
@@ -70,6 +72,8 @@ pub(super) struct Completion {
     laws: Option<Linearization>,
     states: Vec<Alternatives>,
     plan: Vec<f64>,
+    /// `n`, once a step has found it.
+    switches: Option<f64>,
 }
 
 impl Completion {
@@ -110,6 +114,7 @@ impl Completion {
                     laws,
                     states,
                     plan,
+                    switches: None,
                 });
             }
             if last || abandon() {
@@ -136,18 +141,51 @@ impl Completion {
         Some(columns.candidate(|v| rounded[v.index()]))
     }
 
-    pub fn candidate(&self, columns: &CommandColumns) -> Candidate {
-        let mut candidate = columns.candidate(|v| self.plan[v.index()]);
+    /// States and controls of a solution of the program that completed the plan.
+    pub fn candidate(&self, point: &[f64], columns: &CommandColumns) -> Candidate {
+        let mut candidate = columns.candidate(|v| point[v.index()]);
         if let (Some(laws), Some(controls)) = (&self.laws, &mut candidate.controls) {
-            laws.set_openings(&self.plan, &mut controls.tunnel_opening);
+            laws.set_openings(point, &mut controls.tunnel_opening);
         }
         candidate
     }
 
-    /// Switch states that raise income until none does.
-    pub fn improve(&mut self, deadline: Deadline, mut abandon: impl FnMut() -> bool) {
-        let plan = std::mem::take(&mut self.plan);
-        self.plan = better_plan(&self.program, plan, &self.states, deadline, &mut abandon);
+    /// The plan with its flows and storage.
+    pub fn plan(&self) -> &[f64] {
+        &self.plan
+    }
+
+    /// Switch states that should raise income, and keep them if the dispatch
+    /// `value` of the plan earns more than `income`. Both count in units of the
+    /// master's objective, and `None` stands for no schedule. Returns the
+    /// income of the plan if another step may raise it.
+    pub fn improve(
+        &mut self,
+        income: Option<f64>,
+        value: impl FnOnce(&Self, &[f64]) -> Option<f64>,
+        deadline: Deadline,
+        mut abandon: impl FnMut() -> bool,
+    ) -> Option<Option<f64>> {
+        let step = Step::from(
+            &self.program,
+            &self.plan,
+            &self.states,
+            self.switches,
+            deadline,
+            &mut abandon,
+        )?;
+        let found = value(self, &step.plan);
+        let change = match (found, income) {
+            (Some(new), Some(old)) => new - old,
+            (Some(_), None) => f64::INFINITY,
+            (None, _) => 0.,
+        };
+        self.switches = Some(step.next_limit(change)?);
+        if change > self.program.accuracy() * income.unwrap_or(0.).abs() {
+            self.plan = step.plan;
+            return Some(found);
+        }
+        Some(income)
     }
 }
 
@@ -196,62 +234,90 @@ fn nearest_plan(
     }
 }
 
-/// Switch the states of a plan that raise income until none does.
-fn better_plan(
-    program: &Program,
-    mut plan: Vec<f64>,
-    states: &[Alternatives],
-    deadline: Deadline,
-    abandon: &mut impl FnMut() -> bool,
-) -> Vec<f64> {
-    let columns: Vec<_> = states.iter().flat_map(|g| &g.columns).copied().collect();
-    let mut income = program.income(&plan);
-    let mut limit = None;
-    while !abandon() {
-        let near = |limit| program.near(&columns, &plan, MOVE, limit, deadline);
+/// A plan in which some states of an earlier one are switched.
+struct Step {
+    plan: Vec<f64>,
+    /// `s`, income per unit of `Δ`.
+    slope: f64,
+    /// `min(m, n)`
+    switched: f64,
+}
+
+impl Step {
+    /// Switch the states of `plan` that should raise income, `limit` of them.
+    /// `None` if none does.
+    fn from(
+        program: &Program,
+        plan: &[f64],
+        states: &[Alternatives],
+        limit: Option<f64>,
+        deadline: Deadline,
+        abandon: &mut impl FnMut() -> bool,
+    ) -> Option<Self> {
+        let columns: Vec<_> = states.iter().flat_map(|g| &g.columns).copied().collect();
+        let near = |limit| program.near(&columns, plan, MOVE, limit, deadline);
         let moved = |x: &[f64]| -> f64 {
             let moves = columns
                 .iter()
                 .map(|v| (x[v.index()] - plan[v.index()]).abs());
             moves.sum()
         };
-        let Some(asked) = limit.or_else(|| near(None).map(|free| moved(&free))) else {
-            break;
-        };
-        let Some(small) = near(Some(asked)) else {
-            break;
-        };
+        let asked = limit.or_else(|| near(None).map(|free| moved(&free)))?;
+        let small = near(Some(asked))?;
+        let income = program.income(plan);
         let gain = program.income(&small) - income;
-        if gain <= program.accuracy() * income.abs() {
-            break;
+        if gain <= program.accuracy() * income.abs() || abandon() {
+            return None;
         }
-        let slope = gain / MOVE;
-        let mut target = plan.clone();
+        let mut target = plan.to_vec();
         for v in &columns {
             let j = v.index();
             target[j] += (small[j] - plan[j]) / MOVE;
         }
-        let Some(next) = nearest_plan(program, target, states, true, deadline, abandon) else {
-            break;
-        };
-        let change = program.income(&next) - income;
-        let switches = moved(&next).round().min(asked) * slope / (2. * (slope - change).max(0.));
-        if change > program.accuracy() * income.abs() {
-            income += change;
-            plan = next;
-        }
-        if switches < 1. || switches.is_nan() {
-            break;
-        }
-        limit = Some(switches);
+        let next = nearest_plan(program, target, states, true, deadline, abandon)?;
+        Some(Self {
+            slope: gain / MOVE,
+            switched: moved(&next).round().min(asked),
+            plan: next,
+        })
     }
-    plan
+
+    /// Limit on the next switches after these changed income by `change`.
+    /// `None` if it is less than one.
+    fn next_limit(&self, change: f64) -> Option<f64> {
+        let limit = self.switched * self.slope / (2. * (self.slope - change).max(0.));
+        (limit >= 1.).then_some(limit)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{super::cuts::Cut, *};
     use oximo::prelude::*;
+
+    /// Take steps until none may raise `income` further.
+    fn better_plan(
+        program: Program,
+        plan: Vec<f64>,
+        states: Vec<Alternatives>,
+        income: impl Fn(&[f64]) -> f64,
+        abandon: &mut impl FnMut() -> bool,
+    ) -> Vec<f64> {
+        let mut now = Some(income(&plan));
+        let mut completion = Completion {
+            program,
+            laws: None,
+            states,
+            plan,
+            switches: None,
+        };
+        let value = |_: &Completion, x: &[f64]| Some(income(x));
+        while let Some(next) = completion.improve(now, value, Deadline::default(), &mut *abandon) {
+            assert!(next >= now, "a worse plan was kept");
+            now = next;
+        }
+        completion.plan
+    }
 
     /// Water for three of six intervals, and a cost of running in each. The
     /// plan starts in the three worst intervals.
@@ -287,9 +353,20 @@ mod tests {
         )
         .unwrap();
         assert!((program.income(&first) - (6. - 4.5)).abs() < 1e-3);
-        let better = better_plan(&program, first, &states, Deadline::default(), &mut || false);
-        let on: Vec<_> = better[..6].iter().map(|x| x.round()).collect();
-        assert_eq!(on, [0., 1., 0., 1., 0., 1.]);
+        let on = |plan: Vec<f64>| -> Vec<f64> { plan[..6].iter().map(|x| x.round()).collect() };
+        let improve = |income: &dyn Fn(&[f64]) -> f64| {
+            let states = (0..6).map(state).collect();
+            on(better_plan(
+                program.clone(),
+                first.clone(),
+                states,
+                income,
+                &mut || false,
+            ))
+        };
+        assert_eq!(improve(&|x| program.income(x)), [0., 1., 0., 1., 0., 1.]);
+        // If the schedules lose what the program promises, the plan stays.
+        assert_eq!(improve(&|x| -program.income(x)), on(first.clone()));
     }
 
     /// Water for two of three intervals allows seven of the eight plans.
@@ -355,13 +432,8 @@ mod tests {
             asked += 1;
             asked > 10_000
         };
-        let plan = better_plan(
-            &program,
-            vec![0.; 20],
-            &states,
-            Deadline::default(),
-            &mut abandon,
-        );
+        let income = |x: &[f64]| program.income(x);
+        let plan = better_plan(program.clone(), vec![0.; 20], states, income, &mut abandon);
         assert_eq!(plan, [0.; 20]);
         assert!(asked < 1000, "{asked}");
     }
