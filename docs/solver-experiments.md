@@ -167,6 +167,30 @@ What remains:
 - `check_gap` starts without an income and so cannot narrow the reachable volumes.
   Narrowing them once it has found one was not tried.
 
+**Compared with pull request 238.** It has similar rows for least flows and friction, but
+restarts the search on narrower volumes once it has a schedule, and improves plans one
+station at a time. It does not divide ranges in the tree. `check_gap` with 60 seconds on
+the same machine, two runs on four cores (one for October) and two on two cores (one for
+October and June), where both versions ran side by side:
+
+| Tokke–Vinje, 7 days | Income, 238 | Income, here | Gap, 238 | Gap, here |
+| --- | ---: | ---: | ---: | ---: |
+| 15 April 2020, 4 cores | 95,023–95,029 | 94,002 | 0.9% | 2.3% |
+| 15 March 2024, 4 cores | 1,662,634–1,670,790 | 1,664,717 | 3.3–4.5% | 5.4% |
+| 15 April 2021, 4 cores | 1,698,279–1,699,926 | 1,701,511 | 1.2–1.3% | 1.4% |
+| 10 October 2022, 4 cores | 30,089,711 | 30,090,099 | 0.24% | 0.24% |
+| 15 April 2020, 2 cores | 84,745–89,503 | 94,002 | 7.1–12.8% | 2.3% |
+| 15 March 2024, 2 cores | 1,593,015 | 1,661,195 | 10.4% | 5.7% |
+| 15 April 2021, 2 cores | 1,595,694–1,595,755 | 1,701,511 | 7.9% | 1.4% |
+| 10 October 2022, 2 cores | 30,006,056 | 30,089,917 | 0.53% | 0.24% |
+| 5 June 2023, 2 cores | 33,281,863 | 33,348,580 | 0.23% | 0.04% |
+
+Single days with 20 seconds on two cores: the synthetic ones end closer here
+(`small-forebay` 0.02% against 0.40%), except `shared-tunnel`, which closes in 3 instead of
+7 seconds there. Four of five days of Tokke–Vinje end closer there, by 0.01–0.25 points.
+Neither contains the other: its restart and its rows give the lower bounds of the
+dry weeks, while the order of dispatch here finds good schedules on few cores.
+
 **Checking for a bound that is too low.** A row that cuts off good schedules also
 closes a gap. To look for one, tell the bound that a known schedule earns 0.1% or 2%
 less than it does. The bound must stay above the true income on the steps of the
