@@ -81,8 +81,15 @@ def test_a_simulation_is_not_verified_if_only_finer_steps_break_a_limit() -> Non
 def test_a_gap_comes_with_its_bound() -> None:
     result = base.solve(gap=0.05)
     assert result.bound is not None
-    assert result.bound.gap <= 0.05
+    assert result.bound.gap is not None and result.bound.gap <= 0.05
     assert result.bound.upper >= result.objective - 1e-6
+
+
+def test_a_bound_can_be_found_for_a_schedule(schedule: op.Schedule) -> None:
+    bound = schedule.find_bound(time_limit="10s")
+    assert bound is not None and bound.gap is not None
+    assert bound.upper >= schedule.objective - 1e-6
+    assert bound.gap < 0.05
 
 
 def test_a_study_adds_limits_to_a_problem(schedule: op.Schedule) -> None:
@@ -239,6 +246,8 @@ def test_a_simulation_says_what_it_breaks() -> None:
     assert "below its limit" in repr(empty)
     assert empty.trace(lake.level)[-1] < 60  # The curve continues below its first point.
     assert "lake.level" in empty._repr_html_()
+    with pytest.raises(op.InputError, match="feasible schedule"):
+        empty.find_bound()
 
 
 def test_a_broken_total_has_the_unit_of_the_total() -> None:
@@ -361,7 +370,8 @@ def test_a_gap_that_is_not_reached_is_reported() -> None:
         market.case.solve(gap=1e-9, time_limit="3s")
     schedule = caught.value.schedule
     assert schedule.verified and schedule.log
-    assert schedule.bound is not None and 1e-9 < schedule.bound.gap < 1
+    assert schedule.bound is not None and schedule.bound.gap is not None
+    assert 1e-9 < schedule.bound.gap < 1
     assert schedule.bound.upper > 1000
 
 

@@ -3449,9 +3449,10 @@ income of the same controls on the steps of the case. The difference $L-L_0$ is 
 error of the coarser steps, and $L$ can exceed $U$ by it. If the controls meet all
 limits on the steps of the case, they are a feasible point of the model that $U$
 bounds. Then $L_0 <= U$, and we report the gap $(U-L_0)\/max(1, abs(L_0))$. If they
-miss a limit there, we compare $U$ with $L$ instead. The gap then
-contains the error of the time steps and is no strict statement about
-either model.
+miss a limit there, they are no point of that model and we report no gap. Another
+schedule that needs finer steps can then earn far more than both $L$ and $U$.
+The same relaxation on the steps of the schedule, merged over all hydraulic
+systems, gives a bound for the schedules on those steps, and thus a gap.
 
 #block(breakable: false)[
   #bibliography("references.bib", style: "ieee", title: "References")
