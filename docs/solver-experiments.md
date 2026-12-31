@@ -133,8 +133,10 @@ one run each:
 | `mixed-valley` | 658,825 | 0.10% |
 | `small-forebay-distributed` | 432,494–450,263 in five runs | 5.2–9.5% |
 
-One day of `joined-lakes`, `shared-tunnel`, `mixed-valley` and Tokke–Vinje in October 2022
-closes to 0.01% in 1, 5, 7 and 12 seconds. `small-forebay` reaches 0.02–0.03% in 15.
+One day of `joined-lakes`, `shared-tunnel` and `mixed-valley` closes to 0.01% in 1, 6 and
+7 seconds. `small-forebay` reaches 0.02–0.03% in 15. Tokke–Vinje in October 2022 closes in
+12–17 seconds in some runs and stays at 0.015–0.025% after 20 in others. On that day
+0.02% is thus no difference between versions.
 
 What decided the design:
 
