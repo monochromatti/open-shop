@@ -32,6 +32,10 @@ attempt breaks. To plan again for a new forecast or the rest of the horizon,
 start the next search from the earlier schedule. See the
 [Rust user guide](docs/guide.md) and [Describing a watercourse](docs/watercourse.md).
 
+When later prices and inflows are uncertain, `value_future` computes what the water left
+tonight is worth, from percentile or ensemble forecasts and an archive of earlier ones. See
+[uncertain days ahead](docs/watercourse.md#uncertain-days-ahead).
+
 A typed Python API is in `python/`. See its [guide and design](docs/python-api.md).
 
 Outside Nix, building requires Rust 1.98 or newer, SCIP and libclang.

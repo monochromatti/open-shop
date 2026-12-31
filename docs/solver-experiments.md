@@ -544,3 +544,23 @@ the paper under "From forecasts to transition probabilities". What it does not s
   It was negative for up to 29% of archives of 60 days.
 - Mapping forecast values to outcomes of equal rank needs care with repeated values,
   such as "no flood". Taking the first of several equal ranks made a longer archive worse.
+
+### The implemented `value_future`
+
+We ran `python/examples/uncertain_days.py` day by day: 60 paired paths of 10 days, four days
+ahead, a pond that its station empties in about a day, and an absolute gap of 30 for each schedule. Water
+left on the last day has the seasonal value in all cases. Forecasts were computed for the nearest of
+25 states of the made-up world. Errors are one standard error of the paired difference.
+
+| Value of the pond tonight | Income against nine states |
+| --- | --- |
+| Nine states of price and inflow | 494,802 |
+| One band, which is a mean forecast | -140 ± 135 (0.03%) |
+| Fixed seasonal water value | -2,625 ± 336 (0.53%) |
+
+- The gain over a mean forecast is not resolved, since the gaps alone permit 300 over
+  ten days. Prices change slowly in this example and floods are mild. The paper has cases with rarer, larger floods,
+  where the mean forecast loses more. Try one band first: it needs a ninth of the schedules.
+- 180 schedules took 19 s on four processors, with two solved at a time. Each search has threads of its own.
+- An absolute gap is needed. The objective of a day counts the change of the water value and can be near zero, so a
+  relative gap then asks for more than the time steps can resolve.
