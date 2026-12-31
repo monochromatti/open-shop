@@ -1478,7 +1478,8 @@ on/off states of all other stations at those of the best schedule, solve the pro
 round the units left free and dispatch the plan. If the program earns no more than the
 schedule, this station cannot improve it alone. The stations take turns until each
 has tried the best schedule. Completions near the relaxation wait meanwhile. This is a
-neighbourhood search in the sense of @danna2005.
+large neighbourhood search as in @blom2026, where mine plans are improved by leaving some
+decisions free and fixing the others as in the best plan, on several threads.
 
 Several plans are dispatched at once, one on each processor besides the one
 that searches the tree. The starting point of a dispatch is the relaxation's own trajectory, which already respects
@@ -2866,7 +2867,7 @@ $ sum_g min(a_g X_g, r) u_g + sum_j b_j z_j >= r. $
 
 For one unit and a bypass $z$ this is $z >= r (1-u)$. Terms with a negative
 coefficient are first replaced by their greatest value, which is zero here. This
-row is the coefficient tightening of integer programming, applied after the
+row is the coefficient tightening of integer programming~@mexi2024, applied after the
 bounds $x_g <= X_g u_g$ are inserted.
 
 === Generation from the energy a unit removes
