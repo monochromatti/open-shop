@@ -519,5 +519,13 @@ the paper under "From forecasts to transition probabilities". What it does not s
 - An error of 0.1 in a day-to-day correlation of 0.8 cost at most 0.3%. Assuming independent
   days cost up to 1.5%, and 4.7% at a true correlation of 0.95, with floods seen
   only on the day.
-- More sampled futures do not cure their foresight. In a reservoir that empties
-  in two days, 30 lost 3.4% and 300 lost 3.8%.
+- More sampled futures usually helped, but in the worst of 18 cases, a reservoir that
+  empties in two days, 300 still lost 3.8%.
+- The numbers above come from data that obey the assumed chain. The table in the paper
+  uses a process that does not. There, tomorrow's forecast in the state gained less than
+  the 0.1% fixed beforehand as the least worth having, except for a small reservoir with
+  one-day floods announced the evening before.
+- Do not calculate the variance of the surprise as what the other terms leave of one.
+  It was negative for up to 29% of archives of 60 days.
+- Mapping forecast values to outcomes of equal rank needs care with repeated values,
+  such as "no flood". Taking the first of several equal ranks made a longer archive worse.

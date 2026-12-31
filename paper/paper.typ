@@ -2562,72 +2562,84 @@ bids that must be submitted before the prices are known, since a bid fixes a cur
 <sec:transitions>
 
 A forecast gives a distribution of price or inflow for each later day. It does not
-give $bb(P)_d$, which also says how one day follows from another, and what the next forecast will
-reveal. An archive of forecasts and outcomes supplies both.
+give $bb(P)_d$, which also says how one day follows from another. An archive of forecasts and outcomes supplies that.
 
 *One scale for all forecasts.* Let $F_k$ be the distribution that this morning's forecast gives for day $k$,
 and $Phi$ the standard normal distribution. A value $y$ on day $k$ has the _score_ $x_k = Phi^(-1) (F_k (y))$: zero at the
 median, and about 1.3 at the 90th percentile. If the forecasts are reliable, scores are standard normal on every
 day. Percentiles give $F_k$ by interpolation, with an assumption about the tails. An ensemble gives it from its
-sorted members, after correction of systematic errors. From here on the two are treated alike.
-Such scores are the usual way to join separate forecasts by a correlation @schefzik2013 @grothe2023.
+sorted members, with an outcome outside all of them placed half a member beyond the last. Where $F_k$ jumps, as at a dry day of fixed probability, we use the
+middle of the jump. From here on the two formats are treated alike.
+Scores or ranks are the usual way to join separate forecasts @schefzik2013 @grothe2023, and Zhao et al.~@zhao2013 use scores for streamflow forecasts.
 
-*How forecasts change.* We describe the scores by two numbers, the outcome $x_k$ of the day and the
-median $m_k$ of the forecast for the next day:
+*Outcome as state.* The simplest chain assumes that the scores of successive days have a correlation $rho_k$:
+
+$ x_(k+1) = rho_k x_k + sqrt(1 - rho_k^2) thin e_(k+1), $ <eq:scorechain>
+
+with independent standard normal $e$. Every $x_k$ is then standard normal, whatever $rho_k$ is, so each later day keeps
+the distribution of this morning's forecast. For each archived morning we calculate the scores of the outcomes of days $k$ and $k+1$ in the
+distributions issued on that morning, and take their correlation over all mornings. It depends strongly on $k$. Mornings may be pooled, but
+not lead times. Price and inflow together form a vector, $rho_k$ a matrix, and the correlation of the two on the same
+day must be estimated as well.
+
+*Tomorrow's forecast as state.* Such a planner expects to learn from outcomes only. In reality the next forecasts bring news as well, such as a flood
+warning. Let $m_k$ be the mean, over the forecast issued on day $k$ for the next day, of its scores in $F_(k+1)$. For $k >= 2$,
 
 $ x_(k+1) = m_k + b_(k+1), quad m_k = phi_k x_k + a_k, quad
-  "Var" a_k + "Var" b_(k+1) = 1 - phi_k^2. $ <eq:update>
+  phi_k^2 + "Var" a_k + "Var" b_(k+1) = 1. $ <eq:update>
 
-The terms $a_k$ and $b_(k+1)$ are independent normal variables with mean zero. The first is what the
-forecast on day $k$ already knows about the next day beyond persistence, such as a flood
-warning. The second is the surprise on the day. This is a small case of the model of forecast evolution
-by Heath and Jackson @heath1994. The condition on the variances keeps every $x_k$ standard normal. Hence each later day keeps
-exactly the distribution of this morning's forecast, whatever $phi_k$ is. This morning's
-forecast for day 2 already contains $m_1$, so $x_2$ starts as standard normal.
+Here $a_k$ is the news and $b_(k+1)$ the surprise on the day, both independent and normal with mean zero. This is a small case
+of the model of forecast evolution by Heath and Jackson @heath1994. The forecast that supplies $m_k$ must be
+the first one issued after the outcome of day $k$ is known, or $phi_k$ comes out too low. A regression of $m_k$ on $x_k$ gives $phi_k$
+and $"Var" a_k$. $"Var" b_(k+1)$ is the mean square of $x_(k+1) - m_k$. The three
+terms are then divided by their sum, which should be near one before that. It must not be found as the
+remainder $1 - phi_k^2 - "Var" a_k$, which is often negative for short archives and small ensembles. We take the mean score and not the
+score of the median, because the median stays the same whether a flood has a probability of 1% or 45%. A warning two or more days ahead is
+still not represented for later mornings. The paths of an ensemble do not say how much is known a day ahead, and neither do percentiles.
+That comes only from successive forecasts.
 
-*Estimation.* For each archived morning, calculate the scores of the later outcomes and forecast
-medians in the distributions issued on that morning. A regression of $m_k$ on $x_k$ gives $phi_k$, and its residual the variance of
-$a_k$. Mornings may be pooled, and seasons separated if the archive is long. For price and inflow together,
-$x$, $m$, $a$ and $b$ are vectors, $phi_k$ is a matrix, and the variances are covariances. The paths of an ensemble also
-contain a correlation between days, but they do not say how much of it is known a day
-ahead. Neither do percentiles. That information comes only from successive forecasts.
+*Transitions.* Divide the scores into bands. The probability from one band to
+another follows from @eq:scorechain or @eq:update by integration. The value of a band is the mean of $F_k^(-1)$ over it, which keeps the
+mean of the forecast, but loses some of its spread. Bands should be narrow at the top of the inflow. With five
+bands of equal probability, a flood of $40 thin "m"^3"/s"$ with a probability of 12% would become one of $24 thin "m"^3"/s"$ with 20%. For a detailed day, a band also needs a course
+over the hours, from a typical ensemble member in the band or an archived day of similar score.
 
-*Transitions.* Divide the scores into bands of equal probability. The probability from one band to
-another follows from @eq:update by integration, and $F_k^(-1)$ returns prices and inflows. The state is
-$omega_k = (x_k, m_k)$. With $B$ bands for each number it has $B^2$ values, and $B^4$ with price and inflow, so
-the second number should be kept only where it earns its cost. For a detailed day, the band also needs a course
-over the hours. A typical ensemble member in the band supplies one, or an archived day of similar score.
+*Less and more information.* If all three use the same probabilities of outcomes and exact solutions, the expected income from a given
+storage with @eq:update lies between that with the outcome alone and that with sampled futures, because more
+information cannot reduce the optimal income. This holds neither for the slopes, which decide the plan, nor exactly after division
+into bands.
 
-*Less and more information.* Without archived forecasts, one can set $a_k = 0$ and let the state be the
-outcome alone. A planner then ignores warnings. At the other extreme, sampled futures know everything from
-the second day. If all use the same probabilities of prices and inflows, solve exactly and average over all futures,
-the value of a given storage lies between these two results, because more information cannot reduce the
-optimal income. Their distance shows what the description of information can matter.
-
-We tested this in a model that dynamic programming solves exactly. The price has $phi = 0.8$, and a flood
-is announced one day ahead with a probability of 10% a day. "Announced" is the share $"Var" a \/ (1 - phi^2)$.
+*Test.* A dynamic program solves the following model exactly, and it does not obey @eq:scorechain or @eq:update. Floods rise in one or two days, last several and
+recede slowly, and are sometimes announced. Prices persist, fall with high inflow and have spikes. Each forecast is the exact distribution given all
+that is known, before we distort it. The plans treat price and inflow as independent, which they are not. All methods share the
+end value after seven days. The loss of a plan follows from its stationary distribution, without simulation error.
 
 #figure(
   table(
-    columns: 6,
-    align: (left, right, right, right, right, right),
-    table.header([Time to empty], [Announced], [Outcome only], [50 futures], [60 days], [365 days]),
-    [2 days], [30%], [0.34%], [1.34%], [0.00%], [0.00%],
-    [2 days], [60%], [0.43%], [1.02%], [0.02%], [0.00%],
-    [2 days], [90%], [0.48%], [0.83%], [0.04%], [0.01%],
-    [6 days], [30%], [0.07%], [0.38%], [0.01%], [0.00%],
-    [6 days], [60%], [0.09%], [0.34%], [0.02%], [0.01%],
-    [6 days], [90%], [0.10%], [0.33%], [0.07%], [0.01%],
+    columns: 5,
+    align: (left, right, right, right, right),
+    table.header([Forecast], [Not corrected, 2 days], [Corrected, 2 days], [Not corrected, 6 days], [Corrected, 6 days]),
+    [Reliable, full distribution], [0.08%], [0.42%], [0.04%], [0.33%],
+    [Percentiles 1 to 99], [0.04%], [0.30%], [0.02%], [0.24%],
+    [Percentiles 10 to 90], [0.09%], [1.39%], [0.17%], [0.92%],
+    [Ensemble of 50], [0.30%], [0.36%], [0.19%], [0.23%],
+    [Ensemble of 10], [1.09%], [1.09%], [0.66%], [0.70%],
+    [Spread 30% too narrow], [0.17%], [0.74%], [0.19%], [0.53%],
+    [Price 8% high, floods 30% low], [2.71%], [0.42%], [2.05%], [0.33%],
   ),
-  caption: [Income lost against the optimum. The last two columns use @eq:update with the price parameters estimated
-    from an archive of that length, as the mean of twelve archives. The other columns use the true probabilities.],
+  caption: [Income lost against the optimum with the outcome as state, for reservoirs that empty in 2 and 6 days and an archive of 365 days. The correction maps each
+    forecast value to the archived outcome of the same rank. Means of three or four archives.],
 ) <tab:transitions>
 
-Following the forecast is worth up to 0.5% here, and two months of archive suffice for most of it. With $phi = 0.95$,
-an announced share of 90% and the larger reservoir, however, 60 days lost 0.17% on average and 0.52% at worst, against 0.10% for the outcome alone.
-A short archive should therefore be compared with the simpler state. The test favours
-the method, because its data follow @eq:update and its forecasts are reliable. Real forecasts can be biased, and real floods last
-for days and are not normal. The flood probabilities were not estimated.
+With reliable forecasts the chain is nearly optimal. Independent days lost 0.21% and 0.10%, and 500 sampled futures 0.61% and 0.19%.
+Bias costs far more than any choice of state. Correcting it helps, but the correction is itself estimated from few
+floods. With a forecast that was already reliable, it cost 1.27% after 60 days of archive, 0.42% after 365 and 0.07% after 1,095, for the smaller
+reservoir. Forecasts should be corrected only for errors that the archive shows clearly.
+
+Tomorrow's forecast in the state changed the loss in this model by $-0.05$ to $+0.12$ percentage points, and raised it by up to 0.7 with uncorrected bias. It is not worth its cost here. The forecast of
+this morning already contains today's warning, and only the value of future warnings is missing. In a second model all floods last one day
+and nine of ten are announced the evening before. There the inflow forecast in the state reduced the loss from 0.45% to 0.16% for the smaller reservoir, and
+changed it from 0.21% to 0.24% for the larger one. It is an extension for small reservoirs with short, well-announced floods.
 
 == Cuts from sampled volumes
 
@@ -2752,7 +2764,7 @@ horizon as if it were known, and average the results. This is the familiar two-s
 day on, every plan sees its own future. With exact solutions and in expectation over the
 draws, the average is an upper bound on $W_1$, because foresight cannot reduce income.
 Its slopes can be too high or too low. More draws remove the noise, but not the foresight. The draws also need a
-dependence between days. An ensemble of whole paths has one, while percentiles need @eq:update.
+dependence between days. An ensemble of whole paths has one. Percentiles need @eq:scorechain or the order of archived ranks.
 
 *A mean forecast* replaces every later day by its mean price and inflow. It serves here only as a baseline.
 It ignores the option to wait for a better price, and its slopes at a nearly full reservoir are typically too high, because the
@@ -2810,23 +2822,25 @@ $ (partial W_d) / (partial V) (V, omega) =
   sum_(omega') bb(P)_d (omega' | omega) (partial J_(d+1)) / (partial V) (V, omega'). $ <eq:expectedslope>
 
 The value of a cubic metre tonight is the expected value of a cubic metre tomorrow. A mean forecast takes the value at
-the mean instead. The two agree if the slope changes linearly with the uncertain quantity. The limits of a reservoir make it
-nonlinear, and prices and floods act in opposite directions.
+the mean instead. The two agree if, on every later day, the slope is linear in the volume and the uncertain quantities together, as for
+quadratic income without active limits. The limits of a reservoir make it
+nonlinear, and prices and floods can act in opposite directions.
 
 - *Prices.* Take a small volume that can be stored and sold on any later day without displacing other water. If the price is seen before
   the sale, it earns $sup_tau bb(E) thin pi_tau$ over all rules $tau$ that choose the day from what is known by then.
   A mean forecast sees only the best fixed day. Since a fixed day is one such rule,
   $ sup_tau bb(E) thin pi_tau >= max_d bb(E) thin pi_d. $
-  The mean forecast therefore undervalues the option to wait, and sells too early.
+  For such a volume the mean forecast undervalues the option to wait, and sells too early. If the volume displaces other water
+  the sign can change.
 - *Floods.* Water in a full reservoir is worth nothing if it spills. The mean flood hides
-  this, so the mean forecast overvalues water in a nearly full reservoir. Arsenault and Côté @arsenault2019 find
+  this if it does not spill itself, and then the mean forecast overvalues water in a nearly full reservoir. Arsenault and Côté @arsenault2019 find
   the same in simulated operation of reservoirs in Québec, where three deterministic methods kept levels too high.
-  Raising the forecast inflow by about 5% gave the most energy.
+  Without minimum load constraints, raising the forecast inflow by about 5% gave the most energy.
 
 One correction of the mean forecast can thus not repair both errors in general.
 
 Forecasts become less certain with lead time. This alone does not make the first day depend on
-the uncertainty. If the reservoir will be full, or empty, on some day $k$ whatever is done and whatever happens before,
+the uncertainty. If every reservoir in $V$ will be full, or empty, on some day $k$ whatever is done and whatever happens before,
 then all that follows adds the same constant to every first day. What counts is how much
 becomes known during the time over which the reservoir can still shift water. Uncertainty beyond that time does
 not matter, and information that arrives before the water must be used is an opportunity.
@@ -2851,12 +2865,12 @@ grows more slowly to the right.
 ) <tab:firstday>
 
 The gain is large where the forecast loses its value before the reservoir is empty, and small where prices change
-slowly in comparison. With constant prices and random floods the gain is zero in this
+slowly in comparison. With floods seen only on the day, this order no longer holds for the smallest reservoir. With constant prices and random floods the gain is zero in this
 model, because releasing at once is then optimal in any case. Uncertainty needs a reason to wait before it can matter.
 
 Full models agree on the direction, but the size varies widely. Löhndorf et al.~@lohndorf2013 simulate storage plants over a year and gain 0.7% over
 a renewed deterministic plan with small turbines and pumps, which is within the simulation error, and 8.5% with large ones. Séguin et al.~@seguin2017 plan with uncertain inflow only,
-and gain 0.03 to 0.16% of energy in four of six monthly tests. In one of the others the median forecast was better.
+and gain 0.03 to 0.16% of energy in four of six monthly tests. In one of the others the median forecast, with which they compare, was better.
 A single realization can favour either method. The theory concerns the average, for
 true probabilities. Wrong probabilities or poor cuts can use up the gain, as @eq:policyloss indicates.
 
