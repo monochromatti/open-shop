@@ -15,6 +15,7 @@ impl PreparedProblem<'_> {
     /// The source controls must reconstruct a feasible schedule. A period that
     /// began before the restart keeps its limits and prices, and the executed
     /// part counts through the histories. Periods that have ended are dropped.
+    /// A storage outside its limits by the accepted error starts at the limit.
     /// The new objective measures changes in water value from the restart state.
     /// At the end of the horizon nothing remains to be planned: the grid has a
     /// single time, and another horizon can follow.
@@ -76,22 +77,10 @@ impl PreparedProblem<'_> {
         for (r, reservoir) in next.system.reservoirs.iter_mut().enumerate() {
             let storage = physical.storage[r][problem.layout.node(r).vertices[edge]];
             let bounds = problem.data.operating.reservoirs[r].storage[edge];
-            let bounded = storage.clamp(bounds.min, bounds.max);
-            // Restart validation uses closed bounds. Normalize arithmetic
-            // roundoff at an executed boundary without accepting an excursion.
-            let scale = storage
-                .abs()
-                .max(bounds.min.abs())
-                .max(bounds.max.abs())
-                .max(1.);
-            let roundoff = 64. * f64::EPSILON * scale;
-            if (storage - bounded).abs() > roundoff {
-                return Err(Error::Input(format!(
-                    "{}: executed storage lies outside its bounds at restart",
-                    reservoir.name,
-                )));
-            }
-            reservoir.initial_storage = bounded;
+            // The replay above accepts storage outside its limits by `PHYSICAL`
+            // of its range. The next case has to start within them, at the cost
+            // of that much water.
+            reservoir.initial_storage = storage.clamp(bounds.min, bounds.max);
             let crossed = next
                 .limits
                 .iter()
