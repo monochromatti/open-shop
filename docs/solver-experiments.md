@@ -58,8 +58,12 @@ The synthetic cases are from an earlier version:
 | `small-forebay`, 7 days | 15 | 435,542 | 4.24% | 0.5 |
 | `small-forebay-distributed`, 7 days | 15 | 447,428 | 6.67% | 4.1 |
 
-The gap is measured on the time steps of the case. Six of the twelve schedules
-miss a limit on those steps, so their gap includes the time-step error. In these
+The gap is measured on the time steps of the case. A schedule that misses a limit
+there gets no gap, as others that need finer steps can earn more than the bound.
+With a pond of 2,000 m³ and an open tunnel, a gap of 0.1% was reported for 153
+where 198 is possible. Of the 15 synthetic and Tokke–Vinje weeks this concerns
+one: on 1 September 2024 Vinje gives 121 W too much on the steps of the case. The
+tables here are older, and six of their twelve schedules missed a limit. In these
 runs the time limit was overrun by up to 24 seconds, before linear and quadratic
 programs received the deadline and stopped between Newton steps. Income varies
 by up to 1.7% between repeated runs, because threads finish in a different order

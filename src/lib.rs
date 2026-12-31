@@ -42,7 +42,7 @@ pub use operation::history::{History, UnitHistory};
 pub use operation::limit_equations::LimitOutcome;
 pub use operation::limits::{Limit, LimitValue, Measure, Quantity, When, Window};
 pub use operation::series::Series;
-pub use optimization::bound::{BoundScope, ObjectiveBound};
+pub use optimization::bound::{BoundScope, Gap, ObjectiveBound};
 pub use optimization::nlp::SolverStatus;
 pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};
 pub use river::history::{MinimumArrival, RiverReleaseHistory};

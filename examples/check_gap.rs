@@ -50,14 +50,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             solution.schedule.objective
         );
     })?;
+    let (value, upper) = (bound.feasible_value, bound.upper_bound);
+    let Some(found) = bound.gap else {
+        println!("objective={value:.2} on_case_steps=none upper={upper:.2} gap=none {timing}");
+        return Err("no gap: the schedule needs finer time steps than the case".into());
+    };
     println!(
-        "objective={:.2} on_case_steps={:.2} upper={:.2} gap={:.3}% {timing}",
-        bound.feasible_value,
-        bound.value_on_case_steps.unwrap_or(f64::NAN),
-        bound.upper_bound,
-        100. * bound.relative_gap
+        "objective={value:.2} on_case_steps={:.2} upper={upper:.2} gap={:.3}% {timing}",
+        found.value_on_case_steps,
+        100. * found.relative
     );
-    if !bound.relative_gap.is_finite() || bound.relative_gap > gap {
+    if !found.relative.is_finite() || found.relative > gap {
         return Err("verified schedule outside requested gap".into());
     }
     Ok(())

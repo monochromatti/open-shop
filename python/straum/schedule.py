@@ -70,8 +70,9 @@ class Bound:
     """No schedule on the same time steps earns more than `upper`."""
 
     upper: float
-    gap: float
-    """Distance from the schedule to the bound, relative to the objective."""
+    gap: float | None
+    """Distance from the schedule to the bound, relative to the objective. None if the
+    schedule needs finer time steps than the case, which the bound does not concern."""
 
 
 @dataclass(frozen=True)
@@ -130,9 +131,13 @@ class _Components(TypedDict):
     limit_cost: float
 
 
+class _Gap(TypedDict):
+    relative: float
+
+
 class _Bound(TypedDict):
     upper_bound: float
-    relative_gap: float
+    gap: _Gap | None
 
 
 class _Reserve(TypedDict):
@@ -233,7 +238,10 @@ class Schedule[T: Time = datetime]:
     def bound(self) -> Bound | None:
         """A bound on what any schedule can earn, when a finite bound was found in time."""
         bound = self._summary["bound"]
-        return Bound(bound["upper_bound"], bound["relative_gap"]) if bound else None
+        if bound is None:
+            return None
+        gap = bound["gap"]
+        return Bound(bound["upper_bound"], gap["relative"] if gap else None)
 
     @property
     def _bound_failure(self) -> str | None:

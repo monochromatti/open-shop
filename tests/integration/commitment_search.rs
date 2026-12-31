@@ -39,7 +39,7 @@ fn full_grid_recovers_one_profitable_hour_with_limited_water() {
         .unwrap()
         .reached(1e-5);
     assert_eq!(result.bound.scope, BoundScope::Case);
-    assert!(result.bound.relative_gap <= 1e-5);
+    assert!(result.bound.gap.unwrap().relative <= 1e-5);
     let optimum = 100. * 0.00981 * 100. * 0.9 * 19_000. / 3600.;
     assert!((result.schedule.objective - optimum).abs() < 1e-4);
     assert_eq!(
@@ -73,7 +73,15 @@ fn a_schedule_outside_the_requested_gap_is_returned_with_its_bound() {
         ));
     }
     let solution = problem.solve(&with_gap(0.)).unwrap();
-    assert!(solution.bound.expect("a finite bound").relative_gap > 0.);
+    assert!(
+        solution
+            .bound
+            .expect("a finite bound")
+            .gap
+            .unwrap()
+            .relative
+            > 0.
+    );
     replay_finer(&problem, &solution.schedule);
     problem.solve(&with_gap(1e-5)).unwrap().reached(1e-5);
     let no_time = SolveOptions {
@@ -149,7 +157,7 @@ fn bounded_reports_enclose_the_optimum_of_a_water_limited_unit() {
             bound.feasible_value <= optimum + 1e-6 && optimum <= bound.upper_bound + 1e-6,
             "{optimum} {bound:?}"
         );
-        assert!(bound.relative_gap <= 1e-5);
+        assert!(bound.gap.unwrap().relative <= 1e-5);
         assert!(report.log.first_verified().unwrap() <= report.log.elapsed);
     }
 }

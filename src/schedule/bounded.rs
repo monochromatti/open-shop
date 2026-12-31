@@ -3,7 +3,8 @@
 //! The bound holds for the time steps of the case. A schedule keeps the steps
 //! that each of its hydraulic systems needs, which can be finer. Its income
 //! then differs from that of the same controls on the case's steps by the
-//! error of these. See [`ObjectiveBound::value_on_case_steps`].
+//! error of these, and if they miss a limit there, the bound does not concern the
+//! schedule. See [`crate::Gap`].
 
 use crate::{
     BoundScope, Error, ObjectiveBound, PreparedProblem, Schedule, deadline::Deadline,

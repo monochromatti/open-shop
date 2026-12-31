@@ -81,7 +81,7 @@ def test_a_simulation_is_not_verified_if_only_finer_steps_break_a_limit() -> Non
 def test_a_gap_comes_with_its_bound() -> None:
     result = base.solve(gap=0.05)
     assert result.bound is not None
-    assert result.bound.gap <= 0.05
+    assert result.bound.gap is not None and result.bound.gap <= 0.05
     assert result.bound.upper >= result.objective - 1e-6
 
 
@@ -361,7 +361,8 @@ def test_a_gap_that_is_not_reached_is_reported() -> None:
         market.case.solve(gap=1e-9, time_limit="3s")
     schedule = caught.value.schedule
     assert schedule.verified and schedule.log
-    assert schedule.bound is not None and 1e-9 < schedule.bound.gap < 1
+    assert schedule.bound is not None and schedule.bound.gap is not None
+    assert 1e-9 < schedule.bound.gap < 1
     assert schedule.bound.upper > 1000
 
 
