@@ -321,6 +321,7 @@ fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     let gap = 1e-6;
     let result = problem.solve(&with_gap(gap)).unwrap().reached(gap);
     assert!((result.schedule.objective - exact).abs() < 1e-4);
+    // The search stops once the bound meets the gap.
     assert!((result.bound.upper_bound - exact).abs() < gap * exact);
 }
 
@@ -520,7 +521,6 @@ fn no_commitment_exceeds_the_reported_bound() {
     let (best, solved) = best_of_all_plans(&case, &options);
     assert!(solved > 32, "only {solved} plans can run");
     for gap in [1e-2, 1e-4] {
-        // The power envelopes of a complete plan can leave some gap.
         let result = Problem::new(&case)
             .unwrap()
             .solve(&SolveOptions {
@@ -531,8 +531,10 @@ fn no_commitment_exceeds_the_reported_bound() {
         let bound = result.bound.expect("a finite bound");
         let (value, bound) = (bound.feasible_value, bound.upper_bound);
         assert!(bound >= best - 1e-5 * best, "{bound} below {best}");
-        let allowed = gap.max(5e-3) + 1e-6;
-        assert!(bound <= best * (1. + allowed), "{bound} far above {best}");
+        assert!(
+            bound <= best * (1. + gap + 1e-6),
+            "{bound} far above {best}"
+        );
         assert!(value >= best - gap * best, "{value} against {best}");
     }
 }
@@ -1081,43 +1083,6 @@ fn a_pond_too_small_for_a_pause_keeps_the_unit_above_it_running() {
     let on = &schedule.commitment[0];
     assert!(on[..46].iter().all(|&on| on));
     assert!(on.is_sorted_by(|before, after| before >= after));
-}
-
-/// Over several days the bound comes from searches of single days, which a
-/// price of the stored water joins. The second day pays more, and its hours
-/// suffice to use the whole lake, so all water should wait for it.
-#[test]
-fn single_days_bound_the_income_of_two() {
-    let mut case = penstock_case();
-    case.grid = vec![0., 12., 24., 36., 48.];
-    case.prices = Series::on_grid(&case.grid, vec![80., 80., 100., 100.]);
-    case.system.tunnels.clear();
-    case.system.plants[0].source = "Lake".into();
-    let lake = &mut case.system.reservoirs[0];
-    lake.storage = Bounds::new(0., 432_000.);
-    lake.initial_storage = lake.storage.max;
-    lake.level = sloping(64., 36. / 432_000.);
-    let problem = Problem::new(&case).unwrap();
-    let income = |flow: Vec<f64>| {
-        let controls = Controls {
-            commitment: vec![vec![true; 4]],
-            unit_flow: vec![flow],
-            ..Default::default()
-        };
-        problem.reconstruct(&controls).unwrap()
-    };
-    // The mean head over the whole lake is 82 m.
-    let exact = 100. * 0.00981 * 0.9 * (432_000. / 3600.) * 82.;
-    let best = income(vec![0., 0., 5., 5.]);
-    assert!((best.objective - exact).abs() < 1e-5 * exact);
-    // Compared with a worse schedule, a bound that is too low would show.
-    let worse = income(vec![2.5; 4]);
-    assert!(worse.objective < 0.95 * exact);
-    let bound = problem
-        .objective_bound(&worse, BoundScope::Case, 5.)
-        .unwrap();
-    assert!(bound.upper_bound >= exact * (1. - 1e-6), "{bound:?}");
-    assert!(bound.upper_bound <= exact * (1. + 1e-3), "{bound:?}");
 }
 
 /// A river below the plant needs 3 m³/s, which a running unit releases and a

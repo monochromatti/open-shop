@@ -11,22 +11,19 @@
 //!                 stop if (U − v) / max(1, |v|) meets the target
 //!                 the prices also limit the volumes that a better schedule
 //!                 can reach, and the relaxation is built again on these
-//!                 (dual.rs); a bound of a known schedule repeats this while
-//!                 the closer rows leave less room for a better one
 //! 3. plan search  the relaxation with energy conserved through the pressure
 //!                 network (energy.rs), gate positions (gates.rs) and planes
 //!                 around the discharge of passages (passages.rs); branch
-//!                 on decisions and reservoir volumes, and value each complete
-//!                 plan by nonlinear dispatch                     (search.rs);
+//!                 on decisions, volumes, flows and heads         (search.rs),
+//!                 with closer rows on each part of the tree      (local.rs),
+//!                 and value each complete plan by nonlinear dispatch;
 //!                 completion.rs finds and improves plans near the relaxation,
 //!                 with the tunnel laws near a simulation        (linearized.rs)
 //!                 and what contradictions teach                 (decisions.rs),
 //!                 in the order of their value                   (dispatcher.rs)
-//! 4. bound only   without dispatch, search each day of a longer horizon on
-//!                 its own, joined to the others by row prices    (windows.rs);
-//!                 then add pressure envelopes and the coupled hydraulics
-//!                 (hydraulics.rs) and let SCIP branch spatially on the
-//!                 resulting MINLP
+//! 4. bound only   without dispatch, add pressure envelopes and the coupled
+//!                 hydraulics (hydraulics.rs) and let SCIP branch spatially
+//!                 on the resulting MINLP
 //! ```
 //!
 //! `U` is the smallest bound found. Every row is valid for all feasible
@@ -50,10 +47,10 @@ mod passages;
 mod program;
 mod ranges;
 mod relaxation;
+mod scip;
 mod search;
 mod spill;
 mod surface;
-mod windows;
 
 pub(crate) use master::Candidate;
 

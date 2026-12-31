@@ -10,15 +10,14 @@
 //!   storage     E ≤ chord of Ψ over the volumes of one part of the tree
 //! ```
 
-use super::local::{Drop, HeadTerms, Product};
+use super::local::{Friction, Product};
 use super::passages::PassageStep;
 use super::surface::{Plane, PowerSurface, Reach};
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL};
 use crate::{Bounds, StorageCurve, optimization::nlp::quadratic};
-use oximo::expr::VarId;
+use oximo::prelude::*;
 use piqp::{CscMatrix, Problem};
-use std::sync::Arc;
 
 /// Energy flux in m³/s · m, about 0.05 MW, below which a tunnel's loss
 /// waits for separation.
@@ -35,9 +34,15 @@ impl Cut {
     pub fn excess(&self, x: impl Fn(VarId) -> f64) -> f64 {
         self.terms.iter().map(|&(v, a)| a * x(v)).sum::<f64>() - self.upper
     }
+
+    /// The sum on the left, or `None` without terms.
+    pub fn sum<'m>(&self, model: &'m Model) -> Option<Expr<'m>> {
+        let terms = self.terms.iter();
+        let terms = terms.map(|&(v, a)| model.variable_handle(v) * a);
+        terms.reduce(|a, b| a + b).map(Into::into)
+    }
 }
 
-#[derive(Clone)]
 pub(super) struct UnitStep {
     pub power: VarId,
     pub flow: VarId,
@@ -45,14 +50,8 @@ pub(super) struct UnitStep {
     pub energy: VarId,
     pub reach: Reach,
     pub limit: f64,
-    /// Head at the intake, and at the lake that supplies it.
-    pub source: Arc<HeadTerms>,
-    pub root: Arc<HeadTerms>,
-    /// Most by which the level behind the machines exceeds its least.
-    pub below: f64,
 }
 
-#[derive(Clone)]
 pub(super) struct UnitRows {
     pub surface: PowerSurface,
     pub power_scale: f64,
@@ -64,13 +63,12 @@ pub(super) struct UnitRows {
 /// Friction `loss · w² ≥ R|q|³` of the discharge through one gate position.
 /// `w` is one while the position is chosen, or, without a choice, while a
 /// machine behind the tunnel runs.
-#[derive(Clone)]
 pub(super) struct TunnelStep {
     /// Hydraulic step.
     pub t: usize,
     pub flow: VarId,
     pub loss: VarId,
-    /// `w`, or one if water can always flow.
+    /// `w`, or `None` if water can always flow.
     pub running: Option<VarId>,
     pub resistance: f64,
     pub range: Bounds,
@@ -79,7 +77,6 @@ pub(super) struct TunnelStep {
 /// The law `E = Ψ(V)` of stored energy at one hydraulic vertex. The linear
 /// rows hold `E` below the chord of the convex `Ψ` over a range of volumes,
 /// which is exact only at the ends of that range.
-#[derive(Clone)]
 pub(super) struct Store {
     pub volume: VarId,
     pub energy: VarId,
@@ -88,10 +85,8 @@ pub(super) struct Store {
     pub start: f64,
     pub datum: f64,
     pub unit: f64,
-    /// Highest price of one unit of the energy column.
-    pub price: f64,
-    /// Gain from one unit of the energy column that is stored without being
-    /// there: taken from the step before and used in the step after.
+    /// Most income, in currency, from one unit of the energy column that is
+    /// stored without being there.
     pub gain: f64,
 }
 
@@ -115,7 +110,6 @@ impl Store {
 }
 
 /// Columns needed to separate the nonlinear laws.
-#[derive(Clone)]
 pub(super) struct EnergyRows {
     pub units: Vec<Option<UnitRows>>,
     /// Units of one plant, which share its head.
@@ -126,91 +120,15 @@ pub(super) struct EnergyRows {
     pub hours: Vec<f64>,
     /// Highest price, currency per MWh.
     pub price: f64,
+    /// Price that ranks the laws of each step, currency per MWh.
+    pub prices: Vec<f64>,
     pub flow_scale: f64,
     pub energy_scale: f64,
     pub products: Vec<Product>,
-    pub drops: Vec<Drop>,
-    /// Price in each step, currency per MWh.
-    pub prices: Vec<f64>,
-}
-
-/// Numbers that products and stores had before others were left out.
-pub(super) struct Numbers {
-    products: Vec<usize>,
-    stores: Vec<usize>,
-}
-
-impl Numbers {
-    /// The name of a plane of a law with the law's new number. `None` if the
-    /// row belongs to no law that is left.
-    pub fn rename(&self, name: &str) -> Option<String> {
-        let (kind, list) = match name.as_bytes().first()? {
-            b'p' => ('p', &self.products),
-            b's' => ('s', &self.stores),
-            _ => return None,
-        };
-        let old: usize = name[1..].split('_').next()?.parse().ok()?;
-        let new = list.binary_search(&old).ok()?;
-        Some(format!("{kind}{new}"))
-    }
-}
-
-/// Keep some elements of a list, and return the places they had.
-fn select<T>(list: &mut Vec<T>, keep: impl Fn(&T) -> bool) -> Vec<usize> {
-    let places = (0..list.len()).filter(|&i| keep(&list[i])).collect();
-    list.retain(keep);
-    places
+    pub frictions: Vec<Friction>,
 }
 
 impl EnergyRows {
-    /// The laws of some steps and of the volumes that are `present`.
-    pub(super) fn part(
-        &self,
-        steps: &std::ops::Range<usize>,
-        present: impl Fn(VarId) -> bool,
-    ) -> (Self, Numbers) {
-        let mut part = self.clone();
-        for unit in part.units.iter_mut().flatten() {
-            for (t, step) in unit.steps.iter_mut().enumerate() {
-                step.take_if(|_| !steps.contains(&t));
-            }
-        }
-        part.tunnels.retain(|s| steps.contains(&s.t));
-        part.passages.retain(|s| steps.contains(&s.t));
-        part.drops.retain(|d| steps.contains(&d.t));
-        let numbers = Numbers {
-            products: select(&mut part.products, |p| steps.contains(&p.t)),
-            stores: select(&mut part.stores, |s| present(s.volume)),
-        };
-        (part, numbers)
-    }
-
-    /// Price that ranks the laws of step `t`. Water without a price there still
-    /// has one elsewhere.
-    pub(super) fn price_at(&self, t: usize) -> f64 {
-        self.prices[t].max(0.02 * self.price)
-    }
-
-    /// The columns whose ranges set how close the planes are.
-    pub(super) fn ranged(&self) -> Vec<VarId> {
-        let products = self.products.iter().flat_map(|p| {
-            let head = p.head.above.terms.iter().chain(&p.head.below.terms);
-            p.flow.terms.iter().chain(head).map(|t| t.0)
-        });
-        let units = self
-            .units
-            .iter()
-            .flatten()
-            .flat_map(|u| u.steps.iter().flatten());
-        let mut all: Vec<VarId> = products
-            .chain(self.stores.iter().map(|s| s.volume))
-            .chain(units.map(|s| s.flow))
-            .collect();
-        all.sort_unstable_by_key(|v| v.index());
-        all.dedup();
-        all
-    }
-
     /// Tangents and unit planes violated by a point of the master.
     ///
     /// The laws may together overstate income by `budget`. With equal parts,
@@ -246,16 +164,7 @@ impl EnergyRows {
         for unit in self.units.iter().flatten() {
             for (t, step) in unit.steps.iter().enumerate() {
                 if let Some(step) = step {
-                    let reach = step.above(unit.outlet[t]);
-                    rows.extend(self.violated_plane(
-                        unit,
-                        &unit.surface,
-                        &reach,
-                        step,
-                        unit.outlet[t],
-                        &x,
-                        excess(t),
-                    ));
+                    rows.extend(self.violated_plane(unit, step, unit.outlet[t], &x, excess(t)));
                 }
             }
         }
@@ -345,12 +254,9 @@ impl EnergyRows {
     /// The plane through the concave envelope of power near the solution's
     /// own flow and head. Its slopes come from samples of the surface and
     /// may be inexact; its constant is a bound over the whole surface.
-    #[allow(clippy::too_many_arguments)]
     fn violated_plane(
         &self,
         unit: &UnitRows,
-        surface: &PowerSurface,
-        reach: &Reach,
         step: &UnitStep,
         outlet: f64,
         x: impl Fn(VarId) -> f64,
@@ -365,10 +271,11 @@ impl EnergyRows {
         let power = x(step.power) * unit.power_scale;
         let flow = x(step.flow) * self.flow_scale;
         let energy = x(step.energy) * self.energy_scale - outlet * flow;
+        let reach = step.above(outlet);
         let (q_min, q_max) = (reach.flow.min, reach.flow.max);
         let q = (flow / on).clamp(q_min, q_max);
         let z = (energy / flow.max(LINEAR)).clamp(reach.head.min, reach.top(q).max(reach.head.min));
-        if power <= on * surface.power(q, z, step.limit) + tolerance {
+        if power <= on * unit.surface.power(q, z, step.limit) + tolerance {
             return None;
         }
         // For a fixed α, maximize over head and take the upper envelope in
@@ -381,7 +288,7 @@ impl EnergyRows {
                 (0..=HEADS)
                     .map(|k| {
                         let z = reach.head.min + (top - reach.head.min) * k as f64 / HEADS as f64;
-                        (z, surface.power(q, z, step.limit))
+                        (z, unit.surface.power(q, z, step.limit))
                     })
                     .collect()
             })
@@ -423,9 +330,9 @@ impl EnergyRows {
         }
         let (alpha, slope) = match best {
             Some((_, alpha, slope)) => (alpha, slope),
-            None => surface.slopes(q, z, step.limit),
+            None => unit.surface.slopes(q, z, step.limit),
         };
-        let plane = surface.plane(reach, step.limit, alpha, slope)?;
+        let plane = unit.surface.plane(&reach, step.limit, alpha, slope)?;
         (power > plane.energy * energy + plane.flow * flow + plane.on * on + tolerance)
             .then(|| self.plane_row(unit, step, outlet, plane))
     }
@@ -564,61 +471,6 @@ impl EnergyRows {
         })
     }
 
-    /// Power of a unit beyond its law at a point, MW.
-    pub(super) fn unit_excess(&self, unit: &UnitRows, t: usize, x: impl Fn(VarId) -> f64) -> f64 {
-        let Some(step) = &unit.steps[t] else {
-            return 0.;
-        };
-        let on = x(step.on);
-        if on < PHYSICAL {
-            return 0.;
-        }
-        let outlet = unit.outlet[t];
-        let flow = x(step.flow) * self.flow_scale;
-        let energy = x(step.energy) * self.energy_scale - outlet * flow;
-        let reach = step.above(outlet);
-        let q = (flow / on).clamp(reach.flow.min, reach.flow.max);
-        let z = (energy / flow.max(LINEAR)).max(0.);
-        x(step.power) * unit.power_scale - on * unit.surface.power(q, z, step.limit)
-    }
-
-    /// The plane of `violated_plane` over the flows and heads of a node.
-    pub(super) fn unit_plane(
-        &self,
-        unit: &UnitRows,
-        t: usize,
-        x: impl Fn(VarId) -> f64,
-        column: &impl Fn(VarId) -> Option<Bounds>,
-        tolerance: f64,
-    ) -> Option<Cut> {
-        let step = unit.steps[t].as_ref()?;
-        let outlet = unit.outlet[t];
-        let flow = column(step.flow)?;
-        let min = step.reach.flow.min.max(flow.min * self.flow_scale);
-        let flow = Bounds::new(
-            min,
-            step.reach.flow.max.min(flow.max * self.flow_scale).max(min),
-        );
-        let (source, root) = (step.source.local(column)?, step.root.local(column)?);
-        let low = (source.min - step.below).max(step.reach.head.min);
-        let reach = Reach {
-            flow,
-            head: Bounds::new(low, root.max.min(step.reach.head.max).max(low)),
-            resistance: step.reach.resistance,
-            others: 0.,
-            cap: source.max.min(step.reach.cap).max(low),
-        };
-        let reach = UnitStep::shifted(reach, outlet);
-        let surface = &unit.surface;
-        let net = Bounds::new(
-            (reach.head.min - surface.drop(flow.max)).max(0.),
-            (reach.top(flow.min) - surface.drop(flow.min)).max(1e-6),
-        );
-        let net = Bounds::new(net.min.min(net.max), net.max);
-        let part = surface.part(flow, net);
-        self.violated_plane(unit, &part, &reach, step, outlet, x, tolerance)
-    }
-
     fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Cut {
         // R|Q|³ ≥ 3 R q|q| Q − 2 R |q|³, with equality at Q = q. Without
         // flow at `w = 0`, the constant can be scaled by `w`.
@@ -642,14 +494,9 @@ impl EnergyRows {
 impl UnitStep {
     /// The reachable heads measured above the outlet.
     fn above(&self, outlet: f64) -> Reach {
-        Self::shifted(self.reach, outlet)
-    }
-
-    fn shifted(reach: Reach, outlet: f64) -> Reach {
         Reach {
-            head: Bounds::new(reach.head.min - outlet, reach.head.max - outlet),
-            cap: reach.cap - outlet,
-            ..reach
+            head: Bounds::new(self.reach.head.min - outlet, self.reach.head.max - outlet),
+            ..self.reach
         }
     }
 }

@@ -8,7 +8,8 @@
 //!   reservoir   Ψ(V) = ∫ (level(v) − D) dv   gives   dΨ/dt = h (inflow − outflow), so
 //!               Σ leaving energy ≤ (Ψ(V[t]) − Ψ(V[t+1])) / T + arriving energy
 //!   tunnel      delivered = entering − loss,   loss ≥ R |Q|³,
-//!               Q = 0 unless a machine behind it runs, and then |Q| ≥ least flow
+//!               Q = 0 unless a machine behind it runs, and then Q ≥ least flow
+//!               if all of them move water in its direction
 //!   passage     the same with its least loss, and planes around its
 //!               discharge between two levels                  (passages.rs)
 //!   junction    Σ drawn by units and leaving tunnels ≤ Σ delivered
@@ -29,13 +30,14 @@
 //! of the master violates the physical law (cuts.rs).
 
 use super::{
-    curves::upper_envelope,
     cuts::{EnergyRows, Store, TunnelStep, UnitRows, UnitStep},
     gates::{Branch, Gates, Position},
     hydraulics::Network,
-    local::{Affine, Drop, HeadTerms, Level, Product, Side},
+    local::{
+        Friction, HeadLines, HeadTerms, LakeLevel, Law, Level, LevelLines, Product, Side,
+        friction_residual,
+    },
     passages::{End, PassageStep},
-    relaxation::{storage_residual_bounds, tunnel_residual_bounds},
     surface::{PowerSurface, Reach},
 };
 use crate::hydraulics::physics::WATER_WEIGHT;
@@ -43,8 +45,11 @@ use crate::model::PreparedTunnel;
 use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL};
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve, UnitMode,
-    numerics::LinearForm,
-    optimization::{master::Master, nlp::linear_expression},
+    numerics::{LinearForm, VariableForm},
+    optimization::{
+        master::Master,
+        nlp::{linear_expression, linear_form},
+    },
 };
 use oximo::{
     expr::{LinearTerms, extract_linear},
@@ -53,14 +58,18 @@ use oximo::{
 use std::{cell::RefCell, sync::Arc};
 
 /// A head above the datum: linear upper and lower estimates and its range.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Head<'m> {
     above: Expr<'m>,
     below: Expr<'m>,
     range: Bounds,
-    /// Index of a curved level law and what is added to it.
-    level: Option<(usize, f64)>,
+    /// The level that the head is, if it is not a straight line in the volume.
+    level: Option<LakeLevel>,
 }
+
+/// Share of the highest price that ranks laws where the price is lower. Water
+/// without a price in one step still has one in others.
+const LEAST_PRICE: f64 = 0.02;
 
 fn highest_price(problem: &PreparedProblem<'_>) -> f64 {
     problem
@@ -89,8 +98,8 @@ pub(super) fn column<'m>(model: &'m Model, range: Bounds) -> Result<Expr<'m>, Er
 fn head_law<'m>(
     model: &'m Model,
     branch: &Branch<'m>,
-    source: Head<'m>,
-    target: Head<'m>,
+    source: &Head<'m>,
+    target: &Head<'m>,
     zero: Expr<'m>,
     scale: f64,
 ) {
@@ -104,9 +113,8 @@ fn head_law<'m>(
     let largest = branch.range.min.abs().max(branch.range.max.abs());
     for fraction in [0., 0.5, 1.] {
         let slope = 2. * branch.resistance_max * largest * fraction;
-        let low = tunnel_residual_bounds(branch.range, branch.resistance, slope);
-        let high = tunnel_residual_bounds(branch.range, branch.resistance_max, slope);
-        let residual = Bounds::new(low.min.min(high.min), low.max.max(high.max));
+        let resistance = Bounds::new(branch.resistance, branch.resistance_max);
+        let residual = friction_residual(branch.range, resistance, slope);
         let line = branch.flow * (branch.flow_scale * slope);
         let bound = |law: f64, free: f64| chosen * (law - free) + free;
         let (most, least) = (source.above - target.below, source.below - target.above);
@@ -119,88 +127,6 @@ fn head_law<'m>(
             (least - line) / scale <= bound(residual.max, drop.max) / scale + EQUATION
         );
     }
-}
-
-/// Corner planes above `y ≤ q h`.
-fn product_ceiling<'m>(
-    model: &'m Model,
-    y: impl Into<Expr<'m>>,
-    q: Expr<'m>,
-    flow: Bounds,
-    h: Head<'m>,
-    s: f64,
-    law: usize,
-) {
-    let y = y.into();
-    for (k, (corner, limit)) in [(h.range.min, flow.max), (h.range.max, flow.min)]
-        .into_iter()
-        .enumerate()
-    {
-        let head = if limit >= 0. { h.above } else { h.below };
-        constraint!(
-            model,
-            name = format!("p{law}_{k}"),
-            y / s <= (q * corner + (head - corner) * limit) / s
-        );
-    }
-}
-
-/// Corner planes below `y ≥ q h`.
-fn product_floor<'m>(
-    model: &'m Model,
-    y: impl Into<Expr<'m>>,
-    q: Expr<'m>,
-    flow: Bounds,
-    h: Head<'m>,
-    s: f64,
-    law: usize,
-) {
-    let y = y.into();
-    for (k, (corner, limit)) in [(h.range.min, flow.min), (h.range.max, flow.max)]
-        .into_iter()
-        .enumerate()
-    {
-        let head = if limit >= 0. { h.below } else { h.above };
-        constraint!(
-            model,
-            name = format!("p{law}_{k}"),
-            y / s >= (q * corner + (head - corner) * limit) / s
-        );
-    }
-}
-
-/// Lines `(volume, level, slope)` above the level curve on a volume range:
-/// the upper hull of a table, tangents to a concave parabola, else the chord.
-pub(super) fn level_lines(curve: &StorageCurve, range: Bounds) -> Vec<(f64, f64, f64)> {
-    let level = |v: f64| curve.trial_level(v);
-    if range.max <= range.min {
-        return vec![(range.min, level(range.min), 0.)];
-    }
-    if let StorageCurve::Polynomial {
-        reference_volume,
-        slope,
-        curvature,
-        ..
-    } = curve
-        && *curvature < 0.
-    {
-        return [0., 0.5, 1.]
-            .map(|f| {
-                let v = range.min + f * (range.max - range.min);
-                (v, level(v), slope + 2. * curvature * (v - reference_volume))
-            })
-            .to_vec();
-    }
-    let knots = match curve {
-        StorageCurve::Table(table) => table.coordinates(),
-        StorageCurve::Polynomial { .. } => &[],
-    };
-    let inner = knots.iter().filter(|&&v| range.min < v && v < range.max);
-    let volumes = [range.min].into_iter().chain(inner.copied());
-    upper_envelope(volumes.chain([range.max]).map(|v| (v, level(v))))
-        .windows(2)
-        .map(|w| (w[0].0, w[0].1, (w[1].1 - w[0].1) / (w[1].0 - w[0].0)))
-        .collect()
 }
 
 /// Largest slope of the level curve on a volume range.
@@ -280,6 +206,16 @@ impl<'m> Network<'_, 'm> {
             })
     }
 
+    /// Volume at point `k` of the path of reservoir `r` over step `t`.
+    fn path_volume(&self, problem: &PreparedProblem<'_>, r: usize, t: usize, k: usize) -> Expr<'m> {
+        let storage = problem.case().system.reservoirs[r].storage;
+        let (f, correction) = &problem.routing.storage_shape[r][t][k];
+        let straight = self.storage[r][t] * (1. - f) + self.storage[r][t + 1] * *f;
+        straight * (storage.max - storage.min)
+            + storage.min
+            + linear_expression(correction, self.columns, self.zero)
+    }
+
     /// Add the rows of the module and return the laws to separate from.
     pub(super) fn conserve_energy(
         &self,
@@ -290,6 +226,7 @@ impl<'m> Network<'_, 'm> {
         domains: &[Vec<Bounds>],
     ) -> Result<EnergyRows, Error> {
         let account = Account::new(self, problem, model, master, domains);
+        let price = highest_price(problem);
         let system = &problem.case().system;
         let topology = &problem.data.topology;
         let mesh = &problem.mesh;
@@ -344,13 +281,13 @@ impl<'m> Network<'_, 'm> {
             passages,
             stores,
             hours: mesh.dt.clone(),
-            price: highest_price(problem),
+            price,
             flow_scale: master.flow_scale,
             energy_scale: account.s,
             products: account.products.take(),
-            drops: account.drops.take(),
+            frictions: account.frictions.take(),
             prices: (mesh.interval.iter())
-                .map(|&j| problem.data.operating.prices[j].max(0.))
+                .map(|&j| problem.data.operating.prices[j].max(LEAST_PRICE * price))
                 .collect(),
         })
     }
@@ -372,10 +309,9 @@ struct Account<'a, 'm> {
     /// Units that take or give all water of each tunnel.
     behind: Vec<Option<Machines>>,
     s: f64,
-    /// Every product of a flow and a head, for closer planes in the tree.
+    /// Laws that get closer rows in the tree.
     products: RefCell<Vec<Product>>,
-    drops: RefCell<Vec<Drop>>,
-    levels: RefCell<Vec<Arc<Level>>>,
+    frictions: RefCell<Vec<Friction>>,
 }
 
 /// The account of one hydraulic step.
@@ -423,8 +359,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 .collect(),
             s: master.flow_scale * network.head_unit,
             products: RefCell::default(),
-            drops: RefCell::default(),
-            levels: RefCell::default(),
+            frictions: RefCell::default(),
         }
     }
 
@@ -470,41 +405,48 @@ impl<'a, 'm> Account<'a, 'm> {
         })
     }
 
-    fn affine(&self, x: Expr<'m>) -> Affine {
-        extract_linear(&self.model.arena(), x.id)
-            .expect("rows of the account are linear")
-            .into()
+    fn form(&self, x: Expr<'m>) -> Result<VariableForm, Error> {
+        linear_form(self.model, x)
     }
 
-    fn head_terms(&self, h: Head<'m>) -> Arc<HeadTerms> {
-        Arc::new(HeadTerms {
-            above: self.affine(h.above),
-            below: self.affine(h.below),
-            range: h.range,
-            level: h
-                .level
-                .map(|(i, offset)| (Arc::clone(&self.levels.borrow()[i]), offset)),
+    fn head_terms(&self, h: &Head<'m>) -> Result<HeadTerms, Error> {
+        Ok(HeadTerms {
+            lines: HeadLines {
+                above: self.form(h.above)?,
+                below: self.form(h.below)?,
+                range: h.range,
+            },
+            level: h.level.clone(),
         })
     }
 
-    /// Hold `y` on one side of `q h` with corner planes, and record the law for
-    /// closer planes in the tree.
-    #[allow(clippy::too_many_arguments)]
-    fn product(&self, t: usize, y: Expr<'m>, q: Expr<'m>, reach: Bounds, h: Head<'m>, side: Side) {
-        let mut products = self.products.borrow_mut();
-        let law = products.len();
-        match side {
-            Side::Below => product_ceiling(self.model, y, q, reach, h, self.s, law),
-            Side::Above => product_floor(self.model, y, q, reach, h, self.s, law),
-        }
-        products.push(Product {
+    /// Hold `y` on one side of `q h` with corner planes.
+    fn product(
+        &self,
+        t: usize,
+        y: Expr<'m>,
+        (q, range): (Expr<'m>, Bounds),
+        h: &Head<'m>,
+        side: Side,
+    ) -> Result<(), Error> {
+        let product = Product {
             t,
-            flux: self.affine(y),
-            flow: self.affine(q),
-            head: self.head_terms(h),
-            reach,
+            flux: self.form(y)?,
+            flow: self.form(q)?,
+            head: self.head_terms(h)?,
+            range,
             side,
-        });
+        };
+        let mut products = self.products.borrow_mut();
+        let law = Law::Product(products.len());
+        let corners = product.corners(range, &product.head.lines, self.s);
+        for (k, plane) in corners.iter().enumerate() {
+            if let Some(sum) = plane.sum(self.model) {
+                constraint!(self.model, name = law.row_name(k), sum <= plane.upper);
+            }
+        }
+        products.push(product);
+        Ok(())
     }
 
     /// Planes on both sides of `y = q h` for a flow that is zero at `u = 0` and at
@@ -514,8 +456,9 @@ impl<'a, 'm> Account<'a, 'm> {
     ///   (q − a u)(h_max − h) ≥ 0,   u (h_max − h) ≥ h_max − h − (1 − u) w
     ///   (q − a u)(h − h_min) ≥ 0,   u (h − h_min) ≥ h − h_min − (1 − u) w
     /// ```
-    fn product_running(&self, y: Expr<'m>, q: Expr<'m>, (u, a): (Expr<'m>, f64), h: Head<'m>) {
+    fn product_running(&self, y: Expr<'m>, q: Expr<'m>, running: Running<'m>, h: &Head<'m>) {
         let (s, w) = (self.s, h.range.max - h.range.min);
+        let Running { state: u, least: a } = running;
         if a <= 0. || a * w / s < PHYSICAL {
             return;
         }
@@ -571,10 +514,10 @@ impl<'a, 'm> Account<'a, 'm> {
         let flow = Bounds::new(0., limits.flow.max.max(0.));
         let q = self.network.flow[g][t];
         let (x, y) = (drawn * s, outlet * s);
-        let from = step.head[source];
+        let from = step.head[source].clone();
         let Some(rows) = rows else {
             model.fix(outlet, 0.)?;
-            self.product(t, x, q, flow, from, Side::Above);
+            self.product(t, x, (q, flow), &from, Side::Above)?;
             let top = flow.max * from.range.max.max(0.) / s;
             let low = (flow.max * from.range.min / s).min(0.);
             model.set_bounds(drawn, low, top)?;
@@ -603,14 +546,17 @@ impl<'a, 'm> Account<'a, 'm> {
                 y / s >= (q * rise + (step.head[target].below + (shift - rise)) * flow.max) / s
             );
             if reservoirs.contains(&target) {
-                let to = step.head[target];
+                let to = &step.head[target];
                 let head = Head {
                     above: to.above + shift,
                     below: to.below + shift,
                     range: Bounds::new((to.range.min + shift).max(0.), rise),
-                    level: to.level.map(|(i, offset)| (i, offset + shift)),
+                    level: to.level.clone().map(|level| LakeLevel {
+                        zero: level.zero - shift,
+                        ..level
+                    }),
                 };
-                self.product(t, y, q, flow, head, Side::Above);
+                self.product(t, y, (q, flow), &head, Side::Above)?;
             }
         }
         let low = from.range.min - rise;
@@ -622,11 +568,13 @@ impl<'a, 'm> Account<'a, 'm> {
         constraint!(model, x / s <= q * (from.range.max / s));
         constraint!(model, x / s >= q * (low / s));
         let (resistance, root) = supply_resistance(problem, source, j);
-        self.product(t, x + y, q, flow, from, Side::Below);
-        self.product(t, x + y, q, flow, from, Side::Above);
-        let least = problem.unit_discharge_bounds(g, j).min;
-        let on = self.master.on[[g, j]].into();
-        self.product_running(x + y, q, (on, least), from);
+        self.product(t, x + y, (q, flow), &from, Side::Below)?;
+        self.product(t, x + y, (q, flow), &from, Side::Above)?;
+        let running = Running {
+            state: self.master.on[[g, j]].into(),
+            least: problem.unit_discharge_bounds(g, j).min,
+        };
+        self.product_running(x + y, q, running, &from);
         let supply = if reservoirs.contains(&source) {
             None
         } else if reservoirs.contains(&root) {
@@ -659,12 +607,8 @@ impl<'a, 'm> Account<'a, 'm> {
                     head: Bounds::new(from.range.min - (behind.max - lowest), highest),
                     resistance,
                     others: 0.,
-                    cap: from.range.max,
                 },
                 limit: limits.power.max,
-                source: self.head_terms(from),
-                root: self.head_terms(step.head[root]),
-                below: behind.max - lowest,
             }
         }));
         Ok(())
@@ -691,7 +635,7 @@ impl<'a, 'm> Account<'a, 'm> {
             model.fix(lost, 0.)?;
             return Ok(Vec::new());
         }
-        let from = step.head[a];
+        let from = step.head[a].clone();
         let q = self.network.tunnel[e][t];
         let rated = self.master.tunnel_bounds(problem, e, t);
         let positions = &problem.data.operating.tunnels[e][step.j].positions;
@@ -718,7 +662,7 @@ impl<'a, 'm> Account<'a, 'm> {
         let reach = |h: Bounds| most * h.min.abs().max(h.max.abs()) / s;
         let span = reach(from.range);
         model.set_bounds(entering, -span, span)?;
-        self.product(t, x, q, flow, from, Side::Above);
+        self.product(t, x, (q, flow), &from, Side::Above)?;
         let Some(link) = tunnel.receiving_link() else {
             // The water leaves for a river.
             model.fix(lost, 0.)?;
@@ -726,14 +670,14 @@ impl<'a, 'm> Account<'a, 'm> {
             return Ok(Vec::new());
         };
         let b = link.ends[1];
-        let to = step.head[b];
-        self.product(t, x, q, flow, from, Side::Below);
-        self.product(t, x - loss, q, flow, to, Side::Below);
-        self.product(t, x - loss, q, flow, to, Side::Above);
+        let to = step.head[b].clone();
+        self.product(t, x, (q, flow), &from, Side::Below)?;
+        self.product(t, x - loss, (q, flow), &to, Side::Below)?;
+        self.product(t, x - loss, (q, flow), &to, Side::Above)?;
         let running = self.machines_run(e, step.j)?;
         if let Some(running) = running {
-            self.product_running(x, q, running, from);
-            self.product_running(x - loss, q, running, to);
+            self.product_running(x, q, running, &from);
+            self.product_running(x - loss, q, running, &to);
         }
         step.leaving[a] = step.leaving[a] + x;
         step.leaving[b] = step.leaving[b] - x + loss;
@@ -767,13 +711,13 @@ impl<'a, 'm> Account<'a, 'm> {
                 self.datum[a],
             ));
             if largest.is_finite() {
-                head_law(model, branch, from, to, zero, self.network.head_unit);
+                head_law(model, branch, &from, &to, zero, self.network.head_unit);
                 if branch.range.max > branch.range.min {
-                    self.drops.borrow_mut().push(Drop {
+                    self.frictions.borrow_mut().push(Friction {
                         t,
-                        flow: self.affine(branch.flow * branch.flow_scale),
-                        source: self.head_terms(from),
-                        target: self.head_terms(to),
+                        flow: self.form(branch.flow * branch.flow_scale)?,
+                        source: self.head_terms(&from)?,
+                        target: self.head_terms(&to)?,
                         resistance: Bounds::new(branch.resistance, branch.resistance_max),
                         range: branch.range,
                         chosen: branch.chosen,
@@ -794,7 +738,7 @@ impl<'a, 'm> Account<'a, 'm> {
                     loss: id(share),
                     running: match branch.chosen {
                         Some(chosen) => Some(chosen),
-                        None => running.map(|r| id(r.0)),
+                        None => running.map(|r| id(r.state)),
                     },
                     resistance: branch.resistance,
                     range: flow,
@@ -807,11 +751,9 @@ impl<'a, 'm> Account<'a, 'm> {
         Ok(laws)
     }
 
-    /// A column that is one while any machine behind tunnel `e` runs, and the
-    /// least flow of the tunnel then. `None` if the tunnel can also carry other
-    /// water. The column never exceeds the number of running plants, so it falls
-    /// to zero with them.
-    fn machines_run(&self, e: usize, j: usize) -> Result<Option<(Expr<'m>, f64)>, Error> {
+    /// The state of the machines behind tunnel `e`. `None` if the tunnel can
+    /// also carry other water.
+    fn machines_run(&self, e: usize, j: usize) -> Result<Option<Running<'m>>, Error> {
         let Some(machines) = &self.behind[e] else {
             return Ok(None);
         };
@@ -819,15 +761,15 @@ impl<'a, 'm> Account<'a, 'm> {
         let unit_plants = &self.problem.data.topology.unit_plants;
         let mut plants: Vec<usize> = units.iter().map(|&g| unit_plants[g]).collect();
         plants.dedup();
-        let running = match (&units[..], &plants[..]) {
+        let state = match (&units[..], &plants[..]) {
             (&[g], _) => self.master.on[[g, j]].into(),
             (_, &[p]) => self.master.plant_on[[p, j]].into(),
             _ => {
-                let running = column(self.model, Bounds::new(0., 1.))?;
+                let state = column(self.model, Bounds::new(0., 1.))?;
                 let plants = plants.iter().map(|&p| self.master.plant_on[[p, j]]);
                 let sum = plants.fold(self.network.zero, |sum, on| sum + on);
-                constraint!(self.model, running <= sum);
-                running
+                constraint!(self.model, state <= sum);
+                state
             }
         };
         let least = |&g: &usize| self.problem.unit_discharge_bounds(g, j).min;
@@ -836,7 +778,7 @@ impl<'a, 'm> Account<'a, 'm> {
         } else {
             0.
         };
-        Ok(Some((running, least)))
+        Ok(Some(Running { state, least }))
     }
 
     /// The open positions of a passage between the heads of this step.
@@ -932,59 +874,43 @@ impl<'a, 'm> Account<'a, 'm> {
         let (network, datum) = (self.network, self.datum[r]);
         let lake = &self.problem.case().system.reservoirs[r];
         let range = network.storage_domain[r][t];
-        let lines = level_lines(&lake.level, range);
+        let lines = LevelLines::new(&lake.level, range);
         let expression = |&(v, h, slope): &(f64, f64, f64)| (mean_volume - v) * slope + (h - datum);
-        let above = if let [line] = lines.as_slice() {
+        let above = if let [line] = lines.above.as_slice() {
             expression(line)
         } else {
-            let level = |v| (lake.level.trial_level(v) - datum) / network.head_unit;
-            let ceiling = column(self.model, Bounds::new(level(range.min), level(range.max)))?;
-            for line in &lines {
-                constraint!(self.model, ceiling <= expression(line) / network.head_unit);
+            let unit = network.head_unit;
+            let [low, high] = [lines.levels.min, lines.levels.max].map(|h| (h - datum) / unit);
+            let ceiling = column(self.model, Bounds::new(low, high))?;
+            for line in &lines.above {
+                constraint!(self.model, ceiling <= expression(line) / unit);
             }
-            ceiling * network.head_unit
+            ceiling * unit
         };
-        let (lo, hi) = (
-            lake.level.trial_level(range.min),
-            lake.level.trial_level(range.max),
-        );
-        let slope = if range.max > range.min {
-            (hi - lo) / (range.max - range.min)
-        } else {
-            0.
-        };
-        let error = storage_residual_bounds(&lake.level, range, range.min, lo, slope);
         let straight =
             matches!(&lake.level, StorageCurve::Polynomial { curvature, .. } if *curvature == 0.);
-        let level = (!straight && range.max > range.min).then(|| {
-            let path = &self.problem.routing.storage_shape[r][t];
-            let storage = lake.storage;
+        let level = if straight || range.max <= range.min {
+            None
+        } else {
             let mut corners: Vec<usize> = terms.iter().flat_map(|&(a, b, _)| [a, b]).collect();
             corners.sort_unstable();
             corners.dedup();
-            let volume = |k: usize| {
-                let (f, correction) = &path[k];
-                let straight = network.storage[r][t] * (1. - f) + network.storage[r][t + 1] * *f;
-                self.affine(
-                    straight * (storage.max - storage.min)
-                        + storage.min
-                        + linear_expression(correction, network.columns, network.zero),
-                )
-            };
-            let mut levels = self.levels.borrow_mut();
-            levels.push(Arc::new(Level {
+            let volume = |k: usize| self.form(network.path_volume(self.problem, r, t, k));
+            let law = Level {
                 curve: lake.level.clone(),
-                path: corners.into_iter().map(volume).collect(),
-                mean: self.affine(mean_volume),
+                path: corners.into_iter().map(volume).collect::<Result<_, _>>()?,
+                mean: self.form(mean_volume)?,
                 range,
-                datum,
-            }));
-            (levels.len() - 1, 0.)
-        });
+            };
+            Some(LakeLevel {
+                law: Arc::new(law),
+                zero: datum,
+            })
+        };
         Ok(Head {
             above,
-            below: (mean_volume - range.min) * slope + (lo + error.min - datum),
-            range: Bounds::new(lo - datum, hi - datum),
+            below: expression(&lines.below),
+            range: Bounds::new(lines.levels.min - datum, lines.levels.max - datum),
             level,
         })
     }
@@ -997,6 +923,12 @@ impl<'a, 'm> Account<'a, 'm> {
         let nt = problem.mesh.dt.len();
         let price = highest_price(problem);
         let mut stores = Vec::new();
+        // Energy taken from the step before a vertex and used in the step after.
+        let price_step = |t: usize| {
+            let step = |t: usize| problem.mesh.interval.get(t);
+            let at = |t| step(t).map_or(0., |&j| problem.data.operating.prices[j].max(0.));
+            (at(t) - t.checked_sub(1).map_or(0., at)).abs()
+        };
         variable!(model, energy_content[r in 0..system.reservoirs.len(), t in 0..=nt]);
         for (r, lake) in system.reservoirs.iter().enumerate() {
             let volume = lake.storage;
@@ -1030,20 +962,13 @@ impl<'a, 'm> Account<'a, 'm> {
                     datum: self.datum[r],
                     unit,
                     // One m³ falling one metre yields `WATER_WEIGHT / 3600` MWh.
-                    price: price * WATER_WEIGHT * s,
-                    gain: {
-                        let prices = &problem.data.operating.prices;
-                        let at = |t: usize| prices[problem.mesh.interval[t]].max(0.);
-                        let before = if t > 0 { at(t - 1) } else { 0. };
-                        let after = if t < nt { at(t) } else { 0. };
-                        (after - before).abs().max(0.02 * price) * WATER_WEIGHT * s
-                    },
+                    gain: price_step(t).max(LEAST_PRICE * price) * WATER_WEIGHT * s,
                 });
                 let v = self.network.storage[r][t] * (volume.max - volume.min) + volume.min;
                 let chord = (content(range.max) - content(range.min)) / (range.max - range.min);
                 constraint!(
                     model,
-                    name = format!("s{}_0", stores.len() - 1),
+                    name = Law::Store(stores.len() - 1).row_name(0),
                     e <= ((v - range.min) * chord + (content(range.min) + pad)) / unit
                 );
                 for k in 0..=6 {
@@ -1155,6 +1080,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 * seconds;
             let error = steepest(&lake.level, domain) * swing.min(domain.max - domain.min);
             let mut head = self.lake_head(r, t, &terms)?;
+            // The widened head is no longer the level of one volume.
             head.level = None;
             head.above = head.above + error;
             head.below = head.below - error;
@@ -1165,7 +1091,7 @@ impl<'a, 'm> Account<'a, 'm> {
         for (form, bounds, head, weight) in
             pieces.into_iter().flat_map(|(rate, bounds, head, weight)| {
                 [
-                    (rate, bounds, head, weight),
+                    (rate, bounds, head.clone(), weight),
                     (withdrawals.clone(), released, head, weight),
                 ]
             })
@@ -1186,7 +1112,7 @@ impl<'a, 'm> Account<'a, 'm> {
             let high = head.range.min.abs().max(head.range.max.abs());
             let span = (most + pad) * high / s;
             let arriving = column(self.model, Bounds::new(-span, span))?;
-            self.product(t, arriving * s, q, bounds, head, Side::Below);
+            self.product(t, arriving * s, (q, bounds), &head, Side::Below)?;
             total = total + arriving * (s * weight);
         }
         Ok(total)
@@ -1216,6 +1142,15 @@ impl<'a, 'm> Account<'a, 'm> {
         }
         supply
     }
+}
+
+/// Whether water flows that only machines set in motion.
+#[derive(Clone, Copy)]
+struct Running<'m> {
+    /// At most one, and zero when no machine runs.
+    state: Expr<'m>,
+    /// Least flow while any runs, m³/s. Zero if the water can go either way.
+    least: f64,
 }
 
 /// Units behind a tunnel, without which no water flows in it.

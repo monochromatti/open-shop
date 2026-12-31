@@ -71,7 +71,11 @@ pub(super) struct Completion {
     program: Program,
     laws: Option<Linearization>,
     states: Vec<Alternatives>,
-    plan: Vec<f64>,
+    /// The plan with its flows and storage.
+    pub plan: Vec<f64>,
+    /// Income of the plan's verified schedule in units of the master's
+    /// objective, or `None` without one.
+    pub income: Option<f64>,
     /// `n`, once a step has found it.
     switches: Option<f64>,
 }
@@ -114,6 +118,7 @@ impl Completion {
                     laws,
                     states,
                     plan,
+                    income: None,
                     switches: None,
                 });
             }
@@ -150,22 +155,15 @@ impl Completion {
         candidate
     }
 
-    /// The plan with its flows and storage.
-    pub fn plan(&self) -> &[f64] {
-        &self.plan
-    }
-
-    /// Switch states that should raise income, and keep them if the dispatch
-    /// `value` of the plan earns more than `income`. Both count in units of the
-    /// master's objective, and `None` stands for no schedule. Returns the
-    /// income of the plan if another step may raise it.
+    /// Switch states that should raise income, and keep them if the dispatched
+    /// `value` of the new plan is greater. Returns whether another step may
+    /// raise it. An abandoned step changes nothing.
     pub fn improve(
         &mut self,
-        income: Option<f64>,
         value: impl FnOnce(&Self, &[f64]) -> Option<f64>,
         deadline: Deadline,
         mut abandon: impl FnMut() -> bool,
-    ) -> Option<Option<f64>> {
+    ) -> bool {
         let step = Step::from(
             &self.program,
             &self.plan,
@@ -173,19 +171,19 @@ impl Completion {
             self.switches,
             deadline,
             &mut abandon,
-        )?;
+        );
+        let Some(step) = step else { return false };
         let found = value(self, &step.plan);
-        let change = match (found, income) {
+        let change = match (found, self.income) {
             (Some(new), Some(old)) => new - old,
             (Some(_), None) => f64::INFINITY,
             (None, _) => 0.,
         };
-        self.switches = Some(step.next_limit(change)?);
-        if change > self.program.accuracy() * income.unwrap_or(0.).abs() {
-            self.plan = step.plan;
-            return Some(found);
+        self.switches = step.next_limit(change);
+        if change > self.program.accuracy() * self.income.unwrap_or(0.).abs() {
+            (self.plan, self.income) = (step.plan, found);
         }
-        Some(income)
+        self.switches.is_some()
     }
 }
 
@@ -303,18 +301,19 @@ mod tests {
         income: impl Fn(&[f64]) -> f64,
         abandon: &mut impl FnMut() -> bool,
     ) -> Vec<f64> {
-        let mut now = Some(income(&plan));
         let mut completion = Completion {
             program,
             laws: None,
             states,
+            income: Some(income(&plan)),
             plan,
             switches: None,
         };
         let value = |_: &Completion, x: &[f64]| Some(income(x));
-        while let Some(next) = completion.improve(now, value, Deadline::default(), &mut *abandon) {
-            assert!(next >= now, "a worse plan was kept");
-            now = next;
+        let mut before = completion.income;
+        while completion.improve(value, Deadline::default(), &mut *abandon) {
+            assert!(completion.income >= before, "a worse plan was kept");
+            before = completion.income;
         }
         completion.plan
     }

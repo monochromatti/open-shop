@@ -141,11 +141,7 @@ the schedule and bounds the income of every schedule on the time steps of the
 case. With a verified plan and finite variable bounds, PIQP first prices the
 continuous relaxation of the linear master, and Straum recomputes an upper
 bound from those row prices, including any residual in the dual equations.
-Over two days or more, Straum then searches each day on its own and adds the
-results; prices on the stored water join the days. SCIP can tighten the bound
-within the remaining allowance. `solve` spends its time limit on finding better
-schedules, so call `objective_bound` on its result for the closest bound over a
-week.
+SCIP can tighten it within the remaining allowance.
 `BoundScope::ScheduleUnitCommitment` fixes the supplied unit states; both scopes
 enforce case prescriptions. The report gives the reconstructed value, the best
 upper bound, absolute and relative gaps, and `coupled_upper_bound` from the

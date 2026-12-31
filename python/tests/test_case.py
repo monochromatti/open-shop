@@ -128,7 +128,8 @@ def test_water_has_exactly_one_value() -> None:
         base.expect(income).validate()
     with pytest.raises(op.InputError, match="only future_income can depend on storage"):
         base.expect({lake.water_value: 0.009 * lake.storage})
-    # A single slope is the same as a water value.
+    # A single slope is the same as a water value. Each search stops at its gap,
+    # so equal cases agree only to that.
     gap = 1e-5
     same = bare.expect({valley.future_income: 0.009 * lake.storage}).solve(gap=gap)
     value = bare.expect({lake.water_value: 0.009}).solve(gap=gap)

@@ -798,6 +798,76 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
     ));
 }
 
+/// A tunnel feeds two unequal units from a small lake, whose level falls
+/// markedly as it is used.
+fn shallow_lake_case(prices: Vec<f64>) -> ScheduleCase {
+    let mut case = reservoir_case();
+    case.limits.clear();
+    case.grid = (0..=prices.len()).map(|j| j as f64).collect();
+    case.prices = Series::on_grid(&case.grid, prices);
+    let lake = &mut case.system.reservoirs[0];
+    lake.storage = Bounds::new(0., 3e5);
+    lake.initial_storage = 2.4e5;
+    lake.water_value = 0.008;
+    lake.level = StorageCurve::Polynomial {
+        reference_volume: 0.,
+        elevation: 80.,
+        slope: 1.8e-4,
+        curvature: -2e-10,
+    };
+    let loss = crate::Element::loss(0.01);
+    let headrace = crate::Tunnel::new("Headrace", "Lake", "Intake", 40., loss);
+    case.system.tunnels.push(headrace);
+    case.system.plants[0].source = "Intake".into();
+    let large = &mut case.system.units[0];
+    large.flow = Bounds::new(8., 20.);
+    large.head = Bounds::new(10., 200.);
+    large.switching.startup_cost = 100.0.into();
+    let mut small = large.clone();
+    small.name = "Small".into();
+    small.flow = Bounds::new(5., 12.);
+    case.system.units.push(small);
+    case
+}
+
+/// If dispatch understates every plan, only the bound can tell what the best
+/// one earns. So a row that cuts it off anywhere in the tree would show.
+#[test]
+fn the_tree_never_cuts_off_the_best_schedule() {
+    use crate::optimization::bound::Search;
+    let limit = |seconds| Deadline::after(std::time::Instant::now(), seconds);
+    for prices in [
+        vec![40., 60., 45.],
+        vec![55., 35., 70.],
+        vec![50., 52., 20.],
+        vec![30., 75., 74.],
+    ] {
+        let case = shallow_lake_case(prices.clone());
+        let public = Problem::new(&case).unwrap();
+        let options = SolveOptions {
+            max_relative_gap: Some(1e-3),
+            time_limit: 20.,
+            ..Default::default()
+        };
+        let solution = public.solve(&options).unwrap();
+        let best = solution.schedule.objective;
+        let understated = |_: &_| Some(0.98 * best);
+        let relaxation = public
+            .problem
+            .solve_relaxation(Search::Cold(None), limit(20.), 1e-4, &understated)
+            .unwrap();
+        let bound = relaxation.upper_bound;
+        assert!(
+            bound >= best * (1. - 1e-6),
+            "{bound} below {best} at {prices:?}"
+        );
+        assert!(
+            bound <= best * 1.01,
+            "{bound} far above {best} at {prices:?}"
+        );
+    }
+}
+
 #[test]
 fn a_verified_schedule_is_a_solution_whatever_became_of_the_bound() {
     use super::solve::{Found, Trace};

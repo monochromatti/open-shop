@@ -1320,8 +1320,8 @@ program and proceed in one of four ways.
   income by a tenth of the requested gap, divided equally among them.
 + If it overstates a law of @sec:energy, such as stored energy, a product of
   flow and head, or turbine power, we divide the range of a volume, flow or
-  head in that law. On each part the linear bounds are closer. The law comes
-  first whose error, times the multipliers of its rows, is greatest.
+  head in that law. On each part the linear bounds are closer. We take the law
+  whose error costs the linear program most, as the multipliers of its rows tell.
 + Otherwise we branch on a fractional decision. When none is left we
   submit the plan to nonlinear dispatch, and go on dividing below it while the
   overstated laws explain at least a quarter of the remaining gap. A plan that
@@ -1421,12 +1421,11 @@ $x^circle.small + (x - x^circle.small) \/ Delta$, which switches the states that
 used most of their room. A whole switch moves $1 \/ Delta$ times the water of
 a small move, so $n$ limits the number of switches. It is first the sum of the
 moves without this limit. Let $s = (V(x) - V(x^circle.small)) \/ Delta$ be the
-slope and let $m$ switches change income by $c$, found by dispatching both plans.
-The program lacks some laws, and by its own account it could keep gaining from
-them while the schedules get worse. The parabola through both has
+slope and let $m$ switches change income by $c$. The parabola through both has
 its top at $m s \/ (2 (s - c))$ switches. Repairs can switch more states than
-asked, $m > n$, so the next limit is $min(m, n) s \/ (2 (s - c))$. We keep a plan
-that earns more. Otherwise the limit at least halves. We stop when a small move
+asked, $m > n$, so the next limit is $min(m, n) s \/ (2 (s - c))$. The change $c$ comes
+from dispatching both plans, since the program lacks some laws and can promise
+gains that no schedule has. We keep a plan that earns more. Otherwise the limit at least halves. We stop when a small move
 gains less than the accuracy of the programs, when less than one switch is left,
 or when no plan is found.
 
@@ -1464,14 +1463,11 @@ first. There are finitely many sets of decisions, so the completion ends with a
 plan or with the proof that these rows allow none, unless time runs out or a
 linear program cannot be solved.
 
-These plans supply an early schedule while the tree is being prepared. Every
-solution first gives a plan by tightening ranges alone, without a further linear
-program. That takes the least time and usually gives most of the income, while
-improving a plan takes the most time. Later programs contain more tangent planes and
-so lie closer to the physics. The processors therefore round every solution
-before they complete one, and complete before they improve. They take the latest solution first,
-and improve the plan that earns the most. In the
-tree, idle processors complete the solutions of its nodes in the same way. Many
+These plans supply an early schedule while the tree is being prepared. Rounding by
+tightening ranges alone takes the least time and usually gives most of the income.
+Improving a plan takes the most. The processors therefore round every
+solution before they complete one, and complete before they improve, the latest
+and thus closest solution first. In the tree, idle processors complete the solutions of its nodes in the same way. Many
 of these solutions are near the same plan. Every plan dispatched so far is
 therefore excluded by the row below, so that each completion gives a new one.
 The rows near the simulated trajectory do not hold far from it. If they allow no
@@ -1482,7 +1478,7 @@ that searches the tree. The starting point of a dispatch is the relaxation's own
 friction and the loss of head as reservoirs empty. Each verified income
 raises the value that a node must exceed.
 
-A dispatched plan leaves its subtree. Let $z$ collect the binary decisions
+Once division stops, a dispatched plan leaves its subtree. Let $z$ collect the binary decisions
 and $overline(z)$ their values in the plan. The inequality
 
 $ sum_(j: overline(z)_j=1) (1-z_j) + sum_(j: overline(z)_j=0) z_j >= 1 $
@@ -2789,16 +2785,17 @@ Friction is convex in the discharge, so tangents at a trial flow $x$ give
 
 $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
 
-Water flows in many tunnels only while a machine behind them runs. Without this
-the linear program runs a machine for a fraction $u$ of the time at a fraction of
+Some tunnels lead only to machines, with no lake, outlet or other supply
+behind them. Water then flows there only while one of these machines runs. Without
+this knowledge the linear program runs a machine for a fraction $u$ of the time at a fraction of
 the flow, and pays $u^3$ instead of $u$ times the friction. Let $u$ be the
 state of the only machine behind the tunnel, or a column in $[0,1]$ at most the sum of the
 states of all of them. Since $Q=0$ at $u=0$, the constant may be scaled by $u$:
 
 $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3 u. $
 
-The flow is then also at least $a u$, where $a$ is the smallest least flow of
-these machines, provided that none of them pumps against the others. With head
+If all these machines move water in the direction of the tunnel, its flow is also at
+least $a u$, where $a$ is the smallest of their least flows. With head
 range $w=h_max-h_min$, the products $(Q - a u)(h_max - h) >= 0$ and
 $(Q - a u)(h-h_min) >= 0$ give two more planes. Because $u$ is
 zero or one, $u(h_max-h) >= h_max - h - (1-u) w$, and likewise for $h-h_min$. Hence
@@ -2824,35 +2821,6 @@ At the root we also find the least and greatest value of each volume, flow and
 junction head in the linear program with the added row "income at least that of
 the target". A schedule outside these ranges cannot improve the best one by more
 than the requested gap.
-
-=== Days searched on their own
-
-A search over a week divides too few ranges to come close to the physics, while a
-search over one day can. We therefore split the bound of a known schedule into
-days. Write the linear program as $max c^top x$ with rows
-$underline(b) <= A x <= overline(b)$, and let $y$ be any row prices. Every row $i$
-belongs to the day $k$ in which it ends, and so does every column $j$. With the
-reduced income $d_j = c_j - sum_i y_i a_(i j)$, day $k$ receives the income
-
-$ c_(j k) = sum_(i in k) y_i a_(i j) + cases(d_j & "if" j in k, 0 & "otherwise"), quad
-  sum_k c_(j k) = c_j. $
-
-A column that rows of two days contain, such as the volume between them, has a
-copy in each, and the price of the water balance sells the stored water from one
-day to the next. Each day obeys its own rows and hydraulic laws, so that
-
-$ c^top x = sum_k c_k^top x <= sum_k max_(x in X_k) c_k^top x. $
-
-This is the Lagrangian decomposition of the horizon, valid for all prices. The
-rows and ranges alone bound day $k$ by
-
-$ B_k = sum_(i in k) sup_(b_i) y_i b_i + sum_(j in k) sup_(x_j) d_j x_j, $
-
-and $sum_k B_k$ is the bound of the linear program at the same prices. Every day
-that a search improves by its time limit therefore improves the bound of the
-horizon. We use the prices of the last linear program. Dividing ranges reduces the error
-of the laws within the days, but not that of the prices, for which the copies of
-a volume may differ.
 
 === Power limits at the ends of a step
 
@@ -3053,11 +3021,6 @@ tightening~@belotti2010. The argument holds for any prices, so a rough
 solution of the first linear program suffices. We then build the relaxation
 again with the narrower ranges. Its bound covers every schedule that earns
 more than $L$, and the larger of the two values bounds all schedules.
-
-Tangent planes added on these ranges lower $U$ and so leave a better schedule
-less to lose. When bounding a known schedule we therefore narrow the volumes
-again once new planes gain little, as long as $U - L$ has fallen by at least a
-twentieth and enough time remains.
 
 === Commands from the search relaxation
 <sec:recovery>

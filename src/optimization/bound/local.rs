@@ -1,221 +1,71 @@
-//! Laws of the energy account over the ranges of one node of the search tree.
+//! Curved laws of the energy account over the ranges of one node of the search
+//! tree.
 //!
 //! The planes of energy.rs and cuts.rs cover all reachable flows and heads. A
 //! node allows fewer, and closer planes hold there:
 //!
 //! ```text
-//!   product   y ≤ q h  (or ≥)    corner planes over the node's flows and heads
-//!   unit      P ≤ α x + a q + c  over the node's flows and heads
-//!   friction  h_a − h_b = R q|q| between two lines over the node's flows
-//!   level     h = level(v)       between two lines over the node's volumes
+//!   store      E = Ψ(V)            below the chord over the node's volumes
+//!   product    y ≤ q h  (or ≥)     corner planes over the node's flows and heads,
+//!                                  where the head of a lake lies between two
+//!                                  lines around level(V) over its volumes
+//!   friction   h_a − h_b = R q|q|  between two lines over the node's flows
 //! ```
 //!
 //! They meet the law where the ranges shrink to a point, so dividing the range
 //! of a flow, volume or head again and again closes the distance to the physics.
 
-use super::cuts::Cut;
-use super::energy::level_lines;
+use super::curves::upper_envelope;
+use super::cuts::{Cut, EnergyRows};
 use super::relaxation::{storage_residual_bounds, tunnel_residual_bounds};
+use crate::hydraulics::physics::WATER_WEIGHT;
+use crate::numerics::{
+    VariableForm,
+    accuracy::{PHYSICAL, ROUNDING},
+};
 use crate::{Bounds, StorageCurve};
-use oximo::expr::{LinearTerms, VarId};
+use oximo::expr::VarId;
 use std::sync::Arc;
 
-/// `Σ a x + constant`.
-#[derive(Clone, Debug, Default)]
-pub(super) struct Affine {
-    pub terms: Vec<(VarId, f64)>,
-    pub constant: f64,
+/// Share of the greatest flow, or of a range, that counts where the true one is
+/// smaller. An error at rest and a point at the end of its range still matter.
+const LEAST_SHARE: f64 = 0.05;
+
+/// A solution at a node of the tree, and the range of every column there.
+pub(super) struct Node<'a> {
+    pub point: &'a [f64],
+    pub ranges: &'a [Bounds],
 }
 
-impl From<LinearTerms<'_>> for Affine {
-    fn from(linear: LinearTerms<'_>) -> Self {
-        Self {
-            constant: linear.constant,
-            terms: linear.coeffs.to_vec(),
-        }
-    }
+/// One curved law, by its place in the lists of `EnergyRows`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Law {
+    Store(usize),
+    Product(usize),
+    Friction(usize),
 }
 
-impl Affine {
-    /// `Σ factor · form`, with one term for each column.
-    fn combine<const N: usize>(parts: [(&Affine, f64); N]) -> Self {
-        let mut sum = Self::default();
-        for (form, factor) in parts {
-            sum.constant += factor * form.constant;
-            for &(v, a) in &form.terms {
-                match sum.terms.iter_mut().find(|t| t.0 == v) {
-                    Some(term) => term.1 += factor * a,
-                    None => sum.terms.push((v, factor * a)),
-                }
-            }
-        }
-        sum
-    }
-
-    pub fn at(&self, x: impl Fn(VarId) -> f64) -> f64 {
-        self.terms.iter().map(|&(v, a)| a * x(v)).sum::<f64>() + self.constant
-    }
-
-    /// Range over a box of columns. `None` if a column has no known range.
-    pub fn range(&self, column: &impl Fn(VarId) -> Option<Bounds>) -> Option<Bounds> {
-        let mut sum = Bounds::new(self.constant, self.constant);
-        for &(v, a) in &self.terms {
-            sum = sum.add_scaled(a, column(v)?);
-        }
-        Some(sum)
-    }
-
-    /// The column whose range contributes most to that of the sum.
-    fn widest(&self, column: &impl Fn(VarId) -> Option<Bounds>) -> Option<(VarId, Bounds)> {
-        let width = |v: VarId, a: f64| Some((column(v)?.max - column(v)?.min) * a.abs());
-        self.terms
-            .iter()
-            .filter_map(|&(v, a)| Some((width(v, a)?, v)))
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .and_then(|(_, v)| Some((v, column(v)?)))
-    }
-}
-
-fn meet(a: Bounds, b: Bounds) -> Bounds {
-    let min = a.min.max(b.min);
-    Bounds::new(min, a.max.min(b.max).max(min))
-}
-
-/// A head above the datum with linear estimates in the columns.
-#[derive(Clone, Debug)]
-pub(super) struct HeadTerms {
-    pub above: Affine,
-    pub below: Affine,
-    pub range: Bounds,
-    /// The level of a lake, if it is not a straight line in the volume, and
-    /// what is added to it.
-    pub level: Option<(Arc<Level>, f64)>,
-}
-
-/// Mean level of a lake over a path of volumes.
-#[derive(Clone, Debug)]
-pub(super) struct Level {
-    pub curve: StorageCurve,
-    /// Volumes at the corners of the path, between which it is straight.
-    pub path: Vec<Affine>,
-    pub mean: Affine,
-    pub range: Bounds,
-    pub datum: f64,
-}
-
-impl Level {
-    /// Lines above and below the mean level on the node's volumes.
-    fn lines(
-        &self,
-        offset: f64,
-        x: &impl Fn(VarId) -> f64,
-        column: &impl Fn(VarId) -> Option<Bounds>,
-    ) -> Option<(Affine, Affine, Bounds)> {
-        let mut hull: Option<Bounds> = None;
-        for corner in &self.path {
-            let r = corner.range(column)?;
-            hull = Some(hull.map_or(r, |h| Bounds::new(h.min.min(r.min), h.max.max(r.max))));
-        }
-        let range = meet(self.range, hull?);
-        let shift = offset - self.datum;
-        let line = |v: f64, h: f64, slope: f64| Affine {
-            terms: self
-                .mean
-                .terms
-                .iter()
-                .map(|&(c, a)| (c, a * slope))
-                .collect(),
-            constant: (self.mean.constant - v) * slope + h + shift,
-        };
-        let at = self.mean.at(x);
-        let above = level_lines(&self.curve, range)
-            .into_iter()
-            .min_by(|a, b| {
-                let value = |l: &(f64, f64, f64)| (at - l.0) * l.2 + l.1;
-                value(a).total_cmp(&value(b))
-            })
-            .map(|(v, h, slope)| line(v, h, slope))?;
-        let (lo, hi) = (
-            self.curve.trial_level(range.min),
-            self.curve.trial_level(range.max),
-        );
-        let slope = if range.max > range.min {
-            (hi - lo) / (range.max - range.min)
-        } else {
-            0.
-        };
-        let error = storage_residual_bounds(&self.curve, range, range.min, lo, slope);
-        let below = line(range.min, lo + error.min, slope);
-        Some((above, below, Bounds::new(lo + shift, hi + shift)))
-    }
-}
-
-impl HeadTerms {
-    /// The head at a point: its least and greatest estimate, or the level at
-    /// the mean volume.
-    pub fn at(&self, x: &impl Fn(VarId) -> f64) -> (f64, f64) {
-        match &self.level {
-            Some((level, offset)) => {
-                let h = level.curve.trial_level(level.mean.at(x)) - level.datum + offset;
-                (h, h)
-            }
-            None => (self.below.at(x), self.above.at(x)),
+impl Law {
+    /// Name of the row `k` around this law, by which the multipliers of a
+    /// linear program find their law.
+    pub fn row_name(self, k: usize) -> String {
+        match self {
+            Self::Store(i) => format!("store_{i}_{k}"),
+            Self::Product(i) => format!("product_{i}_{k}"),
+            Self::Friction(i) => format!("friction_{i}_{k}"),
         }
     }
 
-    /// Lines above and below the head, and its range, at a node.
-    pub fn estimates(
-        &self,
-        x: &impl Fn(VarId) -> f64,
-        column: &impl Fn(VarId) -> Option<Bounds>,
-    ) -> Option<(Affine, Affine, Bounds)> {
-        let range = self.local(column)?;
-        if let Some((level, offset)) = &self.level {
-            let (above, below, own) = level.lines(*offset, x, column)?;
-            return Some((above, below, meet(range, own)));
-        }
-        Some((self.above.clone(), self.below.clone(), range))
-    }
-
-    /// The estimate with the widest range at a node. A level above a curve may
-    /// have a column of its own, whose range says nothing about the volumes.
-    fn loosest(&self, column: &impl Fn(VarId) -> Option<Bounds>) -> &Affine {
-        if let Some((level, _)) = &self.level {
-            return &level.mean;
-        }
-        let width = |form: &Affine| form.range(column).map_or(0., |b| b.max - b.min);
-        if width(&self.above) > width(&self.below) {
-            &self.above
-        } else {
-            &self.below
+    pub fn of_row(name: &str) -> Option<Self> {
+        let mut parts = name.split('_');
+        let (kind, i) = (parts.next()?, parts.next()?.parse().ok()?);
+        match kind {
+            "store" => Some(Self::Store(i)),
+            "product" => Some(Self::Product(i)),
+            "friction" => Some(Self::Friction(i)),
+            _ => None,
         }
     }
-
-    pub fn local(&self, column: &impl Fn(VarId) -> Option<Bounds>) -> Option<Bounds> {
-        let (low, high) = (self.below.range(column)?, self.above.range(column)?);
-        Some(meet(self.range, Bounds::new(low.min, high.max)))
-    }
-}
-
-/// Which side of `q h` a flux `y` is held on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Side {
-    /// `y ≤ q h`
-    Below,
-    /// `y ≥ q h`
-    Above,
-}
-
-/// One product of a flow and a head, m³/s · m.
-#[derive(Clone, Debug)]
-pub(super) struct Product {
-    /// Hydraulic step.
-    pub t: usize,
-    pub flux: Affine,
-    pub flow: Affine,
-    pub head: Arc<HeadTerms>,
-    pub reach: Bounds,
-    pub side: Side,
 }
 
 /// Where to divide a range.
@@ -225,223 +75,611 @@ pub(super) struct Division {
     pub range: Bounds,
 }
 
-impl Product {
-    /// Flux beyond the law at a point.
-    pub fn excess(&self, x: &impl Fn(VarId) -> f64) -> f64 {
-        let (y, q) = (self.flux.at(x), self.flow.at(x));
-        let (below, above) = self.head.at(x);
-        match (self.side, q >= 0.) {
-            (Side::Below, true) => y - q * above,
-            (Side::Below, false) => y - q * below,
-            (Side::Above, true) => q * below - y,
-            (Side::Above, false) => q * above - y,
+impl EnergyRows {
+    pub fn laws(&self) -> impl Iterator<Item = Law> + use<> {
+        (0..self.stores.len())
+            .map(Law::Store)
+            .chain((0..self.products.len()).map(Law::Product))
+            .chain((0..self.frictions.len()).map(Law::Friction))
+    }
+
+    /// How far a point lies beyond a law, in units of its rows. Not positive if
+    /// the point obeys it.
+    pub fn excess(&self, law: Law, point: &[f64]) -> f64 {
+        match law {
+            Law::Store(i) => {
+                let store = &self.stores[i];
+                point[store.energy.index()] - store.law(point[store.volume.index()])
+            }
+            Law::Product(i) => self.products[i].excess(point) / self.energy_scale,
+            Law::Friction(i) => self.frictions[i].excess(point) / self.head_scale(),
         }
     }
 
-    /// The corner plane over the node's ranges that a point violates most.
-    pub fn plane(
-        &self,
-        x: &impl Fn(VarId) -> f64,
-        column: &impl Fn(VarId) -> Option<Bounds>,
-        scale: f64,
-    ) -> Option<Cut> {
-        let flow = meet(self.reach, self.flow.range(column)?);
-        let (above, below, head) = self.head.estimates(x, column)?;
-        // `y ≤ q c + (h − c) l` at opposite corners, `y ≥` at equal ones.
-        let (sign, corners) = match self.side {
-            Side::Below => (1., [(head.min, flow.max), (head.max, flow.min)]),
-            Side::Above => (-1., [(head.min, flow.min), (head.max, flow.max)]),
-        };
-        corners
-            .into_iter()
-            .map(|(corner, limit)| {
-                let estimate = if (limit >= 0.) == (self.side == Side::Below) {
-                    &above
-                } else {
-                    &below
-                };
-                // `q c + (h − c) l − y`, at least zero below the law and at
-                // most zero above it.
-                let room =
-                    Affine::combine([(&self.flow, corner), (estimate, limit), (&self.flux, -1.)]);
-                let constant = room.constant - corner * limit;
-                let size = constant.abs() + flow.max.abs().max(flow.min.abs());
-                let factor = -sign / scale;
-                Cut {
-                    terms: room
-                        .terms
-                        .into_iter()
-                        .map(|(v, a)| (v, a * factor))
-                        .collect(),
-                    upper: (sign * constant + 1e-12 * size) / scale,
-                }
-            })
-            .max_by(|a, b| a.excess(x).total_cmp(&b.excess(x)))
+    /// Most income from one unit of this excess, in currency.
+    pub fn income(&self, law: Law, point: &[f64]) -> f64 {
+        let energy = |t: usize| self.prices[t] * self.hours[t] * WATER_WEIGHT;
+        match law {
+            Law::Store(i) => self.stores[i].gain,
+            Law::Product(i) => self.energy_scale * energy(self.products[i].t),
+            Law::Friction(i) => {
+                let friction = &self.frictions[i];
+                self.head_scale() * friction.weighing_flow(point) * energy(friction.t)
+            }
+        }
     }
 
-    /// The range to divide so that the corner planes come closer.
-    pub fn division(
-        &self,
-        x: &impl Fn(VarId) -> f64,
-        column: &impl Fn(VarId) -> Option<Bounds>,
-    ) -> Option<Division> {
-        divide(&self.flow, self.reach, &self.head, x, column)
+    /// The row around the law over the ranges of a node that its solution
+    /// violates most.
+    pub fn closer(&self, law: Law, node: &Node<'_>) -> Option<Cut> {
+        match law {
+            Law::Store(i) => {
+                let store = &self.stores[i];
+                let range = node.ranges[store.volume.index()];
+                (range.max - range.min > PHYSICAL).then(|| store.chord(range.min, range.max))
+            }
+            Law::Product(i) => self.products[i].closer(node, self.energy_scale),
+            Law::Friction(i) => self.frictions[i].closer(node, self.head_scale()),
+        }
+    }
+
+    /// The range to divide so that these rows come closer.
+    pub fn division(&self, law: Law, node: &Node<'_>) -> Option<Division> {
+        let (column, range) = match law {
+            Law::Store(i) => {
+                let column = self.stores[i].volume;
+                (column, node.ranges[column.index()])
+            }
+            Law::Product(i) => self.products[i].division(node)?,
+            Law::Friction(i) => widest(&self.frictions[i].flow, node)?,
+        };
+        (range.max - range.min > PHYSICAL).then_some(Division { column, range })
+    }
+
+    /// The columns whose ranges set how close the rows are.
+    pub fn ranged(&self) -> Vec<VarId> {
+        let products = self.products.iter().flat_map(|p| {
+            [&p.flow, &p.head.lines.above, &p.head.lines.below]
+                .into_iter()
+                .flat_map(|form| form.coefficients.keys().map(|&i| column(i)))
+        });
+        let mut all: Vec<VarId> = products
+            .chain(self.stores.iter().map(|s| s.volume))
+            .collect();
+        all.sort_unstable_by_key(|v| v.index());
+        all.dedup();
+        all
+    }
+
+    /// Unit of heads, m. One m³/s is worth the energy of such a head.
+    fn head_scale(&self) -> f64 {
+        self.energy_scale / self.flow_scale
     }
 }
 
-/// Divide the flow or the head: whichever lies closer to the middle of its
-/// range at the node, relative to the width that the case allows.
-pub(super) fn divide(
-    flow: &Affine,
-    reach: Bounds,
-    head: &HeadTerms,
-    x: &impl Fn(VarId) -> f64,
-    column: &impl Fn(VarId) -> Option<Bounds>,
-) -> Option<Division> {
-    let share = |form: &Affine| {
-        let (v, range) = form.widest(column)?;
-        let width = range.max - range.min;
-        (width > 1e-7).then(|| {
-            let inner = (x(v) - range.min).min(range.max - x(v)).max(0.);
-            (inner / width + 0.05, v, range)
-        })
+fn column(index: usize) -> VarId {
+    VarId(u32::try_from(index).expect("a model has fewer columns"))
+}
+
+/// `form ≤ limit`, in units of `scale`.
+fn at_most(form: VariableForm, limit: f64, scale: f64) -> Cut {
+    let size = limit.abs() + form.constant.abs() + scale;
+    let terms = form.coefficients.iter();
+    Cut {
+        terms: terms.map(|(&i, &a)| (column(i), a / scale)).collect(),
+        upper: (limit - form.constant + ROUNDING * size) / scale,
+    }
+}
+
+fn sum<const N: usize>(parts: [(&VariableForm, f64); N]) -> VariableForm {
+    let mut sum = VariableForm::constant(0.);
+    for (form, factor) in parts {
+        sum.add_scaled(form, factor);
+    }
+    sum
+}
+
+/// The column whose range contributes most to that of a form.
+fn widest(form: &VariableForm, node: &Node<'_>) -> Option<(VarId, Bounds)> {
+    let width = |(&i, &a): (&usize, &f64)| {
+        let range = node.ranges[i];
+        (range.max - range.min) * a.abs()
     };
-    let relative =
-        |local: Bounds, whole: Bounds| (local.max - local.min) / (whole.max - whole.min).max(1e-9);
-    let by_flow = share(flow).map(|(s, v, r)| {
-        let width = flow
-            .range(column)
-            .map_or(1., |b| relative(meet(reach, b), reach));
-        (s * width, v, r)
-    });
-    let by_head = share(head.loosest(column)).map(|(s, v, r)| {
-        let width = head.local(column).map_or(1., |b| relative(b, head.range));
-        (s * width, v, r)
-    });
-    by_flow
-        .into_iter()
-        .chain(by_head)
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, column, range)| Division { column, range })
+    let (&i, _) = (form.coefficients.iter()).max_by(|&a, &b| width(a).total_cmp(&width(b)))?;
+    Some((column(i), node.ranges[i]))
+}
+
+/// The part of `a` in `b`. Ranges that miss each other, by rounding or in a node
+/// about to be cut off, give a point.
+fn meet(a: Bounds, b: Bounds) -> Bounds {
+    let min = a.min.max(b.min);
+    Bounds::new(min, a.max.min(b.max).max(min))
+}
+
+/// Lines around a level curve on a range of volumes.
+pub(super) struct LevelLines {
+    /// `(volume, level, slope)` above the curve: the upper hull of a table,
+    /// tangents to a concave parabola, else the chord.
+    pub above: Vec<(f64, f64, f64)>,
+    pub below: (f64, f64, f64),
+    /// Levels at the ends of the range.
+    pub levels: Bounds,
+}
+
+impl LevelLines {
+    pub fn new(curve: &StorageCurve, range: Bounds) -> Self {
+        let level = |v: f64| curve.trial_level(v);
+        let levels = Bounds::new(level(range.min), level(range.max));
+        if range.max <= range.min {
+            let point = (range.min, levels.min, 0.);
+            return Self {
+                above: vec![point],
+                below: point,
+                levels,
+            };
+        }
+        let slope = (levels.max - levels.min) / (range.max - range.min);
+        let error = storage_residual_bounds(curve, range, range.min, levels.min, slope);
+        Self {
+            above: lines_above(curve, range),
+            below: (range.min, levels.min + error.min, slope),
+            levels,
+        }
+    }
+}
+
+/// Lines `(volume, level, slope)` above a level curve.
+fn lines_above(curve: &StorageCurve, range: Bounds) -> Vec<(f64, f64, f64)> {
+    let level = |v: f64| curve.trial_level(v);
+    if let StorageCurve::Polynomial {
+        reference_volume,
+        slope,
+        curvature,
+        ..
+    } = curve
+        && *curvature < 0.
+    {
+        return [0., 0.5, 1.]
+            .map(|f| {
+                let v = range.min + f * (range.max - range.min);
+                (v, level(v), slope + 2. * curvature * (v - reference_volume))
+            })
+            .to_vec();
+    }
+    let knots = match curve {
+        StorageCurve::Table(table) => table.coordinates(),
+        StorageCurve::Polynomial { .. } => &[],
+    };
+    let inner = knots.iter().filter(|&&v| range.min < v && v < range.max);
+    let volumes = [range.min].into_iter().chain(inner.copied());
+    upper_envelope(volumes.chain([range.max]).map(|v| (v, level(v))))
+        .windows(2)
+        .map(|w| (w[0].0, w[0].1, (w[1].1 - w[0].1) / (w[1].0 - w[0].0)))
+        .collect()
+}
+
+/// Linear estimates of a head above the datum, and its range.
+#[derive(Clone, Debug)]
+pub(super) struct HeadLines {
+    pub above: VariableForm,
+    pub below: VariableForm,
+    pub range: Bounds,
+}
+
+/// A head as a function of the columns.
+#[derive(Clone, Debug)]
+pub(super) struct HeadTerms {
+    /// Estimates over all that the case allows.
+    pub lines: HeadLines,
+    /// The level that the head is, if it is not a straight line in the volume.
+    pub level: Option<LakeLevel>,
+}
+
+/// Mean level of a lake over a path of volumes.
+#[derive(Clone, Debug)]
+pub(super) struct Level {
+    pub curve: StorageCurve,
+    /// Volumes at the corners of the path, between which it is straight.
+    pub path: Vec<VariableForm>,
+    pub mean: VariableForm,
+    pub range: Bounds,
+}
+
+/// A level and the elevation from which its head counts.
+#[derive(Clone, Debug)]
+pub(super) struct LakeLevel {
+    pub law: Arc<Level>,
+    pub zero: f64,
+}
+
+impl LakeLevel {
+    /// The estimates over the volumes of a node, the upper one lowest there.
+    fn lines(&self, node: &Node<'_>) -> HeadLines {
+        let Level {
+            curve,
+            path,
+            mean,
+            range,
+        } = &*self.law;
+        let corners = path.iter().map(|corner| corner.bounds(node.ranges));
+        let hull = corners.reduce(|a, b| Bounds::new(a.min.min(b.min), a.max.max(b.max)));
+        let lines = LevelLines::new(curve, hull.map_or(*range, |hull| meet(*range, hull)));
+        let at = mean.value(node.point);
+        let height = |&(v, h, slope): &(f64, f64, f64)| h + slope * (at - v);
+        let lowest = lines.above.iter();
+        let lowest = lowest.min_by(|a, b| height(a).total_cmp(&height(b)));
+        let form = |&(v, h, slope): &(f64, f64, f64)| {
+            let mut form = mean.clone().scaled(slope);
+            form.constant += h - slope * v - self.zero;
+            form
+        };
+        HeadLines {
+            above: form(lowest.expect("a curve has a line above it")),
+            below: form(&lines.below),
+            range: Bounds::new(lines.levels.min - self.zero, lines.levels.max - self.zero),
+        }
+    }
+}
+
+impl HeadTerms {
+    /// The least and greatest head that a point allows.
+    fn at(&self, point: &[f64]) -> Bounds {
+        if let Some(LakeLevel { law, zero }) = &self.level {
+            let head = law.curve.trial_level(law.mean.value(point)) - zero;
+            return Bounds::new(head, head);
+        }
+        Bounds::new(self.lines.below.value(point), self.lines.above.value(point))
+    }
+
+    /// Range of the head at a node.
+    fn range(&self, node: &Node<'_>) -> Bounds {
+        let HeadLines {
+            above,
+            below,
+            range,
+        } = &self.lines;
+        let (low, high) = (below.bounds(node.ranges), above.bounds(node.ranges));
+        meet(*range, Bounds::new(low.min, high.max))
+    }
+
+    fn lines(&self, node: &Node<'_>) -> HeadLines {
+        let range = self.range(node);
+        let mut lines = match &self.level {
+            Some(level) => level.lines(node),
+            None => self.lines.clone(),
+        };
+        lines.range = meet(range, lines.range);
+        lines
+    }
+
+    /// The estimate with the widest range at a node. A level above a curve may
+    /// have a column of its own, whose range says nothing about the volumes.
+    fn widest_estimate(&self, node: &Node<'_>) -> &VariableForm {
+        if let Some(level) = &self.level {
+            return &level.law.mean;
+        }
+        let width = |form: &VariableForm| {
+            let range = form.bounds(node.ranges);
+            range.max - range.min
+        };
+        let HeadLines { above, below, .. } = &self.lines;
+        if width(above) > width(below) {
+            above
+        } else {
+            below
+        }
+    }
+}
+
+/// Which side of a law a quantity is held on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Side {
+    Below,
+    Above,
+}
+
+/// One product `y` of a flow and a head, m³/s · m: `y ≤ q h` if it is held below
+/// the law, else `y ≥ q h`.
+#[derive(Clone, Debug)]
+pub(super) struct Product {
+    /// Hydraulic step.
+    pub t: usize,
+    pub flux: VariableForm,
+    pub flow: VariableForm,
+    pub head: HeadTerms,
+    /// Flows that the case allows.
+    pub range: Bounds,
+    pub side: Side,
+}
+
+impl Product {
+    /// Flux beyond the law at a point.
+    fn excess(&self, point: &[f64]) -> f64 {
+        let (y, q) = (self.flux.value(point), self.flow.value(point));
+        let head = self.head.at(point);
+        let (low, high) = (q * head.min, q * head.max);
+        match self.side {
+            Side::Below => y - low.max(high),
+            Side::Above => low.min(high) - y,
+        }
+    }
+
+    /// The planes through the corners of a range of flows and heads,
+    ///
+    /// ```text
+    ///   y ≤ q c + (h − c) l     (c, l) = (h_min, q_max), (h_max, q_min)
+    ///   y ≥ q c + (h − c) l     (c, l) = (h_min, q_min), (h_max, q_max)
+    /// ```
+    ///
+    /// The sign of `l` decides which estimate of `h` is safe.
+    pub fn corners(&self, flow: Bounds, head: &HeadLines, scale: f64) -> [Cut; 2] {
+        let below = self.side == Side::Below;
+        let limits = if below {
+            [flow.max, flow.min]
+        } else {
+            [flow.min, flow.max]
+        };
+        [(head.range.min, limits[0]), (head.range.max, limits[1])].map(|(corner, limit)| {
+            let estimate = if (limit >= 0.) == below {
+                &head.above
+            } else {
+                &head.below
+            };
+            let sign = if below { 1. } else { -1. };
+            let beyond = sum([
+                (&self.flux, sign),
+                (&self.flow, -sign * corner),
+                (estimate, -sign * limit),
+            ]);
+            at_most(beyond, -sign * corner * limit, scale)
+        })
+    }
+
+    fn closer(&self, node: &Node<'_>, scale: f64) -> Option<Cut> {
+        let flow = meet(self.range, self.flow.bounds(node.ranges));
+        let planes = self.corners(flow, &self.head.lines(node), scale);
+        most_violated(planes, node.point)
+    }
+
+    /// Divide the flow or the head: whichever lies closer to the middle of its
+    /// range at the node, relative to the width that the case allows.
+    fn division(&self, node: &Node<'_>) -> Option<(VarId, Bounds)> {
+        let flow = meet(self.range, self.flow.bounds(node.ranges));
+        let head = self.head.range(node);
+        let candidates = [
+            (&self.flow, flow, self.range),
+            (self.head.widest_estimate(node), head, self.head.lines.range),
+        ];
+        let candidates = candidates.into_iter().filter_map(|(form, here, case)| {
+            let (column, range) = widest(form, node)?;
+            let width = range.max - range.min;
+            let x = node.point[column.index()];
+            let inner = (x - range.min).min(range.max - x).max(0.);
+            let left = (here.max - here.min) / (case.max - case.min).max(PHYSICAL);
+            (width > PHYSICAL).then(|| ((inner / width + LEAST_SHARE) * left, (column, range)))
+        });
+        let best = candidates.max_by(|a, b| a.0.total_cmp(&b.0));
+        best.map(|(_, division)| division)
+    }
+}
+
+fn most_violated(rows: impl IntoIterator<Item = Cut>, point: &[f64]) -> Option<Cut> {
+    let excess = |row: &Cut| row.excess(|v| point[v.index()]);
+    rows.into_iter()
+        .max_by(|a, b| excess(a).total_cmp(&excess(b)))
+}
+
+/// Range of `R q|q| − slope · q` over ranges of flows and resistances.
+pub(super) fn friction_residual(flow: Bounds, resistance: Bounds, slope: f64) -> Bounds {
+    // Linear in `R`, so the extremes are at its ends.
+    let low = tunnel_residual_bounds(flow, resistance.min, slope);
+    let high = tunnel_residual_bounds(flow, resistance.max, slope);
+    Bounds::new(low.min.min(high.min), low.max.max(high.max))
 }
 
 /// Friction `h_a − h_b = R q|q|` between the ends of a tunnel, with `R` in a
 /// range where a gate is adjustable.
 #[derive(Clone, Debug)]
-pub(super) struct Drop {
+pub(super) struct Friction {
+    /// Hydraulic step.
     pub t: usize,
-    pub flow: Affine,
-    pub source: Arc<HeadTerms>,
-    pub target: Arc<HeadTerms>,
+    pub flow: VariableForm,
+    pub source: HeadTerms,
+    pub target: HeadTerms,
     pub resistance: Bounds,
+    /// Flows that the case allows.
     pub range: Bounds,
+    /// Column that is one if the gate has this position.
     pub chosen: Option<VarId>,
 }
 
-impl Drop {
-    /// Whether the position carries the flow, for certain at a point.
-    fn active(&self, x: &impl Fn(VarId) -> f64) -> bool {
-        self.chosen.is_none_or(|w| x(w) > 1. - 1e-6)
-    }
-
-    /// Flow that turns a head into energy, m³/s: not less than a small share
-    /// of the greatest one, so that an error at rest still counts.
-    pub fn flux(&self, x: &impl Fn(VarId) -> f64) -> f64 {
+impl Friction {
+    /// Flow that turns an error in head into energy, m³/s.
+    fn weighing_flow(&self, point: &[f64]) -> f64 {
         let greatest = self.range.max.abs().max(self.range.min.abs());
-        self.flow.at(x).abs().max(0.05 * greatest)
+        self.flow.value(point).abs().max(LEAST_SHARE * greatest)
     }
 
-    /// Head difference beyond the law times the flow, m³/s · m.
-    pub fn excess(&self, x: &impl Fn(VarId) -> f64) -> f64 {
-        if !self.active(x) {
+    /// Head difference beyond the law at a point, m.
+    fn excess(&self, point: &[f64]) -> f64 {
+        let chosen = |v: VarId| point[v.index()] > 1. - PHYSICAL;
+        if !self.chosen.is_none_or(chosen) {
             return 0.;
         }
-        let q = self.flow.at(x);
-        let law = [self.resistance.min, self.resistance.max].map(|r| r * q * q.abs());
-        let ((from_low, from_high), (to_low, to_high)) = (self.source.at(x), self.target.at(x));
-        let (most, least) = (from_high - to_low, from_low - to_high);
-        let miss = (law[0].min(law[1]) - most).max(least - law[0].max(law[1]));
-        miss.max(0.) * self.flux(x)
+        let q = self.flow.value(point);
+        let (from, to) = (self.source.at(point), self.target.at(point));
+        let lowest = self.resistance.min * q * q.abs();
+        let highest = self.resistance.max * q * q.abs();
+        (lowest.min(highest) - (from.max - to.min)).max(from.min - to.max - lowest.max(highest))
     }
 
-    /// The line around the law over the node's flows that a point violates
-    /// most. It applies where the position is certain at the node.
-    pub fn line(
-        &self,
-        x: &impl Fn(VarId) -> f64,
-        column: &impl Fn(VarId) -> Option<Bounds>,
-        scale: f64,
-    ) -> Option<Cut> {
-        if let Some(w) = self.chosen
-            && column(w)?.min < 1. - 1e-9
-        {
+    /// Lines `slope · q + c` on both sides of the law. They hold where the gate
+    /// certainly has this position.
+    fn closer(&self, node: &Node<'_>, scale: f64) -> Option<Cut> {
+        let chosen = |v: VarId| node.ranges[v.index()].min > 1. - PHYSICAL;
+        if !self.chosen.is_none_or(chosen) {
             return None;
         }
-        let range = meet(self.range, self.flow.range(column)?);
-        let q = self.flow.at(x).clamp(range.min, range.max);
-        let r = self.resistance;
-        let law = |q: f64, r: f64| r * q * q.abs();
-        let source = self.source.estimates(x, column)?;
-        let target = self.target.estimates(x, column)?;
-        let ends = [&source, &target];
-        let mut lines = Vec::new();
-        for r0 in [r.min, r.max] {
-            let secant = if range.max > range.min {
-                (law(range.max, r0) - law(range.min, r0)) / (range.max - range.min)
-            } else {
-                0.
-            };
-            // Tangents, also at the point where one passes the far end.
-            let touch = (1. - 2_f64.sqrt()) * range.min;
-            let other = (1. - 2_f64.sqrt()) * range.max;
-            for slope in [
-                secant,
-                2. * r0 * q.abs(),
-                2. * r0 * touch.abs(),
-                2. * r0 * other.abs(),
-            ] {
-                let low = tunnel_residual_bounds(range, r.min, slope);
-                let high = tunnel_residual_bounds(range, r.max, slope);
-                let residual = Bounds::new(low.min.min(high.min), low.max.max(high.max));
-                lines.push(self.row(ends, slope, residual.min, false, scale));
-                lines.push(self.row(ends, slope, residual.max, true, scale));
+        let flow = meet(self.range, self.flow.bounds(node.ranges));
+        let (source, target) = (self.source.lines(node), self.target.lines(node));
+        let rows = self.slopes(flow, node).flat_map(|slope| {
+            let residual = friction_residual(flow, self.resistance, slope);
+            let [(high, low), (least, most)] = [
+                (&source.above, &target.below),
+                (&source.below, &target.above),
+            ];
+            // `h_a − h_b − slope q` lies between the ends of the residual.
+            [
+                at_most(
+                    sum([(high, -1.), (low, 1.), (&self.flow, slope)]),
+                    -residual.min,
+                    scale,
+                ),
+                at_most(
+                    sum([(least, 1.), (most, -1.), (&self.flow, -slope)]),
+                    residual.max,
+                    scale,
+                ),
+            ]
+        });
+        most_violated(rows, node.point)
+    }
+
+    /// Slopes of the secant, and of tangents at the solution and where a tangent
+    /// passes through the curve at the far end `q` of the range: at `(1 − √2) q`.
+    fn slopes(&self, flow: Bounds, node: &Node<'_>) -> impl Iterator<Item = f64> + use<> {
+        let q = self.flow.value(node.point).clamp(flow.min, flow.max);
+        let far = 1. - 2_f64.sqrt();
+        let tangents = [q, far * flow.min, far * flow.max].map(|q| 2. * q.abs());
+        let secant = if flow.max > flow.min {
+            (flow.max * flow.max.abs() - flow.min * flow.min.abs()) / (flow.max - flow.min)
+        } else {
+            0.
+        };
+        let slopes = tangents.into_iter().chain([secant]);
+        let resistance = self.resistance;
+        slopes.flat_map(move |s| [resistance.min * s, resistance.max * s])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Evenly spread numbers in `[0, 1)`.
+    fn spread(seed: usize) -> impl FnMut() -> f64 {
+        let mut k = seed as f64;
+        move || {
+            k += 1.;
+            (k * 0.618_033_988_749_895).fract()
+        }
+    }
+
+    fn within(range: Bounds, share: f64) -> f64 {
+        range.min + share * (range.max - range.min)
+    }
+
+    fn part(range: Bounds, width: f64, share: f64) -> Bounds {
+        let min = within(range, share * (1. - width));
+        Bounds::new(min, min + width * (range.max - range.min))
+    }
+
+    /// Columns: flow, volumes of two lakes, a flux.
+    const FLOW: usize = 0;
+    const FLUX: usize = 3;
+
+    fn lake(column: usize, volumes: Bounds) -> HeadTerms {
+        let (v, h) = (vec![0., 30., 60., 100.], vec![50., 70., 80., 85.]);
+        let curve = StorageCurve::Table(crate::TableCurve::new(v, h).unwrap());
+        let volume = VariableForm::variable(column, 1.);
+        let lines = LevelLines::new(&curve, volumes);
+        let level = |h: f64| VariableForm::constant(h);
+        HeadTerms {
+            lines: HeadLines {
+                above: level(lines.levels.max),
+                below: level(lines.levels.min),
+                range: lines.levels,
+            },
+            level: Some(LakeLevel {
+                law: Arc::new(Level {
+                    curve,
+                    path: vec![volume.clone()],
+                    mean: volume,
+                    range: volumes,
+                }),
+                zero: 0.,
+            }),
+        }
+    }
+
+    /// Rows on the ranges of a node hold wherever the law holds there, and come
+    /// close to it once the ranges are narrow.
+    #[test]
+    fn closer_rows_enclose_the_laws_and_meet_them_in_narrow_ranges() {
+        let case = [
+            Bounds::new(-8., 12.),
+            Bounds::new(0., 100.),
+            Bounds::new(0., 100.),
+            Bounds::new(-2000., 2000.),
+        ];
+        let flow = VariableForm::variable(FLOW, 1.);
+        let resistance = Bounds::new(0.02, 0.05);
+        let friction = Friction {
+            t: 0,
+            flow: flow.clone(),
+            source: lake(1, case[1]),
+            target: lake(2, case[2]),
+            resistance,
+            range: case[FLOW],
+            chosen: None,
+        };
+        let product = |side| Product {
+            t: 0,
+            flux: VariableForm::variable(FLUX, 1.),
+            flow: flow.clone(),
+            head: lake(1, case[1]),
+            range: case[FLOW],
+            side,
+        };
+        let products = [product(Side::Below), product(Side::Above)];
+        let mut next = spread(1);
+        for width in [1., 0.3, 1e-4] {
+            for _ in 0..200 {
+                let mut ranges = case.map(|range| part(range, width, next()));
+                ranges[FLUX] = case[FLUX];
+                let mut draw = || ranges.map(|range| within(range, next()));
+                let (solution, other) = (draw(), draw());
+                let node = Node {
+                    point: &solution,
+                    ranges: &ranges,
+                };
+                let excess = |row: &Cut, x: &[f64]| row.excess(|v| x[v.index()]);
+
+                let error = 40. * width;
+                for law in &products {
+                    let row = law.closer(&node, 1.).unwrap();
+                    let height = |x: &[f64]| law.head.at(x).min;
+                    let mut x = other;
+                    x[FLUX] = x[FLOW] * height(&x);
+                    assert!(excess(&row, &x) <= 1e-9, "{law:?} cuts off {x:?}");
+                    let beyond = law.excess(&solution);
+                    let left = beyond - excess(&row, &solution);
+                    assert!(left < 30. * error, "{left} left of {law:?} at {width}");
+                }
+
+                let row = friction.closer(&node, 1.).unwrap();
+                // At the levels drawn, some flow may obey the law.
+                let fall = friction.source.at(&other).min - friction.target.at(&other).min;
+                for r in [resistance.min, 0.03, resistance.max] {
+                    let mut x = other;
+                    x[FLOW] = fall.signum() * (fall.abs() / r).sqrt();
+                    if ranges[FLOW].contains(x[FLOW]) {
+                        assert!(excess(&row, &x) <= 1e-9, "friction cuts off {x:?}");
+                    }
+                }
+                let left = friction.excess(&solution).max(0.) - excess(&row, &solution);
+                assert!(left < error, "{left} left of friction at {width}");
             }
         }
-        lines
-            .into_iter()
-            .max_by(|a, b| a.excess(x).total_cmp(&b.excess(x)))
-    }
-
-    /// `h_a − h_b − slope q ≤ limit`, or `≥`.
-    fn row(
-        &self,
-        [source, target]: [&(Affine, Affine, Bounds); 2],
-        slope: f64,
-        limit: f64,
-        above: bool,
-        scale: f64,
-    ) -> Cut {
-        let sign = if above { 1. } else { -1. };
-        let (from, to) = if above {
-            (&source.1, &target.0)
-        } else {
-            (&source.0, &target.1)
-        };
-        let fall = Affine::combine([(from, 1.), (to, -1.), (&self.flow, -slope)]);
-        let constant = fall.constant;
-        let pad = 1e-11 * (limit.abs() + constant.abs() + scale);
-        Cut {
-            terms: fall
-                .terms
-                .into_iter()
-                .map(|(v, a)| (v, sign * a / scale))
-                .collect(),
-            upper: (sign * (limit - constant) + pad) / scale,
-        }
-    }
-
-    pub fn division(&self, column: &impl Fn(VarId) -> Option<Bounds>) -> Option<Division> {
-        let (column, range) = self.flow.widest(column)?;
-        (range.max - range.min > 1e-7).then_some(Division { column, range })
     }
 }

@@ -43,7 +43,6 @@ fn bernstein(n: usize, i: usize, monomial: impl Fn(usize) -> f64) -> f64 {
         .sum()
 }
 
-#[derive(Clone)]
 struct Cell {
     flow: Bounds,
     head: Bounds,
@@ -52,7 +51,6 @@ struct Cell {
 }
 
 /// Generated power of one unit over its discharge and net-head range.
-#[derive(Clone)]
 pub(super) struct PowerSurface {
     unit: Unit,
     cells: Vec<Cell>,
@@ -67,14 +65,12 @@ pub(super) struct Reach {
     pub head: Bounds,
     pub resistance: f64,
     pub others: f64,
-    /// Highest head at any discharge.
-    pub cap: f64,
 }
 
 impl Reach {
     /// Highest head at discharge `q`; nonincreasing in `q`.
     pub fn top(&self, q: f64) -> f64 {
-        (self.head.max - self.resistance * (q + self.others).powi(2)).min(self.cap)
+        self.head.max - self.resistance * (q + self.others).powi(2)
     }
 }
 
@@ -89,20 +85,6 @@ pub(super) struct Plane {
 impl PowerSurface {
     /// `head` must cover every net head the unit can run at.
     pub fn new(unit: &Unit, flow: Bounds, head: Bounds) -> Self {
-        Self::divided(unit, flow, head, FLOW_CELLS, HEAD_CELLS)
-    }
-
-    /// The same power over a part of the ranges.
-    pub fn part(&self, flow: Bounds, head: Bounds) -> Self {
-        Self::divided(&self.unit, flow, head, 8, 4)
-    }
-
-    /// Loss in the unit's own waterway at discharge `q`, m.
-    pub fn drop(&self, q: f64) -> f64 {
-        self.loss * q * q
-    }
-
-    fn divided(unit: &Unit, flow: Bounds, head: Bounds, across: usize, up: usize) -> Self {
         let head = Bounds::new(head.min.max(0.), head.max.max(1e-6));
         let subdivide = |mut knots: Vec<f64>, range: Bounds, count: usize| {
             for i in 0..=count {
@@ -121,8 +103,8 @@ impl PowerSurface {
             Efficiency::Table(table) => curves::knots(table, flow, head),
             Efficiency::Quadratic { .. } => (vec![], vec![]),
         };
-        let flows = subdivide(flows, flow, across);
-        let heads = subdivide(heads, head, up);
+        let flows = subdivide(flows, flow, FLOW_CELLS);
+        let heads = subdivide(heads, head, HEAD_CELLS);
         let mut cells = Vec::with_capacity(flows.len() * heads.len());
         for q in flows.windows(2) {
             for n in heads.windows(2) {
@@ -362,7 +344,6 @@ mod tests {
             head: Bounds::new(gross, gross),
             resistance: 0.,
             others: 0.,
-            cap: f64::INFINITY,
         };
         let power = surface.power(20., gross, unit.power.max);
         let plane = surface.plane(&reach, unit.power.max, 0., 0.).unwrap();
@@ -386,7 +367,6 @@ mod tests {
                 head: Bounds::new(70., 128.),
                 resistance: 0.002,
                 others: 3.,
-                cap: f64::INFINITY,
             };
             let power = |q: f64, z: f64| {
                 unit.trial_power(q, z - unit.loss_factor * q * q)

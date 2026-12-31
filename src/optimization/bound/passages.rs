@@ -96,7 +96,6 @@ fn value(form: &LinearTerms<'_>, x: impl Fn(VarId) -> f64) -> f64 {
 }
 
 /// A passage at one gate position over one hydraulic step.
-#[derive(Clone)]
 pub(super) struct PassageStep {
     pub t: usize,
     pub flow: VarId,
