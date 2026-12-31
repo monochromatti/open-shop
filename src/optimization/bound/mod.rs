@@ -57,12 +57,13 @@ mod spill;
 mod surface;
 
 pub(crate) use dispatcher::Value;
-pub(crate) use income::{Known, UpperBound};
+pub(crate) use income::{CaseIncome, Known, UpperBound};
 pub(crate) use master::Candidate;
 
 pub(crate) use relaxation::StorageDomains;
 
-use crate::{Error, PreparedProblem, Schedule, SolveOptions, numerics::accuracy::INCOME};
+use crate::numerics::accuracy::{GAP_SHARE, INCOME, PHYSICAL, budget};
+use crate::{Error, PreparedProblem, Schedule, SolveOptions};
 use serde::{Deserialize, Serialize};
 
 /// A cold search needs a complete set of control decisions. A bound-only
@@ -82,9 +83,8 @@ pub(crate) enum Search<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct Compared<'a> {
     pub schedule: &'a Schedule,
-    /// `None` if its controls miss a limit there that finer steps resolve. The
-    /// bound does not concern the schedule then.
-    pub on_case: Option<f64>,
+    /// `None` if the bound does not concern the schedule.
+    pub on_case: Option<CaseIncome>,
 }
 
 impl Compared<'_> {
@@ -98,12 +98,9 @@ impl Compared<'_> {
 
 impl PreparedProblem<'_> {
     pub(crate) fn compared<'a>(&self, schedule: &'a Schedule) -> Compared<'a> {
-        let controls = schedule.controls();
-        let same_steps = controls.and_then(|controls| self.reconstruct(&controls));
-        let feasible = same_steps.ok().filter(|s| s.validation.feasible);
         Compared {
             schedule,
-            on_case: feasible.map(|s| s.objective),
+            on_case: CaseIncome::of(self, schedule),
         }
     }
 }
@@ -160,13 +157,28 @@ impl Goal {
         }
     }
 
-    pub fn reached(self, upper: UpperBound, income: Option<f64>) -> bool {
-        income.is_some_and(|v| relative_gap(upper.income(), v) <= self.gap)
+    /// Largest upper bound that is close enough to an income. Linear programs hold
+    /// their rows to a tolerance, so they prove nothing closer than that.
+    pub fn enough(self, best: CaseIncome) -> f64 {
+        // Slightly inside the gap, which is computed again from the result.
+        let gap = ((1. - PHYSICAL) * self.gap).max(PHYSICAL);
+        best.income() + gap * size(best.income())
+    }
+
+    pub fn reached(self, upper: UpperBound, best: Option<CaseIncome>) -> bool {
+        best.is_some_and(|best| upper.income() <= self.enough(best))
+    }
+
+    /// Relative accuracy of linear programs that use a share of what the laws may
+    /// overstate.
+    fn finest(self) -> f64 {
+        GAP_SHARE * budget(self.gap, 1.)
     }
 }
 
-fn relative_gap(upper: f64, value: f64) -> f64 {
-    (upper - value) / value.abs().max(1.)
+/// What a relative gap relates to.
+fn size(income: f64) -> f64 {
+    income.abs().max(1.)
 }
 
 /// Scope of the objective bound. Case-level prescriptions apply in either scope.
@@ -227,7 +239,7 @@ impl ObjectiveBound {
         relaxation: &Relaxation,
     ) -> Result<Self, Error> {
         let mut upper_bound = relaxation.upper_bound.income();
-        let value = compared.on_case;
+        let value = compared.on_case.map(CaseIncome::income);
         if let Some(value) = value {
             let accuracy = INCOME * (1e-3 * model.income_unit() + upper_bound.abs());
             if value - upper_bound > accuracy {
@@ -245,7 +257,7 @@ impl ObjectiveBound {
             gap: value.map(|value| Gap {
                 objective: value,
                 absolute: upper_bound - value,
-                relative: relative_gap(upper_bound, value),
+                relative: (upper_bound - value) / size(value),
             }),
         })
     }

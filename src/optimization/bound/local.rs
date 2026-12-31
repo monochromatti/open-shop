@@ -16,7 +16,7 @@
 //! there. They meet the law where the ranges shrink to a point, so dividing them
 //! again and again closes the distance to the physics.
 
-use super::cuts::Cut;
+use super::cuts::Inequality;
 use super::energy::level_lines;
 use super::relaxation::{storage_residual_bounds, tunnel_residual_bounds};
 use super::scip::{LocalCut, Node};
@@ -109,10 +109,12 @@ impl Curve {
                 let slope = secant(low, high);
                 let error = storage_residual_bounds(curve, range, min, low, slope);
                 let least = error.min + low - zero - slope * min;
-                let above = level_lines(curve, range).into_iter().map(|(v, h, slope)| {
-                    let most = h - zero - slope * v;
-                    (slope, Bounds::new(f64::NEG_INFINITY, most))
-                });
+                let above = level_lines(curve, range, x)
+                    .into_iter()
+                    .map(|(v, h, slope)| {
+                        let most = h - zero - slope * v;
+                        (slope, Bounds::new(f64::NEG_INFINITY, most))
+                    });
                 let below = (slope, Bounds::new(least, f64::INFINITY));
                 above.chain([below]).collect()
             }
@@ -166,15 +168,14 @@ pub(super) struct Law {
     pub chosen: Option<(VarId, Bounds)>,
     /// Unit of `y` in the rows.
     pub scale: f64,
-    /// Most income from an error of one unit of the rows, in currency.
-    pub worth: f64,
-    /// The flow, in m³/s, for which `y` is a head: then `worth` is that of 1 m³/s.
-    pub through: Option<VariableForm>,
+    /// Most income from an error of one unit of the rows, in currency. The sign
+    /// has no meaning. An error in head is worth the flow that moves at it.
+    pub worth: VariableForm,
 }
 
 impl Law {
     /// Planes around the law over all that the case allows.
-    pub fn planes(&self) -> Vec<Cut> {
+    pub fn planes(&self) -> Vec<Inequality> {
         self.rows(None)
     }
 
@@ -189,10 +190,10 @@ impl Law {
     /// currency.
     pub fn taken(&self, region: &Region) -> f64 {
         let excess = self.most_violated(region).map_or(0., |(_, excess)| excess);
-        excess.max(0.) * self.income(&region.point)
+        excess.max(0.) * self.worth_at(&region.point)
     }
 
-    fn most_violated(&self, node: &Region) -> Option<(Cut, f64)> {
+    fn most_violated(&self, node: &Region) -> Option<(Inequality, f64)> {
         let rows = self.rows(Some(node)).into_iter().map(|row| {
             let excess = row.excess(|v| node.point[v.index()]);
             (row, excess)
@@ -200,7 +201,7 @@ impl Law {
         rows.max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    fn rows(&self, node: Option<&Region>) -> Vec<Cut> {
+    fn rows(&self, node: Option<&Region>) -> Vec<Inequality> {
         let planes: Vec<(VariableForm, Bounds)> = match &self.shape {
             // y ≤ q c + (h − c) l     (c, l) = (h_min, q_max), (h_max, q_min)
             // y ≥ q c + (h − c) l     (c, l) = (h_min, q_min), (h_max, q_max)
@@ -226,7 +227,7 @@ impl Law {
                     let (form, range) = (form.clone(), x.range);
                     Argument { form, range }.within(node)
                 });
-                let hull = corners.reduce(|a, b| Bounds::new(a.min.min(b.min), a.max.max(b.max)));
+                let hull = corners.reduce(Bounds::hull);
                 let range = hull.unwrap_or_else(|| x.within(node));
                 let middle = (range.min + range.max) / 2.;
                 let at = node.map_or(middle, |node| x.form.value(&node.point));
@@ -248,16 +249,18 @@ impl Law {
     }
 
     /// `form ≤ limit` where the law applies, else `form ≤ free`.
-    fn row(&self, form: VariableForm, limit: f64, free: f64) -> Cut {
+    fn row(&self, form: VariableForm, limit: f64, free: f64) -> Inequality {
         let size = limit.abs() + form.constant.abs() + self.scale;
         let terms = form.coefficients.iter();
-        let mut terms: Vec<_> = terms.map(|(&i, &a)| (column(i), a / self.scale)).collect();
+        let mut terms: Vec<_> = terms
+            .map(|(&i, &a)| (column_id(i), a / self.scale))
+            .collect();
         let mut upper = limit;
         if let Some((chosen, _)) = self.chosen {
             terms.push((chosen, (free - limit) / self.scale));
             upper = free;
         }
-        Cut {
+        Inequality {
             terms,
             upper: (upper - form.constant + ROUNDING * size) / self.scale,
         }
@@ -283,10 +286,14 @@ impl Law {
         (y - allowed.max).max(allowed.min - y) / self.scale
     }
 
+    /// Most income from the error of the law at a point, in currency.
+    pub fn error(&self, point: &[f64]) -> f64 {
+        self.excess(point).max(0.) * self.worth_at(point)
+    }
+
     /// Most income from an excess of one unit at a point, in currency.
-    pub fn income(&self, point: &[f64]) -> f64 {
-        let flow = self.through.as_ref();
-        self.worth * flow.map_or(1., |flow| flow.value(point).abs())
+    pub fn worth_at(&self, point: &[f64]) -> f64 {
+        self.worth.value(point).abs()
     }
 
     /// What the law depends on. The narrower its ranges, the closer the planes.
@@ -304,7 +311,7 @@ impl Law {
     }
 }
 
-pub(super) fn column(index: usize) -> VarId {
+pub(super) fn column_id(index: usize) -> VarId {
     VarId(u32::try_from(index).expect("a model has fewer columns"))
 }
 
@@ -372,8 +379,7 @@ mod tests {
                 shape,
                 chosen: None,
                 scale: 1.,
-                worth: 1.,
-                through: None,
+                worth: VariableForm::constant(1.),
             };
             for width in [1., 0.3, 1e-4] {
                 for _ in 0..200 {

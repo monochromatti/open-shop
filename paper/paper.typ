@@ -1302,7 +1302,7 @@ Its controls therefore provide a starting trajectory after reconstruction
 with the current inputs. Without an earlier schedule, the first plans come from
 the search itself.
 
-The tree has a node for every set of fixed decisions it explores, and each node
+Each node of the tree has fixed some decisions and narrowed some ranges, and
 needs a bound. A linear program suits this: after a branch changes a few
 ranges, it can be solved again from the previous solution. The search
 relaxation is a linear program with the integer decisions of the operating
@@ -1328,8 +1328,9 @@ since only that one limits the result.
   range of a volume, flow or head below the plan. For each such range we draw the
   planes again on the half that holds the solution. The income by which they cut
   off the solution, summed over the laws, tells what the division gains at least there,
-  and we take the range with the largest sum. Otherwise the plan leaves the tree and
-  its bound stays in the reported gap.
+  and we take the range with the largest sum. If no division cuts off the solution, we
+  take the range whose laws err by the most income. Otherwise, or if another plan left with
+  a bound as high, the plan leaves the tree and its bound stays in the reported gap.
 
 An error of a law is counted as income at the highest price. An error in head counts
 for the flow that moves at that head in the solution, so it costs nothing where no water
@@ -1483,7 +1484,7 @@ decisions free and fixing the others as in the best plan, on several threads.
 Several plans are dispatched at once, one on each processor besides the one
 that searches the tree. The starting point of a dispatch is the relaxation's own trajectory, which already respects
 friction and the loss of head as reservoirs empty. Each verified income
-raises the value that a node must exceed.
+on the time steps of the case raises the value that a node must exceed.
 
 Once division stops, a dispatched plan leaves its subtree. Let $z$ collect the binary decisions
 and $overline(z)$ their values in the plan. The inequality
@@ -3047,7 +3048,7 @@ the bound is wanted, we narrow the ranges with them again and repeat while $U$
 falls by more than a tenth of its distance to $L$.
 
 At the root of the search tree, linear programs then find the least and greatest value
-of each volume, flow and head in the relaxation with the added row "income is
+of each volume, flow and head whose laws still err by more than their part, in the relaxation with the added row "income is
 at least the best verified one plus the requested gap". A schedule outside these ranges
 cannot improve on the best one by more than that gap.
 

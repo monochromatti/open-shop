@@ -21,6 +21,7 @@
 
 use super::{
     completion,
+    income::CaseIncome,
     linearized::Linearization,
     master::{Candidate, CommandColumns},
     program::Program,
@@ -34,19 +35,26 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
-/// Greatest incomes of verified schedules, in currency. `None` without one.
+/// Greatest incomes of verified schedules. `None` without one.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Value {
-    /// On the steps of each schedule, which can be finer than those of the case.
+    /// On the steps of each schedule, which can be finer than those of the case,
+    /// in currency.
     pub income: Option<f64>,
-    /// On the steps of the case, which the upper bound concerns. Only this income
-    /// may end the search or part of the tree.
-    pub on_case: Option<f64>,
+    pub on_case: Option<CaseIncome>,
 }
 
 impl Value {
+    /// The income that better schedules exceed. It is the one that the bound
+    /// concerns, if there is one, as a higher one makes the bound looser.
+    pub fn to_exceed(self) -> Option<f64> {
+        self.on_case.map(CaseIncome::income).or(self.income)
+    }
+
     pub fn max(self, other: Self) -> Self {
-        let greatest = |a: Option<f64>, b| a.into_iter().chain(b).reduce(f64::max);
+        fn greatest<T: PartialOrd>(a: T, b: T) -> T {
+            if a < b { b } else { a }
+        }
         Self {
             income: greatest(self.income, other.income),
             on_case: greatest(self.on_case, other.on_case),
@@ -268,8 +276,6 @@ impl Planner<'_> {
 pub(super) struct Dispatcher {
     work: Arc<Work>,
     threads: usize,
-    /// Currency per unit of the master's objective.
-    pub scale: f64,
 }
 
 impl Dispatcher {
@@ -323,11 +329,7 @@ impl Dispatcher {
                 }
             });
         }
-        Self {
-            work,
-            threads,
-            scale,
-        }
+        Self { work, threads }
     }
 
     /// Queue a plan to be valued.
@@ -358,20 +360,10 @@ impl Dispatcher {
         self.work.lock().best
     }
 
-    /// Greatest income on the steps of the case in units of the master's
-    /// objective, or −∞.
-    pub fn on_case(&self) -> f64 {
-        self.scaled(self.found())
-    }
-
-    fn scaled(&self, value: Value) -> f64 {
-        value.on_case.map_or(f64::NEG_INFINITY, |v| v / self.scale)
-    }
-
-    /// Wait for all work but the turns of stations, or until an
-    /// income of [`Self::on_case`] is `enough`.
-    pub fn finish(&self, enough: impl Fn(f64) -> bool) -> Result<(), Error> {
-        let busy = |q: &mut Queue| !q.closed && q.pending() > 0 && !enough(self.scaled(q.best));
+    /// Wait for all work but the turns of stations, or until the incomes are
+    /// `enough`.
+    pub fn finish(&self, enough: impl Fn(Value) -> bool) -> Result<(), Error> {
+        let busy = |q: &mut Queue| !q.closed && q.pending() > 0 && !enough(q.best);
         let queue = self.work.changed.wait_while(self.work.lock(), busy);
         if queue.unwrap().closed {
             return Err(Error::Solver("a dispatch thread ended".into()));

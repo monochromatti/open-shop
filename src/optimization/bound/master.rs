@@ -4,7 +4,7 @@
 use super::relaxation::StorageDomains;
 use super::{
     curves,
-    cuts::{Cut, Exclusion},
+    cuts::{Exclusion, Inequality},
     gates::{Gates, Position},
     program::Program,
 };
@@ -512,7 +512,7 @@ impl CommandColumns {
             });
         let states: Vec<_> = states.chain(gates).collect();
         let on = states.iter().filter(|(_, on)| *on).count();
-        Exclusion(Cut {
+        Exclusion(Inequality {
             terms: states
                 .into_iter()
                 .map(|(v, on)| (v, if on { 1. } else { -1. }))

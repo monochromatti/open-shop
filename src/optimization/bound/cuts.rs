@@ -22,29 +22,35 @@ use piqp::{CscMatrix, Problem};
 /// waits for separation.
 const INITIAL_LOSS: f64 = 5.;
 
-/// `Σ terms ≤ upper`, which every schedule of the case obeys. A row that holds
-/// at a node of the tree only is a [`LocalCut`](super::scip::LocalCut).
-pub(super) struct Cut {
+/// `Σ terms ≤ upper`. It says nothing about where it holds, so it can be added
+/// nowhere before that is declared: as a [`Cut`] of the whole case, or below a
+/// node of the tree with [`Node::confine`](super::scip::Node::confine).
+pub(super) struct Inequality {
     pub terms: Vec<(VarId, f64)>,
     pub upper: f64,
 }
 
-impl Cut {
+/// A row that every schedule of the case obeys.
+pub(super) struct Cut(pub Inequality);
+
+impl Inequality {
     /// `Σ terms − upper` at a point.
     pub fn excess(&self, x: impl Fn(VarId) -> f64) -> f64 {
         self.terms.iter().map(|&(v, a)| a * x(v)).sum::<f64>() - self.upper
     }
 
-    /// The sum on the left, or `None` without terms.
-    pub fn sum<'m>(&self, model: &'m Model) -> Option<Expr<'m>> {
+    /// Add the row to a model, unless it has no terms.
+    pub fn add(self, model: &Model) {
         let terms = self.terms.iter();
         let terms = terms.map(|&(v, a)| model.variable_handle(v) * a);
-        terms.reduce(|a, b| a + b).map(Into::into)
+        if let Some(sum) = terms.reduce(|a, b| a + b) {
+            constraint!(model, sum <= self.upper);
+        }
     }
 }
 
 /// The row that every plan but some obeys. It bounds nothing by itself.
-pub(super) struct Exclusion(pub Cut);
+pub(super) struct Exclusion(pub Inequality);
 
 pub(super) struct UnitStep {
     pub power: VarId,
@@ -129,7 +135,7 @@ impl EnergyRows {
         let laws = self
             .laws
             .iter()
-            .map(|law| (law, PHYSICAL.max(part / law.income(point))));
+            .map(|law| (law, PHYSICAL.max(part / law.worth_at(point))));
         laws.filter(|(law, tolerance)| law.excess(point) > *tolerance)
             .collect()
     }
@@ -176,7 +182,7 @@ impl EnergyRows {
                 rows.extend(self.violated_station_plane(units, t, &x, excess(t)));
             }
         }
-        rows
+        rows.into_iter().map(Cut).collect()
     }
 
     /// Tangents at the capacity and part loads, and planes at three loads of
@@ -241,14 +247,14 @@ impl EnergyRows {
                 rows.extend(unit.join().expect("power planes"));
             }
         });
-        rows
+        rows.into_iter().map(Cut).collect()
     }
 
     /// `P ≤ α (x − outlet q) + a q + c · on`, with heads above the outlet.
-    fn plane_row(&self, unit: &UnitRows, step: &UnitStep, outlet: f64, plane: Plane) -> Cut {
+    fn plane_row(&self, unit: &UnitRows, step: &UnitStep, outlet: f64, plane: Plane) -> Inequality {
         let s = unit.power_scale;
         let slope = plane.flow - plane.energy * outlet;
-        Cut {
+        Inequality {
             terms: vec![
                 (step.power, 1.),
                 (step.energy, -plane.energy * self.energy_scale / s),
@@ -269,7 +275,7 @@ impl EnergyRows {
         outlet: f64,
         x: impl Fn(VarId) -> f64,
         tolerance: f64,
-    ) -> Option<Cut> {
+    ) -> Option<Inequality> {
         const FLOWS: usize = 40;
         const HEADS: usize = 12;
         let on = x(step.on);
@@ -360,7 +366,7 @@ impl EnergyRows {
         t: usize,
         x: impl Fn(VarId) -> f64,
         tolerance: f64,
-    ) -> Option<Cut> {
+    ) -> Option<Inequality> {
         const BINS: usize = 48;
         let members: Vec<_> = units
             .iter()
@@ -473,7 +479,7 @@ impl EnergyRows {
                 (step.on, -each[i] / scale),
             ]);
         }
-        Some(Cut {
+        Some(Inequality {
             terms,
             upper: (common + margin) / scale,
         })
@@ -487,7 +493,7 @@ impl EnergyRows {
         units: &Supplied,
         x: impl Fn(VarId) -> f64,
         tolerance: f64,
-    ) -> Option<Cut> {
+    ) -> Option<Inequality> {
         let running: f64 = units.on.iter().map(|&on| x(on)).sum();
         let flow = x(step.flow) * self.flow_scale;
         if running < PHYSICAL || flow.abs() < PHYSICAL {
@@ -499,18 +505,18 @@ impl EnergyRows {
     }
 
     /// `loss ≥ a |Q| − c₀ − c₁ Σ on`, the line of `Supplied::friction`.
-    fn supply_row(&self, step: &TunnelStep, units: &Supplied, k: usize, q: f64) -> Cut {
+    fn supply_row(&self, step: &TunnelStep, units: &Supplied, k: usize, q: f64) -> Inequality {
         let r = step.resistance / self.energy_scale;
         let [a, idle, each] = units.friction(r, k, q.abs());
         let flow = (step.flow, a.copysign(q) * self.flow_scale);
         let on = units.on.iter().map(|&on| (on, -each));
-        Cut {
+        Inequality {
             terms: [flow, (step.loss, -1.)].into_iter().chain(on).collect(),
             upper: idle,
         }
     }
 
-    fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Cut {
+    fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Inequality {
         // R|Q|³ ≥ 3 R q|q| Q − 2 R |q|³, with equality at Q = q. A gate
         // position not chosen carries no water, which scales the constant.
         let r = step.resistance / self.energy_scale;
@@ -526,7 +532,7 @@ impl EnergyRows {
             }
             None => constant,
         };
-        Cut { terms, upper }
+        Inequality { terms, upper }
     }
 }
 

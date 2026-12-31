@@ -140,7 +140,7 @@ fn nearest_plan(
 #[cfg(test)]
 mod tests {
     use super::{
-        super::cuts::{Cut, Exclusion},
+        super::cuts::{Exclusion, Inequality},
         *,
     };
     use oximo::prelude::*;
@@ -169,7 +169,7 @@ mod tests {
         ) {
             let on: Vec<_> = plan.iter().map(|x| *x > 0.5).collect();
             let others = (0..3).map(|t| (VarId(t), if on[t as usize] { 1. } else { -1. }));
-            program.exclude(Exclusion(Cut {
+            program.exclude(Exclusion(Inequality {
                 terms: others.collect(),
                 upper: on.iter().filter(|on| **on).count() as f64 - 1.,
             }));
@@ -205,7 +205,7 @@ mod tests {
         // Excluding (a = 1, b = 0) via `a - b <= 0` makes deciding a = 1 force
         // both b >= 1 and b <= 0, causing a conflict so quick_round returns None.
         let mut excluded = program.clone();
-        excluded.exclude(Exclusion(Cut {
+        excluded.exclude(Exclusion(Inequality {
             terms: vec![(VarId(0), 1.0), (VarId(1), -1.0)],
             upper: 0.0,
         }));

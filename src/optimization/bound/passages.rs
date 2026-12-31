@@ -42,8 +42,8 @@
 //!   Q ≤ α H_s + β H_r + γ − (1 − w) m.
 //! ```
 
-use super::cuts::Cut;
-use super::local::column;
+use super::cuts::Inequality;
+use super::local::column_id;
 use crate::Bounds;
 use crate::hydraulics::passage::{PassageLaw, PreparedPassage};
 use crate::numerics::{VariableForm, accuracy::PHYSICAL};
@@ -115,7 +115,7 @@ impl PassageStep {
     /// Planes that are close in the middle and at the ends of the levels and,
     /// between two bodies of water, where their levels nearly meet: there the
     /// flow changes most with the levels, as `√ΔH`.
-    pub fn initial(&self, scale: f64) -> Vec<Cut> {
+    pub fn initial(&self, scale: f64) -> Vec<Inequality> {
         let (wide, narrow) = self.laws();
         let middle = |b: Bounds| (b.min + b.max) / 2.;
         let mut rows = Vec::new();
@@ -149,7 +149,12 @@ impl PassageStep {
 
     /// The planes that a point of the master exceeds by more than `tolerance`,
     /// in m³/s. `scale` is the unit of the flow column.
-    pub fn violated(&self, x: impl Fn(VarId) -> f64, scale: f64, tolerance: f64) -> Vec<Cut> {
+    pub fn violated(
+        &self,
+        x: impl Fn(VarId) -> f64,
+        scale: f64,
+        tolerance: f64,
+    ) -> Vec<Inequality> {
         let share = self.chosen.map_or(1., &x);
         if share < PHYSICAL {
             return vec![];
@@ -163,7 +168,7 @@ impl PassageStep {
                 let (supplying, receiving) = side.ends;
                 let levels = [supplying, receiving].map(|end| {
                     let terms = end.level.coefficients.iter();
-                    end.level.constant + terms.map(|(&i, &a)| a * x(column(i))).sum::<f64>()
+                    end.level.constant + terms.map(|(&i, &a)| a * x(column_id(i))).sum::<f64>()
                 });
                 if side.attains(
                     (flow - tolerance) / share,
@@ -184,12 +189,12 @@ impl PassageStep {
         (supplying, receiving): (&End, &End),
         sign: f64,
         scale: f64,
-    ) -> Cut {
+    ) -> Inequality {
         let mut terms = vec![(self.flow, sign)];
         let mut upper = plane.constant;
         for (slope, end) in [(plane.supply, supplying), (plane.receive, receiving)] {
             let coefficients = end.level.coefficients.iter();
-            terms.extend(coefficients.map(|(&i, &a)| (column(i), -slope * a / scale)));
+            terms.extend(coefficients.map(|(&i, &a)| (column_id(i), -slope * a / scale)));
             upper += slope * end.level.constant;
         }
         if let Some(chosen) = self.chosen {
@@ -207,7 +212,7 @@ impl PassageStep {
             }
             same
         });
-        Cut {
+        Inequality {
             terms,
             upper: upper / scale,
         }

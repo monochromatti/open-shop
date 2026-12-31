@@ -56,8 +56,7 @@ use std::cell::RefCell;
 fn flow_range(rated: Bounds, always: bool, branches: &[Branch<'_>]) -> Bounds {
     let closed = (!always).then_some(Bounds::new(0., 0.));
     let ranges = branches.iter().map(|b| b.range).chain(closed);
-    let union = |a: Bounds, b: Bounds| Bounds::new(a.min.min(b.min), a.max.max(b.max));
-    let Some(range) = ranges.reduce(union).filter(|_| !branches.is_empty()) else {
+    let Some(range) = ranges.reduce(Bounds::hull).filter(|_| !branches.is_empty()) else {
         return Bounds::new(0., 0.);
     };
     let (min, max) = (range.min.max(rated.min), range.max.min(rated.max));
@@ -103,8 +102,9 @@ pub(super) fn column<'m>(model: &'m Model, range: Bounds) -> Result<Expr<'m>, Er
 }
 
 /// Lines `(volume, level, slope)` above the level curve on a volume range:
-/// the upper hull of a table, tangents to a concave parabola, else the chord.
-pub(super) fn level_lines(curve: &StorageCurve, range: Bounds) -> Vec<(f64, f64, f64)> {
+/// the upper hull of a table, tangents to a concave parabola at the ends and at
+/// `x`, else the chord.
+pub(super) fn level_lines(curve: &StorageCurve, range: Bounds, x: f64) -> Vec<(f64, f64, f64)> {
     let level = |v: f64| curve.trial_level(v);
     if range.max <= range.min {
         return vec![(range.min, level(range.min), 0.)];
@@ -117,11 +117,8 @@ pub(super) fn level_lines(curve: &StorageCurve, range: Bounds) -> Vec<(f64, f64,
     } = curve
         && *curvature < 0.
     {
-        return [0., 0.5, 1.]
-            .map(|f| {
-                let v = range.min + f * (range.max - range.min);
-                (v, level(v), slope + 2. * curvature * (v - reference_volume))
-            })
+        return [range.min, x, range.max]
+            .map(|v| (v, level(v), slope + 2. * curvature * (v - reference_volume)))
             .to_vec();
     }
     let knots = match curve {
@@ -421,9 +418,7 @@ impl<'a, 'm> Account<'a, 'm> {
     /// Keep a law for the tree and add its planes over all that the case allows.
     fn hold(&self, law: Law) {
         for plane in law.planes() {
-            if let Some(sum) = plane.sum(self.model) {
-                constraint!(self.model, sum <= plane.upper);
-            }
+            plane.add(self.model);
         }
         self.laws.borrow_mut().push(law);
     }
@@ -446,8 +441,7 @@ impl<'a, 'm> Account<'a, 'm> {
             },
             chosen: None,
             scale: self.s,
-            worth: self.worth(t) * self.s,
-            through: None,
+            worth: VariableForm::constant(self.worth(t) * self.s),
         });
         Ok(())
     }
@@ -489,10 +483,10 @@ impl<'a, 'm> Account<'a, 'm> {
         let mut flow = Bounds::new(f64::INFINITY, 0.);
         for (reach, &j) in self.domains.iter().zip(&problem.mesh.interval) {
             let n = problem.unit_head_from_nodes(g, j, reach[a], reach[b]);
-            head = Bounds::new(head.min.min(n.min), head.max.max(n.max));
+            head = head.hull(n);
             let q = problem.unit_discharge_bounds(g, j);
             if q.min <= q.max && q.max > 0. {
-                flow = Bounds::new(flow.min.min(q.min), flow.max.max(q.max));
+                flow = flow.hull(q);
             }
         }
         (flow.max > 0.).then(|| UnitRows {
@@ -716,8 +710,9 @@ impl<'a, 'm> Account<'a, 'm> {
                     },
                     chosen: branch.chosen.map(|chosen| (chosen, drop)),
                     scale: unit,
-                    worth: self.worth(t) * unit,
-                    through: Some(self.form(branch.flow * branch.flow_scale)?),
+                    worth: self
+                        .form(branch.flow * branch.flow_scale)?
+                        .scaled(self.worth(t) * unit),
                 });
             }
             let share = if several {
@@ -865,8 +860,7 @@ impl<'a, 'm> Account<'a, 'm> {
             },
             chosen: None,
             scale: unit,
-            worth: self.worth(t) * unit,
-            through: Some(self.form(through)?),
+            worth: self.form(through)?.scaled(self.worth(t) * unit),
         });
         Ok(Head { h, range })
     }
@@ -908,8 +902,7 @@ impl<'a, 'm> Account<'a, 'm> {
                     chosen: None,
                     scale: unit,
                     // One m³ falling one metre yields `WATER_WEIGHT / 3600` MWh.
-                    worth: price * WATER_WEIGHT / 3600. * unit,
-                    through: None,
+                    worth: VariableForm::constant(price * WATER_WEIGHT / 3600. * unit),
                 });
                 for k in 0..=6 {
                     let at = range.min + (range.max - range.min) * f64::from(k) / 6.;

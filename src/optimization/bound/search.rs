@@ -23,22 +23,23 @@
 //!
 //! No approximation is refined beyond the requested gap. All laws together may
 //! overstate income by a share of it, and each law by an equal part. A plan
-//! leaves the tree once it breaks no law by more. Local dispatch does not prove
-//! that the plan has no better flows, so the bound of its node then stays in the
-//! reported upper bound.
+//! leaves the tree once it breaks no law by more, at once if no gap was asked for
+//! or if another left with a bound as high. Local dispatch does not prove that the
+//! plan has no better flows, so the bound of its node then stays in the reported
+//! upper bound.
 
 use super::{
     Goal,
-    cuts::{Cut, EnergyRows, Exclusion},
-    dispatcher::{Dispatcher, Start},
-    income::{UpperBound, smallest},
+    cuts::{EnergyRows, Exclusion, Inequality},
+    dispatcher::{Dispatcher, Start, Value},
+    income::{CaseIncome, Objective, UpperBound, smallest},
     local::Law,
     master::CommandColumns,
     model::Cuts,
     program::Program,
     scip::{Handled, Node, halves, narrow, set_cutoff},
 };
-use crate::numerics::accuracy::{GAP_SHARE, LINEAR, PHYSICAL, budget};
+use crate::numerics::accuracy::{LINEAR, PHYSICAL, budget};
 use crate::{Error, deadline::Deadline};
 use oximo::{
     ScipOptions, ScipSetting,
@@ -70,36 +71,53 @@ struct State {
     cost_offset: f64,
     count: usize,
     dispatcher: Dispatcher,
-    /// Largest bound of a complete plan that left the tree by [`Self::leave`].
+    /// Largest bound of anything that left the tree: targets at which nodes were cut
+    /// off, and complete plans.
     removed: f64,
     goal: Goal,
-    /// The node visited last, and its bound before the latest rows.
-    node: usize,
-    cut: f64,
-    /// Bound of the root before its ranges were narrowed last, for the target
-    /// `narrowed_to`.
-    narrowed: f64,
-    narrowed_to: f64,
+    objective: Objective,
+    /// Rows added to one node.
+    cutting: Rounds<usize>,
+    /// Ranges narrowed at the root for one target.
+    narrowing: Rounds<f64>,
     /// When the root stops narrowing ranges.
     narrow_until: Instant,
 }
 
-/// The bound at which a search may stop, given the best income. The linear
-/// programs hold their rows to a tolerance, so they cannot prove a schedule
-/// optimal more closely than that.
-fn target(best: f64, gap: f64) -> f64 {
-    if best.is_finite() {
-        // Slightly inside the gap, which is computed again in other units.
-        best + ((1. - PHYSICAL) * gap).max(PHYSICAL) * best.abs()
-    } else {
-        f64::NEG_INFINITY
+/// Steps that lower a bound one after the other, all at one node or for one target.
+struct Rounds<K> {
+    of: Option<K>,
+    last: f64,
+}
+
+impl<K: PartialEq> Rounds<K> {
+    const NONE: Self = Self {
+        of: None,
+        last: f64::INFINITY,
+    };
+
+    /// Whether to take another step at `bound`: if it is the first one for `of`, or
+    /// if the last one lowered the bound by more than `least`.
+    fn another(&mut self, of: K, bound: f64, least: f64) -> bool {
+        if self.of.as_ref() != Some(&of) {
+            *self = Self {
+                of: Some(of),
+                ..Self::NONE
+            };
+        }
+        let pays = self.last - bound > least;
+        if pays {
+            self.last = bound;
+        }
+        pays
     }
 }
 
 impl State {
-    /// The bound at which the search may stop.
-    fn target(&self) -> f64 {
-        target(self.dispatcher.on_case(), self.goal.gap)
+    /// The bound at which the search may stop with these incomes.
+    fn target(&self, best: Value) -> Option<f64> {
+        let enough = best.on_case.map(|v| self.goal.enough(v));
+        enough.map(|income| self.objective.reaching(income))
     }
 
     /// The objective of the master at a point.
@@ -111,7 +129,6 @@ impl State {
     /// their part of `budget`, each with these laws.
     fn undivided(&self, node: &Node, budget: f64) -> BTreeMap<usize, Vec<&Law>> {
         let mut columns = BTreeMap::<_, Vec<_>>::new();
-        let budget = budget * self.dispatcher.scale;
         for (law, _) in self.energy.exceeded(&node.region.point, budget) {
             for i in law.columns() {
                 columns.entry(i).or_default().push(law);
@@ -122,23 +139,21 @@ impl State {
     }
 
     /// The column whose laws take the most income from a node's solution once its
-    /// range is halved, or the widest if none takes any. `None` if every law is
-    /// close enough. Ranges halve, so the divisions of a plan come to an end.
+    /// range is halved. If none takes any, the one whose laws err by most income.
+    /// `None` if every law is close enough. Ranges halve, so the divisions of a plan
+    /// come to an end.
     fn division(&self, node: &Node, budget: f64) -> Option<usize> {
         let mut half = node.region.clone();
-        let taken = self.undivided(node, budget).into_iter().map(|(i, laws)| {
+        let gains = self.undivided(node, budget).into_iter().map(|(i, laws)| {
             let range = half.ranges[i];
             let [low, high] = halves(range);
             half.ranges[i] = if half.point[i] < low.max { low } else { high };
             let taken: f64 = laws.iter().map(|law| law.taken(&half)).sum();
             half.ranges[i] = range;
-            (i, taken)
+            let error: f64 = laws.iter().map(|law| law.error(&half.point)).sum();
+            (i, [taken, error])
         });
-        let width = |i: usize| node.region.width(i);
-        let most = taken.max_by(|a, b| {
-            let widths = width(a.0).total_cmp(&width(b.0));
-            a.1.total_cmp(&b.1).then(widths)
-        });
+        let most = gains.max_by(|(_, a), (_, b)| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
         most.map(|(i, _)| i)
     }
 
@@ -150,19 +165,12 @@ impl State {
         node: &Node,
         budget: f64,
     ) -> Result<Option<Handled>, SolverError> {
-        let budget = budget * self.dispatcher.scale;
         let laws = self.energy.exceeded(&node.region.point, budget);
         let closer = laws
             .into_iter()
-            .filter_map(|(law, excess)| law.closer(node, excess));
+            .filter_map(|(law, tolerance)| law.closer(node, tolerance));
         let everywhere = (self.energy).violated(|v| node.region.point[v.index()], budget);
         node.add(solver, everywhere, closer.collect())
-    }
-
-    /// Income by which the laws may be exceeded.
-    fn budget(&self, bound: f64) -> f64 {
-        let best = self.dispatcher.on_case();
-        budget(self.goal.gap, if best.is_finite() { best } else { bound })
     }
 
     /// Take the complete plan of a node out of its subtree and keep its
@@ -187,12 +195,12 @@ impl State {
         &self,
         context: &ScipContext<'_>,
         node: &Node,
-        budget: f64,
+        (budget, target): (f64, f64),
     ) -> Result<Option<Handled>, SolverError> {
         let columns = self.undivided(node, budget).into_keys();
-        let income = Cut {
+        let income = Inequality {
             terms: self.cost.iter().map(|&(v, c)| (v, -c)).collect(),
-            upper: self.cost_offset - self.target(),
+            upper: self.cost_offset - target,
         };
         narrow(context, columns, &income, self.narrow_until)
     }
@@ -200,25 +208,26 @@ impl State {
     fn visit(&mut self, solver: &mut ScipConstraintContext<'_>) -> Result<Handled, SolverError> {
         let node = Node::visited(&solver.context, self.count)?;
         let x = |v: VarId| node.region.point[v.index()];
-        let (bound, target) = (self.value(x), self.target());
-        if target.is_finite() {
+        let best = self.dispatcher.found();
+        let (bound, target) = (self.value(x), self.target(best));
+        if let Some(target) = target {
+            self.removed = self.removed.max(target);
+            if bound <= target {
+                return Ok(node.cut_off());
+            }
+            // SCIP cuts off nodes there as well.
             set_cutoff(&solver.context, target)?;
-        }
-        if bound <= target {
-            return Ok(node.cut_off());
         }
 
         // Rows and narrower ranges pay as long as they lower the bound by more
         // than the laws may overstate it.
-        let budget = self.budget(bound);
-        if self.node != node.number() {
-            (self.node, self.cut) = (node.number(), f64::INFINITY);
-        }
-        if self.cut - bound > budget {
-            self.cut = bound;
-            if let Some(handled) = self.cut(solver, &node, budget)? {
-                return Ok(handled);
-            }
+        let unit = self.objective.unit;
+        let income = best.on_case.map_or(bound * unit, CaseIncome::income);
+        let budget = budget(self.goal.gap, income);
+        if (self.cutting).another(node.number(), bound, budget / unit)
+            && let Some(handled) = self.cut(solver, &node, budget)?
+        {
+            return Ok(handled);
         }
 
         // Plans seen on the way are valued whether or not their node still
@@ -232,16 +241,13 @@ impl State {
             let (program, point) = (program.clone(), node.region.point.clone());
             self.dispatcher.plan_near(Start { program, point });
         }
-        if self.narrowed_to < target {
-            (self.narrowed_to, self.narrowed) = (target, f64::INFINITY);
-        }
-        if node.is_root()
-            && self.narrowed - bound > budget
+        if let Some(target) = target
+            && node.is_root()
             && Instant::now() < self.narrow_until
-            && target.is_finite()
+            && (self.narrowing).another(target, bound, budget / unit)
         {
-            (self.narrowed, self.cut) = (bound, f64::INFINITY);
-            if let Some(handled) = self.narrow(&solver.context, &node, budget)? {
+            self.cutting = Rounds::NONE;
+            if let Some(handled) = self.narrow(&solver.context, &node, (budget, target))? {
                 return Ok(handled);
             }
         }
@@ -314,7 +320,7 @@ pub(super) fn search(
         goal,
         ..
     } = cuts;
-    let program = Program::new(model, implied_upper, GAP_SHARE * budget(goal.gap, 1.));
+    let program = Program::new(model, implied_upper, goal.finest());
     let (cost, cost_offset) = {
         let arena = model.arena();
         let income = model
@@ -334,15 +340,14 @@ pub(super) fn search(
         dispatcher,
         removed: f64::NEG_INFINITY,
         goal,
-        node: 0,
-        cut: f64::INFINITY,
-        narrowed: f64::INFINITY,
-        narrowed_to: f64::NEG_INFINITY,
+        objective: *objective,
+        cutting: Rounds::NONE,
+        narrowing: Rounds::NONE,
         // The tree needs time as well, so the root takes at most half.
         narrow_until: Instant::now() + Duration::from_secs_f64(deadline.remaining() / 2.),
     };
-    let reached = |upper: UpperBound| upper.income() / objective.unit <= state.target();
-    if deadline.remaining() < 0.01 || upper.is_some_and(reached) {
+    let best = state.dispatcher.found().on_case;
+    if deadline.remaining() < 0.01 || upper.is_some_and(|upper| goal.reached(upper, best)) {
         return upper.ok_or(Error::TimeLimit);
     }
     let end = Instant::now() + Duration::from_secs_f64(deadline.remaining());
@@ -371,6 +376,7 @@ pub(super) fn search(
         .bool_param("misc/allowstrongdualreds", false)
         .bool_param("misc/allowweakdualreds", false)
         .int_param("presolving/maxrestarts", 0)
+        // The ranges that decide how close the laws are belong to continuous columns.
         .bool_param("propagating/redcost/continuous", true)
         // Keep the ranges of volumes, flows and heads readable at every node.
         .bool_param("presolving/donotaggr", true)
@@ -395,9 +401,9 @@ pub(super) fn search(
     let open = open.max(state.removed);
     // Plans still in work can close what is left of the gap. If the steps of the
     // case allow no plan, dispatch may still find a schedule on finer ones.
-    let closed = |best: f64| best.is_finite() && open <= target(best, goal.gap);
+    let closed = |best| state.target(best).is_some_and(|target| open <= target);
     state.dispatcher.finish(closed)?;
-    let tree = objective.bound(open.max(state.target()));
+    let tree = objective.bound(open);
     if open == f64::NEG_INFINITY && tree.is_none() {
         return Err(Error::Infeasible(
             "limits, water balances and operating ranges contradict each other".into(),

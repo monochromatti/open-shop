@@ -136,7 +136,7 @@ to 20 for a day. "Before" already has the changes under “Why Tokke–Vinje kep
 | `adjustable-gates`, 7 days | 599,010 | 599,173 | 2.4% | 2.3% |
 | `distributed`, 7 days | 492,795 | 493,776 | 1.1% | 0.66% |
 | `small-forebay`, 1 day | 100,493 | 100,493 | 0.40% | 0.02% |
-| `adjustable-gates`, 1 day | 85,922 | 85,922 | 0.83% | 0.74–0.85% |
+| `adjustable-gates`, 1 day | 85,922 | 85,922 | 0.83% | 0.74–0.90% |
 | `mixed-valley`, 1 day | 106,925 | 106,925 | 0.044% | 0.010% after 7–8 s |
 | 16 January 2023, 1 day | 427,696 | 427,450 | 0.97% | 1.11% |
 | 11 July 2022, 1 day | 3,102,432 | 3,102,232 | 0.25% | 0.22% |
@@ -169,15 +169,18 @@ physics:
 - The node with the highest bound comes first. Every division then works on what limits the result, and
   no rule is needed for when a plan is worth it.
 - The range to halve is the one after which the planes of the laws take the most income from the solution,
-  computed by drawing them.
+  computed by drawing them. If none takes any, it is the one whose laws err by the most income.
 - An error in head is worth the flow that moves at it in the solution, and nothing without flow.
 - Narrowing accepts what weak duality proves with the multipliers of the linear program, for rows exceeded
   as much as replay accepts, not a margin of a millionth of the range.
 - Narrowing takes at most half of the time left, as the linear programs before the tree do. With
   two uses of the time and no knowledge of which gains more, an equal split leaves the better one at least half.
 
+Numbers older than the tree remain: the rounds and the share of time of the first rough prices
+(`model.rs`), and how many planes are drawn before the first solution (`cuts.rs`, `energy.rs`).
+
 Side by side at 0.01% this changed gaps of a week by −0.49 to +0.002 points on the synthetic cases (`small-forebay`
-2.57% → 2.08%), and those of a day by −0.02 to +0.01, except `adjustable-gates`, 1 day, which is worse: 0.74–0.85%
+2.57% → 2.08%), and those of a day by −0.02 to +0.01, except `adjustable-gates`, 1 day, which is worse: 0.74–0.90%
 instead of 0.69–0.74%. `mixed-valley`, 1 day, reaches 0.01% in 7–8 seconds instead of 13–17.
 
 Without one part at a time, before both changes and when laws were still ranked by multipliers (see “What did
@@ -229,8 +232,16 @@ none of 200 did.
 **Income on finer steps.** A schedule may keep a limit only on finer steps than those of the case.
 Its income used to end the search, although the bound does not concern it. In the case of issue 247 this gave 153.13
 instead of 198.12 in 83 of 300 runs. Now dispatch reports the income on the steps of the case separately, and only
-this one ends the search or part of the tree: 198.12 in 80 of 80 runs. Any verified income still narrows the
-volumes, since the bound is then the larger of the two.
+this one ends the search or part of the tree: 198.12 in 100 of 100 runs. It has a type of its own, `CaseIncome`,
+which only reconstruction on the steps of the case gives. A first test of this rule passed even when we broke the
+rule on purpose. The present one counts the plans that the search tries: 64 with the rule, 12 without it. If only
+the income on finer steps is known, it still narrows the volumes, since the bound is then the larger of the two. If both are
+known, the one on the steps of the case does: on two cases of three and four hours, an income overstated by 0.5 to
+100% ended the search within 0.03 seconds, with a bound 0.4 to 1.7% above the income instead of 0.05 to 0.2%.
+
+**A second pass that depended on timing.** A first schedule narrows the volumes for a second pass. For a while this ran
+only if the first schedule arrived before the tree began, so the gap of one small case was 1.9% in one run and 0.1% in the next.
+Now the second pass runs whenever the first began without a schedule, has not reached the gap and leaves time.
 
 ## What did not help
 

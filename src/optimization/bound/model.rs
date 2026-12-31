@@ -18,15 +18,9 @@ use crate::{Controls, Error, PreparedProblem, deadline::Deadline};
 use oximo::{ScipOptions, prelude::*, solvers::Scip};
 use std::time::{Duration, Instant};
 
-/// SCIP's own tolerance, for rows that are not linear.
-const CURVED: f64 = 1e-6;
-
-fn solver_options(
-    time_limit: Duration,
-    feasible: Option<f64>,
-    max_relative_gap: f64,
-    scale: f64,
-) -> ScipOptions {
+/// SCIP stops once its bound falls to `enough`. Its own gap would relate to its own
+/// solution, which is not a schedule.
+fn solver_options(time_limit: Duration, enough: Option<f64>) -> ScipOptions {
     let options = ScipOptions::default()
         .time_limit(time_limit)
         .threads(1)
@@ -38,21 +32,9 @@ fn solver_options(
         .int_param("presolving/maxrestarts", 0)
         .heuristics(oximo::ScipSetting::Off)
         .verbose(false);
-    // SCIP's relative MIP gap uses its own primal solution. Here
-    // the verified objective already provides a lower bound. Stop
-    // when the dual bound alone meets the requested tolerance.
-    if let Some(value) = feasible
-        && max_relative_gap > 0.
-    {
-        let target = value + max_relative_gap * value.abs().max(1.);
-        let limit = (target - margin(target)) / scale;
-        if limit.is_finite() {
-            options.real_param("limits/dual", limit)
-        } else {
-            options
-        }
-    } else {
-        options
+    match enough {
+        Some(bound) => options.real_param("limits/dual", bound),
+        None => options,
     }
 }
 
@@ -139,7 +121,7 @@ impl PreparedProblem<'_> {
         };
         if known.is_none()
             && deadline.remaining() > 0.
-            && let Some(value) = found.income
+            && let Some(value) = found.to_exceed()
             && let Some(rough) = cuts.priced(deadline)
         {
             let known = Some(learn(value, &rough));
@@ -192,7 +174,7 @@ impl PreparedProblem<'_> {
         let mut coupled_upper_bound = None;
         let closed =
             |bound: Option<UpperBound>| bound.is_some_and(|b| goal.reached(b, found.on_case));
-        if let (Some(known), Some(bound), Some(value)) = (&known, &linear, found.income)
+        if let (Some(known), Some(bound), Some(value)) = (&known, &linear, found.to_exceed())
             && !closed(upper_bound)
             && known.upper.income() - bound.upper.income()
                 > GAP_SHARE * (bound.upper.income() - value)
@@ -202,18 +184,21 @@ impl PreparedProblem<'_> {
             return self.relax(search, deadline, goal, dispatch, known);
         }
         let mut solver = Scip::new();
-        let mut solve = |tolerance: f64| -> Result<Option<UpperBound>, Error> {
-            let options = solver_options(remaining(), found.on_case, goal.gap, income.unit)
-                .real_param("numerics/feastol", tolerance);
+        let enough = found.on_case.map(|v| income.reaching(goal.enough(v)));
+        let mut solve = |tolerance: Option<f64>| -> Result<Option<UpperBound>, Error> {
+            let mut options = solver_options(remaining(), enough);
+            if let Some(tolerance) = tolerance {
+                options = options.real_param("numerics/feastol", tolerance);
+            }
             let result = solver
                 .solve(&model, &options)
                 .map_err(|error| Error::Solver(error.to_string()))?;
-            Ok(result.best_bound.and_then(|b| income.dual_bound(b)))
+            Ok(result.best_bound.and_then(|b| income.bound(b)))
         };
         if !closed(upper_bound) && !remaining().is_zero() {
             // SCIP's presolver counts on rows holding within its tolerance,
             // and the reachable volumes can be a narrow part of a unit.
-            upper_bound = smallest(upper_bound, solve(LINEAR)?);
+            upper_bound = smallest(upper_bound, solve(Some(LINEAR))?);
             if !closed(upper_bound) && remaining().as_secs_f64() > 0.01 {
                 let pressure = network.constrain_envelopes(self, &model, &heads)?;
                 let gate_cost =
@@ -223,7 +208,7 @@ impl PreparedProblem<'_> {
                     // Its linear programs hold within 1e-9 at best. Asked for
                     // 1e-9 or 1e-8 in curved equations, SCIP has cut off good
                     // schedules, so it keeps its own tolerance here.
-                    coupled_upper_bound = solve(CURVED)?;
+                    coupled_upper_bound = solve(None)?;
                     upper_bound = smallest(upper_bound, coupled_upper_bound);
                 }
             }
@@ -253,17 +238,15 @@ pub(super) struct Cuts<'a> {
 
 impl Cuts<'_> {
     fn add(&self, rows: Vec<Cut>) {
-        for row in rows {
-            if let Some(sum) = row.sum(self.model) {
-                constraint!(self.model, sum <= row.upper);
-            }
+        for Cut(row) in rows {
+            row.add(self.model);
         }
     }
 
     /// The bound of a rough solution.
     fn priced(&self, deadline: Deadline) -> Option<PricedBound> {
         const PRICED_CUT_TIME_SHARE: f64 = 0.2;
-        let value = self.found.income?;
+        let value = self.found.to_exceed()?;
         let cut_limit =
             deadline.within(Instant::now(), deadline.remaining() * PRICED_CUT_TIME_SHARE);
         let mut best: Option<PricedBound> = None;
@@ -279,7 +262,7 @@ impl Cuts<'_> {
             let Some((bound, columns)) = solution.priced(self.model, &program.ranges()) else {
                 break;
             };
-            let Some(upper) = self.income.dual_bound(bound) else {
+            let Some(upper) = self.income.bound(bound) else {
                 break;
             };
             if best.as_ref().is_none_or(|b| upper < b.upper) {
@@ -313,7 +296,7 @@ impl Cuts<'_> {
         // A linear program between cuts only shows where to cut and which
         // plan to try, so each is solved ten times as accurately as the one
         // before. Successive bounds are compared to a share of the gap.
-        let finest = GAP_SHARE * budget(self.goal.gap, 1.);
+        let finest = self.goal.finest();
         let mut accuracy = GAP_SHARE * GAP_SHARE;
         while limit.check().is_ok() {
             let program = Program::new(self.model, self.implied_upper, accuracy.max(finest));
@@ -334,7 +317,7 @@ impl Cuts<'_> {
             let Some((bound, columns)) = priced else {
                 break;
             };
-            let Some(upper) = self.income.dual_bound(bound) else {
+            let Some(upper) = self.income.bound(bound) else {
                 break;
             };
             if smallest.as_ref().is_none_or(|b| upper < b.upper) {
@@ -344,7 +327,7 @@ impl Cuts<'_> {
                 break;
             }
             let bound = upper.income();
-            let allowed = budget(self.goal.gap, self.found.income.unwrap_or(bound));
+            let allowed = budget(self.goal.gap, self.found.to_exceed().unwrap_or(bound));
             let rows = self.energy.violated(|v| solution.point[v.index()], allowed);
             let settled = rows.is_empty() || (last - bound).abs() <= allowed;
             if accuracy <= finest && settled {
@@ -382,7 +365,7 @@ impl Cuts<'_> {
             return Err(Error::TimeLimit);
         }
         std::thread::scope(|scope| {
-            let cold = self.found.income.is_none();
+            let cold = self.found.to_exceed().is_none();
             let plan = first.as_ref().filter(|_| !cold).map(|c| c.plan.clone());
             let best = plan.map(|plan| (self.found, plan));
             let dispatcher = Dispatcher::start(
@@ -406,10 +389,10 @@ impl Cuts<'_> {
                 }
                 dispatcher.plan_near(start);
                 rounds += 1;
-                !(cold && rounds >= PRICED_CUT_ROUNDS && dispatcher.found().income.is_some())
+                !(cold && rounds >= PRICED_CUT_ROUNDS && dispatcher.found().to_exceed().is_some())
             })?;
             let upper = match upper {
-                Some(bound) if cold && let Some(income) = dispatcher.found().income => {
+                Some(bound) if cold && let Some(income) = dispatcher.found().to_exceed() => {
                     return Ok((bound.upper, Some((income, bound))));
                 }
                 upper => upper.map(|bound| bound.upper),

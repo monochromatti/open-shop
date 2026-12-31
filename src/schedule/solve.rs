@@ -132,6 +132,7 @@ impl PreparedProblem<'_> {
         }
         let verified = reference.take_if(|s| s.is_verified());
         let mut best = verified.and_then(|s| VerifiedSchedule::new(s).ok());
+        let cold = best.is_none();
         let first = match &best {
             Some(plan) => Search::Improve(self.compared(plan), options.scope),
             None => {
@@ -147,12 +148,13 @@ impl PreparedProblem<'_> {
             self.search_plans(first, options, goal, trace, deadline, None);
         best = found.filter(|plan| better(plan, &best)).or(best);
         // The first schedule narrows the volumes that a better one can reach.
-        if let (Ok(bound), Some(plan)) = (&mut relaxation, &best)
-            && let (known @ Some(_), compared) = (bound.known.take(), self.compared(plan))
+        if cold
+            && let (Ok(bound), Some(plan)) = (&mut relaxation, &best)
+            && let compared = self.compared(plan)
             && !goal.reached(bound.upper_bound, compared.on_case)
             && deadline.remaining() > 0.
         {
-            let again = Search::Improve(compared, options.scope);
+            let (again, known) = (Search::Improve(compared, options.scope), bound.known.take());
             let (closer, found) = self.search_plans(again, options, goal, trace, deadline, known);
             if let Ok(closer) = closer
                 && closer.upper_bound < bound.upper_bound

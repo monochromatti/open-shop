@@ -856,7 +856,7 @@ fn shallow_lake_case(prices: Vec<f64>) -> ScheduleCase {
 /// Only the bound can then tell what the best one earns, so a row that cuts it
 /// off anywhere in the tree shows.
 fn understated(case: &ScheduleCase) -> (f64, f64) {
-    use crate::optimization::bound::{Compared, Goal, Search, Value};
+    use crate::optimization::bound::{CaseIncome, Compared, Goal, Search, Value};
     let public = Problem::new(case).unwrap();
     let options = SolveOptions {
         max_relative_gap: Some(0.02),
@@ -864,12 +864,10 @@ fn understated(case: &ScheduleCase) -> (f64, f64) {
         ..Default::default()
     };
     let schedule = &public.solve(&options).unwrap().schedule;
-    let best = public.problem.compared(schedule).on_case.unwrap();
-    let income = Some((1. - 2e-3) * best);
-    let known = Compared {
-        schedule,
-        on_case: income,
-    };
+    let best = public.problem.compared(schedule).on_case.unwrap().income();
+    let income = (1. - 2e-3) * best;
+    let on_case = Some(CaseIncome::stated(income));
+    let known = Compared { schedule, on_case };
     let relaxation = public
         .problem
         .solve_relaxation(
@@ -877,8 +875,8 @@ fn understated(case: &ScheduleCase) -> (f64, f64) {
             Deadline::after(std::time::Instant::now(), 0.5),
             Goal::within(1e-4),
             &|_| Value {
-                income,
-                on_case: income,
+                income: Some(income),
+                on_case,
             },
         )
         .unwrap();
@@ -887,40 +885,42 @@ fn understated(case: &ScheduleCase) -> (f64, f64) {
 
 /// Finer steps can resolve a limit that the steps of the case cannot, and then
 /// allow a higher income. The bound concerns the steps of the case, so such an
-/// income must not end the search.
+/// income must not end the search before it has tried every plan.
 #[test]
 fn an_income_on_finer_steps_does_not_end_the_search() {
     use crate::optimization::bound::{Compared, Goal, Search, Value};
     let case = shallow_lake_case(vec![30., 60., 45.]);
     let public = Problem::new(&case).unwrap();
-    let schedule = &public.solve(&SolveOptions::default()).unwrap().schedule;
-    let bound = |income: Option<f64>| {
-        let found = Compared {
-            schedule,
+    let solution = public.solve(&SolveOptions::default()).unwrap();
+    // Every plan can be better than this.
+    let mut schedule = Schedule::clone(&solution.schedule);
+    schedule.objective = 0.;
+    for factor in [1., 10.] {
+        let income = Some(factor * solution.schedule.objective);
+        let known = Compared {
+            schedule: &schedule,
             on_case: None,
         };
-        let goal = Goal {
-            gap: 1e-3,
-            tighten: false,
-        };
-        let relaxation = public.problem.solve_relaxation(
-            Search::Improve(found, BoundScope::Case),
+        let plans = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let search = public.problem.solve_relaxation(
+            Search::Improve(known, BoundScope::Case),
             Deadline::after(std::time::Instant::now(), 20.),
-            goal,
-            &|_| Value {
-                income,
-                on_case: None,
+            Goal {
+                gap: 1e-3,
+                tighten: false,
+            },
+            &|candidate| {
+                plans.lock().unwrap().insert(candidate.plan.clone());
+                Value {
+                    income,
+                    on_case: None,
+                }
             },
         );
-        relaxation.unwrap().upper_bound.income()
-    };
-    let expected = bound(None);
-    for share in [0.9, 1., 1.1] {
-        let bound = bound(Some(share * expected));
-        assert!(
-            (bound - expected).abs() < 1e-3 * expected,
-            "{bound} for {expected}"
-        );
+        let states = 2 * case.prices.values().len();
+        assert_eq!(plans.into_inner().unwrap().len(), 1 << states);
+        let upper = search.unwrap().upper_bound.income();
+        assert!(upper >= solution.schedule.objective);
     }
 }
 

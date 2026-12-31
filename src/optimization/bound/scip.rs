@@ -1,8 +1,8 @@
 //! What the tree needs from SCIP beyond the safe interface of oximo.
 
 use super::{
-    cuts::Cut,
-    local::{Region, column as id},
+    cuts::{Cut, Inequality},
+    local::{Region, column_id},
 };
 use crate::Bounds;
 use crate::numerics::accuracy::PHYSICAL;
@@ -39,8 +39,9 @@ pub(super) fn halves(range: Bounds) -> [Bounds; 2] {
     ]
 }
 
-/// Proof that a node was changed, divided or cut off. SCIP shows the solution
-/// of a linear program only once, so it needs one of these for every node.
+/// Proof that a node was changed, divided or cut off, or that it has a decision
+/// for SCIP to branch on. SCIP shows the solution of a linear program only once,
+/// so it needs one of these for every node.
 #[must_use]
 pub(super) struct Handled(ConshdlrResult);
 
@@ -51,10 +52,10 @@ impl From<Handled> for ConshdlrResult {
 }
 
 /// A row that holds in the subtree of one node only. It can be added nowhere
-/// else, and cannot be turned back into a [`Cut`].
+/// else.
 pub(super) struct LocalCut {
     node: native::Node,
-    row: Cut,
+    row: Inequality,
 }
 
 impl Node {
@@ -67,9 +68,8 @@ impl Node {
     pub fn visited(context: &ScipContext<'_>, count: usize) -> Result<Self, SolverError> {
         let (mut point, mut ranges) = (Vec::with_capacity(count), Vec::with_capacity(count));
         for i in 0..count {
-            let id = id(i);
-            let column = column(context, id)?;
-            point.push(context.value(id).ok_or_else(left)?);
+            let column = column(context, column_id(i))?;
+            point.push(context.value(column_id(i)).ok_or_else(left)?);
             ranges.push(Bounds::new(column.lb_local(), column.ub_local()));
         }
         Ok(Self {
@@ -87,7 +87,7 @@ impl Node {
     }
 
     /// Declare that a row was drawn on the ranges of this node.
-    pub fn confine(&self, row: Cut) -> LocalCut {
+    pub fn confine(&self, row: Inequality) -> LocalCut {
         LocalCut {
             node: self.native.clone(),
             row,
@@ -109,7 +109,7 @@ impl Node {
         index: usize,
     ) -> Result<Handled, SolverError> {
         let range = self.region.ranges[index];
-        let column = column(context, id(index))?;
+        let column = column(context, column_id(index))?;
         let native = context.native_mut();
         for half in halves(range) {
             let child = native.create_child();
@@ -120,7 +120,11 @@ impl Node {
     }
 
     /// Take a complete plan out of the subtree with the row that all others obey.
-    pub fn leave(&self, context: &ScipContext<'_>, others: Cut) -> Result<Handled, SolverError> {
+    pub fn leave(
+        &self,
+        context: &ScipContext<'_>,
+        others: Inequality,
+    ) -> Result<Handled, SolverError> {
         self.confine(others).add(context)?;
         Ok(Handled(ConshdlrResult::ConsAdded))
     }
@@ -133,7 +137,7 @@ impl Node {
         here: Vec<LocalCut>,
     ) -> Result<Option<Handled>, SolverError> {
         let any = !everywhere.is_empty() || !here.is_empty();
-        for row in everywhere {
+        for Cut(row) in everywhere {
             let terms = row.terms.into_iter();
             solver.add_constraint(&ScipLinearRow {
                 name: "law".into(),
@@ -222,7 +226,7 @@ pub(super) fn set_cutoff(context: &ScipContext<'_>, target: f64) -> Result<(), S
 pub(super) fn narrow(
     context: &ScipContext<'_>,
     columns: impl Iterator<Item = usize>,
-    income: &Cut,
+    income: &Inequality,
     end: Instant,
 ) -> Result<Option<Handled>, SolverError> {
     let scip = context.native().scip_ptr();
@@ -261,7 +265,7 @@ pub(super) fn narrow(
         if Instant::now() >= end {
             break;
         }
-        let column = column(context, id(i))?;
+        let column = column(context, column_id(i))?;
         let range = Bounds::new(column.lb_local(), column.ub_local());
         if range.max - range.min > PHYSICAL {
             let column = column.inner();
