@@ -165,6 +165,8 @@ match solution.bound.as_ref().map(|bound| bound.gap) {
 }
 ```
 
+`max_absolute_gap` asks for an amount in the case currency instead. With both, either is enough.
+
 The gap is `(upper_bound - value) / max(1, abs(value))`, where `value` is
 `gap.objective`, the income of the schedule's controls on the time steps of the
 case. The solution holds the best verified schedule even outside the gap, and the
@@ -281,6 +283,14 @@ couple instantaneous pressure equations. River feedback cycles share a
 partition, and machine energy uses the intersections of its endpoint cells.
 Automatic refinement operates on these local partitions; all water volumes
 and operating decisions remain coupled in one nonlinear optimization.
+
+## Plan before uncertain days
+
+A schedule of one day needs to know what the water that it leaves will earn. `value_future`
+finds this from forecasts of the days ahead, as percentiles or ensembles, and
+an archive of earlier forecasts and outcomes. See
+[uncertain days ahead](watercourse.md#uncertain-days-ahead), and for Python
+[its own guide](python-api.md#uncertain-days-ahead) with an example.
 
 ## Economic accounting
 

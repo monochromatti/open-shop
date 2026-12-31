@@ -2536,14 +2536,12 @@ averaging.
 These equations rest on four simplifications.
 
 - *History.* Units may still have to run or rest in the morning, gates to wait, and
-  water is in the rivers. We calculate $J_d$ from one reference state of the machines, with
-  empty rivers. The schedule that is carried out does keep its
+  water is in the rivers. We calculate $J_d$ from one reference state of the machines and rivers. The schedule that is carried out does keep its
   full history at restart. Only the value of later days ignores it. This suits days that
   are long relative to waiting and travel times.
-- *River water.* The value $W_d (V^+)$ ignores when water arrives. The present interface
-  approximates it further, by valuing a reach at the slope of the cut that binds at the start
-  of the day. If the reservoir passes a bend between two cuts during the day, that
-  slope is wrong.
+- *River water.* The value $W_d (V^+)$ ignores when water arrives. Every cut
+  applies to the reservoir and the water on its way to it together, so a release upstream meets the
+  same bends between cuts as the reservoir itself.
 - *Feasibility.* From every volume within the limits, some schedule must exist for all
   information that can follow. A reservoir without a spillway may have none when a flood
   finds it full. Then $W_d = -infinity$. Such a volume cannot be left out of a
@@ -2810,6 +2808,46 @@ day was solved to a relative gap of 0.03% or for one second. In an earlier run o
 some 230 over 20 days, which matters for the smaller differences. The prices and floods are invented, all methods
 use their true probabilities, and the water left on day 20 is valued by the common $W_D$, which favours the
 methods that use it.
+
+== The implemented method
+
+Straum computes $hat(W)_1$ from forecasts by @eq:scorechain and @eq:envelope. Today's information is known, so only
+the later days need a chain.
+
+*States.* Each uncertain quantity $i$, such as the price or the inflow, has bands of its scores. A state $s$ is one band of each.
+The scores of two successive days are taken as jointly normal,
+
+$ vec(x_k, x_(k+1)) tilde cal(N) (0, mat(C_k, D_k^top; D_k, C_(k+1))), $ <eq:jointscores>
+
+where $C_k$ is the correlation of the quantities on day $k$ and $D_k$ that of day $k+1$ with day $k$. All come from the same
+mornings of the archive, so they cannot contradict each other. Assumed values can, and are then refused. We
+draw $2^16$ evenly spread points (Halton's sequence) from @eq:jointscores and count them in a table
+$N_(s s')$ of pairs of states.
+
+*Fitting.* Scaling $N$ alternately by rows and columns gives a table with two exact properties. Its row sums are the
+probabilities of the states on day $k$, and every band of every quantity has on day $k+1$ the
+probability that the forecast gives it. Its rows divided by their sums are $bb(P)_k$. Errors of the points
+therefore change how days follow each other, but never the distribution of a day.
+
+*Courses.* A forecast is ordered by its mean over the day. For percentiles, a band has the mean of the
+quantile function of each hour over the band, linear between percentiles and continued beyond the
+outermost, but not below zero for a quantity without negative values. For an ensemble, it has the member nearest to the
+mean course of the band, scaled to the mean of the band. The mean course itself would smooth out the variation
+within the day.
+
+*Cuts.* With $R$ reservoirs, the envelope @eq:envelope is the upper side of a convex hull in $R+1$ dimensions. The
+simplex method finds the side above the centre of the samples. Each side passes through $R+1$ samples and has a neighbour
+across every ridge of $R$ of them. Turning the plane about the ridge until it meets the next sample gives this
+neighbour, and so all sides are found from the first. Samples in a common plane are separated by incomes
+moved by about $10^(-8)$ of their range. The cuts themselves use the original incomes.
+
+*Accuracy.* The income of a day is $J = "objective" + hat(W)(V)$ at the initial volume, since the objective counts the change of the terminal
+income. The objective of a day can be near zero, so the solves stop at an absolute gap, the $delta_d$ of
+@eq:policyloss.
+
+The implementation is tested against exact recursions. For a reservoir of constant head and three price levels,
+all incomes of three days agree with a dynamic program. For two reservoirs joined by a river with a delay, one
+day with the computed cuts earns the same as a joint plan over three certain days.
 
 == When uncertainty changes the first day
 <sec:firstday>

@@ -86,6 +86,8 @@ class Bound:
     gap: float | None
     """Distance to the bound, relative to the income on these time steps. None if the
     schedule breaks a limit on these time steps, so that the bound does not concern it."""
+    absolute_gap: float | None
+    """The same distance in the currency."""
 
 
 @dataclass(frozen=True)
@@ -147,6 +149,7 @@ class _Components(TypedDict):
 
 class _Gap(TypedDict):
     relative: float
+    absolute: float
 
 
 class _Bound(TypedDict):
@@ -259,7 +262,8 @@ class Schedule[T: Time = datetime]:
         if bound is None:
             return None
         gap = bound["gap"]
-        return Bound(bound["upper_bound"], gap["relative"] if gap else None)
+        relative, absolute = (gap["relative"], gap["absolute"]) if gap else (None, None)
+        return Bound(bound["upper_bound"], relative, absolute)
 
     def find_bound(self, *, time_limit: Duration = "30s") -> Bound | None:
         """Calculate what any schedule on the time steps of this one can earn at most.
@@ -272,7 +276,7 @@ class Schedule[T: Time = datetime]:
             InputError: The schedule breaks a limit, as a simulation can.
         """
         found = self._solution.find_bound(seconds(time_limit))
-        return Bound(*found) if found else None
+        return Bound(found[0], *(found[1] or (None, None))) if found else None
 
     @property
     def _bound_failure(self) -> str | None:

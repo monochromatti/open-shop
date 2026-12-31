@@ -54,6 +54,7 @@ The public Rust API is re-exported from `lib.rs`. The implementation is under
 | `hydraulics`, `river` | Physical equations, implicit pressure steps and conservative transport. |
 | `operation`, `reserves` | Operating restrictions and reserve activation equations. |
 | `economics` | Water value and economic accounting. |
+| `future` | Forecasts of later days, the probabilities between them, and cuts for the water left tonight. |
 | `optimization` | Linear master, nonlinear dispatch equations and native solver adapters. |
 | `optimization/bound` | Commitment search and objective bounds: conserved energy, power planes, gate positions, dual pricing and coupled hydraulics. |
 | `schedule` | Public `Problem`, solver sequencing, search log and failures, reconstruction, violations, time refinement and continuation. |

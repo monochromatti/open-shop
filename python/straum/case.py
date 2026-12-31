@@ -288,6 +288,7 @@ class Case[T: Time = datetime]:
         *,
         time_limit: Duration = "60s",
         gap: float | None = None,
+        absolute_gap: float | None = None,
         accuracy: Accuracy | None = None,
         start: Schedule[T] | None = None,
         progress: Callable[[SearchEvent], object] | None = None,
@@ -300,6 +301,8 @@ class Case[T: Time = datetime]:
         Args:
             time_limit: Time for the search. The solver can overrun it a little.
             gap: Require a bound within this share of the objective, such as 0.02.
+            absolute_gap: Require a bound within this amount, in the currency. It suits a
+                case whose objective can be near zero. With `gap` too, either is enough.
             accuracy: Accuracy of the simulation in time.
             start: Earlier schedule to warm-start from, even when forecasts,
                 water values, static watercourse properties or the time window
@@ -337,6 +340,7 @@ class Case[T: Time = datetime]:
                 json.dumps(case),
                 seconds=seconds(time_limit),
                 gap=gap,
+                absolute_gap=absolute_gap,
                 accuracy=json.dumps(asdict(accuracy)) if accuracy is not None else None,
                 start=earlier._solution if earlier is not None else None,
                 shift=shift,
@@ -347,20 +351,24 @@ class Case[T: Time = datetime]:
                 error.nearest = Schedule[T](error.nearest, core)
             raise
         schedule = Schedule[T](solution, core)
-        if gap is not None:
+        if gap is not None or absolute_gap is not None:
             if schedule.bound is None:
                 reason = schedule._bound_failure
                 message = f"the gap is unknown, without an upper bound: {reason}"
                 raise GapNotReachedError(message, schedule)
-            found = schedule.bound.gap
-            if found is None:
+            found, amount = schedule.bound.gap, schedule.bound.absolute_gap
+            if found is None or amount is None:
                 message = (
                     "the gap is unknown, as the schedule needs finer time steps than the case: "
                     "try `find_bound` of the schedule"
                 )
                 raise GapNotReachedError(message, schedule)
-            if math.isnan(found) or found > gap:
-                message = f"objective gap {found} exceeds requested {gap}"
+            within = (gap is not None and found <= gap) or (
+                absolute_gap is not None and amount <= absolute_gap
+            )
+            if not within:
+                asked = " or ".join(f"{g}" for g in (gap, absolute_gap) if g is not None)
+                message = f"objective gap {found}, or {amount} in all, exceeds requested {asked}"
                 raise GapNotReachedError(message, schedule)
         return schedule
 
