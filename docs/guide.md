@@ -78,7 +78,8 @@ One `solve` call chooses commitments, restores hydraulic feasibility and
 refines income. One search tree covers unit states, listed gate positions and
 river operating states, and every operating interval is available for
 switching. Nonlinear dispatch and replay value complete plans in parallel, and
-a verified start sets the value to exceed. The search stops at a gap of
+a verified start sets the value to exceed. Without a start, the search begins
+again from the first schedule it verifies. The search stops at a gap of
 `time_accuracy.relative_objective`, since time steps resolve income no further,
 and gives no optimality guarantee; use [objective bounds](#objective-bounds) to
 enforce one. Call `refine` only when the supplied discrete decisions must stay

@@ -1342,6 +1342,10 @@ accuracy of 1%, and each later one ten times as accurately, down to a tenth
 of the requested gap. The bound holds at any accuracy, because it is computed
 from the row prices alone.
 
+A verified schedule narrows the volumes that a better one can reach
+(@sec:narrowing). A search without a schedule therefore stops at the first
+one it verifies and starts again on the volumes that the prices found so far leave.
+
 The first plans come from the program itself, but its rows must hold for
 every schedule and so leave the flow $Q$ of a tunnel a range at given heads
 $h_a$ and $h_b$. Over many days a plan could then count on water that never
@@ -1465,6 +1469,16 @@ of these solutions are near the same plan. Every plan dispatched so far is
 therefore excluded by the row below, so that each completion gives a new one.
 The rows near the simulated trajectory do not hold far from it. If they allow no
 new plan, we complete the solution without them.
+
+Where many units run at a fraction, rounding all of them at once gives a poor
+plan, and the improvement above asks for hundreds of switches together. A search
+that starts from a schedule therefore first improves one station at a time. A
+station holds the units of one plant, with equal units on equal pipes. We fix the
+on/off states of all other stations at those of the best schedule, solve the program,
+round the units left free and dispatch the plan. If the program earns no more than the
+schedule, this station cannot improve it alone. The stations take turns until each
+has tried the best schedule. Completions near the relaxation wait meanwhile. This is a
+neighbourhood search in the sense of @danna2005.
 
 Several plans are dispatched at once, one on each processor besides the one
 that searches the tree. The starting point of a dispatch is the relaxation's own trajectory, which already respects
@@ -2101,7 +2115,14 @@ We accept a reconstructed schedule only if it satisfies the interval equations
 and operating restrictions. We repeat the integration on a finer grid using
 the same controls. Schedules and ramps are checked over their original
 operating windows. We compare storage at the original vertices, total water,
-cumulative arrivals and terminal inventory. A single absolute volume tolerance
+cumulative arrivals and terminal inventory. Both grids can miss the same short
+spill, because a lake that falls below a crest early in a step has a mean level
+below it. For a free fall $D(V)$ and a volume that runs from $V_0$ to $V_1$ within a
+step of length $T$ we therefore also require, by Simpson's rule on the finer grid,
+
+$ T/6 abs(D(V_0) - 2 D((V_0+V_1)/2) + D(V_1)) <= epsilon_i. $
+
+A step that fails is divided in the middle. A single absolute volume tolerance
 can hide a large error in a small pond. We therefore use the reservoir's usable
 volume to set a component tolerance,
 
@@ -2778,6 +2799,27 @@ Friction is convex in the discharge, so tangents at a trial flow $x$ give
 
 $ ell >= 3 R x abs(x) Q - 2 R abs(x)^3. $
 
+Such a tangent charges friction for the mean flow of a step. A unit that runs at
+flow $q$ for a fraction $u$ of it would pay $R (u q)^3$, although the water loses
+$u R q^3$. A solution of the program would then rather run all units at a fraction
+than some of them fully. Suppose that all water of the tunnel goes to a set $S$ of
+units, and let $C_m$ add up the $m$ largest capacities among them. For a slope
+$a = 3 R x^2$, no more than
+
+$ F_m = max_(0 <= q <= C_m) (a q - R q^3) $
+
+is missing from $a abs(Q)$ while $m$ units run. $C_m$ is concave in $m$, and the
+maximum is concave and rising in $C_m$, so $F_m$ is concave in $m$. The line
+through two neighbours $k$ and $k+1$ then lies above $F_m$ at every other whole $m$,
+and
+
+$ ell >= a abs(Q) - F_k - (F_(k+1) - F_k) (sum_(g in S) u_g - k) $ <eq:supplyrow>
+
+holds for every plan. For a single unit this is the perspective cut
+$ell >= 3 R x^2 abs(Q) - 2 R abs(x)^3 u$ of @frangioni2006. At a solution
+with $k <= sum u_g <= k+1$ we add the row that gives the loss of $k$ units for
+one part of the step and $k+1$ for the rest.
+
 === Power limits at the ends of a step
 
 The variable for power is a mean over the step, but its limit holds at every
@@ -3012,6 +3054,7 @@ trajectory supplies the lower bound. If the gap remains open, the
 integer and spatial searches can tighten the upper bound further.
 
 === Volumes that a better schedule can reach
+<sec:narrowing>
 
 The products of flow and head in @sec:energy are only as close as the range of
 heads. River capacities would let a lake fill or empty within hours, so the

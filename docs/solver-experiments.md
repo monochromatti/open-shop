@@ -586,6 +586,74 @@ that no schedule exists. The bound stayed valid but useless. Such a column now w
 rows by its range. The unconfined bound of March stays at 2.758%. We also evaluated every
 plane whose columns are known from the schedule, about 10,000 in a run, and it violates none.
 
+### Units that run at a fraction
+
+About 1.9 points of the gaps of March and April came from units that run at a fraction in the
+linear program. Two causes had different remedies.
+
+**Friction.** The tangents charged friction for the mean flow of a step. A unit that runs at
+flow `q` for a fraction `u` of it paid `R (u q)³` and not `u R q³`, so four units at a
+quarter looked cheaper than one. Where all water of a tunnel goes to known units, rows over
+the number of running units now charge the right amount (cuts.rs). We expected a gain only
+where the plan is free, since with whole units both agree. `objective_bound`, 100 s, same schedules:
+
+| Tokke–Vinje, 7 days | Gap, plan kept | Gap of the case |
+| --- | ---: | ---: |
+| 15 March 2024 | 2.340% → 2.315% | 4.243% → 3.901% |
+| 15 April 2020 | 0.427% → 0.427% | 2.276% → 1.999% |
+
+The tunnels below the merged intakes of Songavatn and Bitdalsvatn receive water
+from two lakes and are not covered.
+
+**The schedules again.** The rest looked like start costs that a fraction avoids, but
+much of it was a better schedule that the search had missed. We held the on/off plan of all plants but
+one, solved the bound's program, rounded that plant and dispatched. Kjela, which
+the best March schedule runs for 105 hours and the program for 43, gave 8,900 more
+income, and Vinje then 11,200. Four things kept the search from this:
+
+- After its first schedule, the dispatch threads improved plans near the relaxation. The
+  improvement asked for up to 296 switches at once, needed 17 to 40 s to repair them and
+  gained nothing.
+- SCIP does not finish its root program on these weeks, so nothing came of the second half of the time.
+- A search without a schedule never narrowed the volumes. Kjela then runs at a fraction
+  of 0.7 throughout, and rounding changes nothing. With volumes narrowed by the
+  schedule, the same program switches it off.
+- Completing the freed plant with the laws near a simulation returned the old
+  plan as well. Rounding directly works, because dispatch corrects the flows.
+
+A search now stops at its first verified schedule and starts again from it, on volumes narrowed
+with the prices it already has. There, stations take turns to improve the best schedule
+(dispatcher.rs), ahead of other plans near the relaxation. `check_gap` without a known
+schedule. Both versions have the friction rows. The weeks ran twice with 60 s and the
+fourteen days once with 120 s:
+
+| Tokke–Vinje | Income before → after | Upper bound before → after | Gap before → after |
+| --- | ---: | ---: | ---: |
+| 15 March 2024, 7 days | 1,657,886 → 1,677,214 | 1,757,591 → 1,724,398 | 6.01% → 2.81% |
+| 15 April 2020, 7 days | 93,996 → 95,029 | 96,225 → 95,889 | 2.37% → 0.91% |
+| 1 September 2024, 7 days | 5,776,672 → 5,776,980 and 5,776,785 | 5,794,943 → 5,792,169 and 5,792,360 | 0.32% → 0.26% and 0.27% |
+| 15 March 2024, 14 days | 3,471,134 → 3,471,134 | 3,707,410 → 3,650,497 | 6.81% → 5.17% |
+| 15 April 2020, 14 days | 380,867 → 399,806 | 400,862 → 400,953 | 5.25% → 0.29% |
+
+Over fourteen days in March the first schedule comes after 32 s and a dispatch takes 20 to 40 s, so
+only a few stations had a turn, and none helped.
+
+The 18 synthetic cases, 8 s for a day and 20 s for a week, hardly change, because the tree
+search works there. `small-forebay` improved most, 4.26% → 3.89% over seven days. `adjustable-gates`
+lost 0.02% of income over a day and 0.11 to 0.19% over a week, in each of three
+repetitions. It reached the better day plan once, after 7.7 s: the tree visits plans in another order.
+
+Separating the violated laws again within a turn cost a second or two per turn and
+gave less income: 1,664,518 against 1,672,194 in March and 94,926 against 95,017 in April,
+one run each. Solving for new prices before the second start, instead of using those at
+hand, left March at 3.23 to 3.30% and April at 1.00%.
+
+**What it brought to light.** One test then failed. A lake that starts half a metre above a
+spillway crest fell below it after a few minutes. The hourly step and the half-hour
+steps of the replay both evaluate the spillway at the mean level, which was below the crest.
+Both reported no spill, and the schedule passed as verified. The replay now also
+compares the discharge of a free fall at the mean level with its mean along the step.
+
 ### Prices of inflow, removed
 
 A former version priced an extra cubic metre of inflow by reservoir and hour, from
