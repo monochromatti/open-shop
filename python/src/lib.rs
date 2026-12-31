@@ -143,6 +143,9 @@ struct Solution {
     log: SearchLog,
 }
 
+/// Upper bound, with the relative and the absolute gap.
+type FoundBound = (f64, Option<(f64, f64)>);
+
 /// Name, hour, first hour, distance, unit and relative distance.
 type Violation = (String, f64, f64, f64, &'static str, f64);
 
@@ -209,13 +212,9 @@ impl Solution {
         .to_string())
     }
 
-    /// Upper bound and relative gap on the time steps of the schedule. None without
+    /// Upper bound and gaps on the time steps of the schedule. None without
     /// a finite bound in time.
-    fn find_bound(
-        slf: Py<Self>,
-        py: Python<'_>,
-        seconds: f64,
-    ) -> PyResult<Option<(f64, Option<(f64, f64)>)>> {
+    fn find_bound(slf: Py<Self>, py: Python<'_>, seconds: f64) -> PyResult<Option<FoundBound>> {
         interruptible(py, move || {
             let solution = slf.get();
             let problem = solution.problem.with_steps_of(&solution.schedule)?;
