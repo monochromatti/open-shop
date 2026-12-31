@@ -1,7 +1,7 @@
 //! Linear pressure and power envelopes shared by both stages of global search.
 
 use crate::hydraulics::passage::LossLaw;
-use crate::numerics::accuracy::EQUATION;
+use crate::numerics::accuracy::{EQUATION, HEAD};
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve,
     model::Node,
@@ -870,9 +870,10 @@ impl StorageDomains {
                     heads: &[],
                 };
                 let (before, after) = (volume[t], volume[t + 1]);
+                // Rounding must not separate it from a level that is constant.
                 Bounds::new(
-                    lake.mean_level(before.min, after.min, false),
-                    lake.mean_level(before.max, after.max, true),
+                    lake.mean_level(before.min, after.min, false) - HEAD * EQUATION,
+                    lake.mean_level(before.max, after.max, true) + HEAD * EQUATION,
                 )
             };
             mean_level.push((0..nt).map(mean).collect());
