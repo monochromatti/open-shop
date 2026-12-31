@@ -294,8 +294,7 @@ impl PreparedProblem<'_> {
             }
             value
         };
-        let relaxation =
-            self.solve_relaxation(search, deadline, max_relative_gap, &dispatch, known);
+        let relaxation = self.relax(search, deadline, max_relative_gap, &dispatch, known);
         (relaxation, shared.into_inner().unwrap().1)
     }
 

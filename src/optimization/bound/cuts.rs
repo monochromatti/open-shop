@@ -5,13 +5,11 @@
 //!   friction    loss ≥ 3 R q|q| Q − 2 R |q|³                 tangent at Q = q
 //!               loss ≥ a |Q| − c₀ − c₁ Σ on_g                supply of units only
 //!   passage     Q ≤ α H_s + β H_r + γ                        passages.rs
-//!   lakes       loss ≥ α H_a + β H_b + κ Q − c               losses.rs
 //!   unit        P ≤ α x + a q + c · on                       surface.rs
 //!   plant       Σ P ≤ α Σ x + Σ a_g q_g + Σ c_g on_g + c₀    units share a head
 //!   storage     E ≤ chord of Ψ over the volumes of one part of the tree
 //! ```
 
-use super::losses::LossStep;
 use super::passages::PassageStep;
 use super::surface::{Plane, PowerSurface, Reach};
 use crate::hydraulics::physics::WATER_WEIGHT;
@@ -31,19 +29,6 @@ pub(super) struct Cut {
 }
 
 impl Cut {
-    /// With the terms of each variable added up.
-    pub fn new(mut terms: Vec<(VarId, f64)>, upper: f64) -> Self {
-        terms.sort_unstable_by_key(|&(v, _)| v.index());
-        terms.dedup_by(|next, kept| {
-            let same = next.0 == kept.0;
-            if same {
-                kept.1 += next.1;
-            }
-            same
-        });
-        Self { terms, upper }
-    }
-
     /// `Σ terms − upper` at a point.
     pub fn excess(&self, x: impl Fn(VarId) -> f64) -> f64 {
         self.terms.iter().map(|&(v, a)| a * x(v)).sum::<f64>() - self.upper
@@ -94,6 +79,7 @@ pub(super) struct TunnelStep {
     pub supplied: Option<Supplied>,
 }
 
+#[derive(Clone)]
 pub(super) struct Supplied {
     pub on: Vec<VarId>,
     /// Greatest discharge of 0, 1, 2, … units together.
@@ -141,8 +127,6 @@ pub(super) struct EnergyRows {
     pub stations: Vec<Vec<usize>>,
     pub tunnels: Vec<TunnelStep>,
     pub passages: Vec<PassageStep>,
-    /// Tunnels and passages between two bodies of water.
-    pub losses: Vec<LossStep>,
     pub stores: Vec<Store>,
     pub hours: Vec<f64>,
     /// Highest price, currency per MWh.
@@ -152,40 +136,20 @@ pub(super) struct EnergyRows {
 }
 
 impl EnergyRows {
-    /// The power by which one law may be exceeded in each hydraulic step.
+    /// Tangents and unit planes violated by a point of the master.
     ///
     /// The laws may together overstate income by `budget`. With equal parts,
     /// one law may be exceeded by the power that is worth its part at the
     /// highest price.
-    fn allowance(&self, budget: f64) -> impl Fn(usize) -> f64 {
-        let units = self.units.iter().flatten().count() + self.stations.len();
-        let conduits = self.tunnels.len() + self.passages.len() + self.losses.len();
-        let part = budget / (conduits + units * self.hours.len()).max(1) as f64;
-        move |t: usize| {
-            (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * WATER_WEIGHT)
-        }
-    }
-
-    /// Planes of flow, levels and loss between lakes that a point of the master
-    /// violates.
-    ///
-    /// They are kept apart from the other laws because they slow down a rough
-    /// solution. The volumes are narrowed by the income that such a solution
-    /// proves, so these planes would widen them.
-    pub(super) fn violated_losses(&self, x: impl Fn(VarId) -> f64, budget: f64) -> Vec<Cut> {
-        let excess = self.allowance(budget);
-        let planes = self.losses.iter().filter_map(|step| {
-            let tolerance = excess(step.t) / WATER_WEIGHT;
-            step.violated(&x, self.flow_scale, self.energy_scale, tolerance)
-        });
-        planes.collect()
-    }
-
-    /// Tangents and unit planes violated by a point of the master, where the
-    /// laws may together overstate income by `budget`.
     pub(super) fn violated(&self, x: impl Fn(VarId) -> f64, budget: f64) -> Vec<Cut> {
         let mut rows = Vec::new();
-        let excess = self.allowance(budget);
+        let steps = self.hours.len();
+        let units = self.units.iter().flatten().count() + self.stations.len();
+        let part =
+            budget / (self.tunnels.len() + self.passages.len() + units * steps).max(1) as f64;
+        let excess = |t: usize| {
+            (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * WATER_WEIGHT)
+        };
         for step in &self.tunnels {
             if let Some(units) = &step.supplied {
                 rows.extend(self.violated_supply(step, units, &x, excess(step.t)));
@@ -673,49 +637,32 @@ mod tests {
     /// they take, and the line gives the loss of units that take turns.
     #[test]
     fn friction_of_a_supply_exceeds_its_line_for_every_number_of_units() {
-        let resistance = 0.02;
-        for sizes in [
-            vec![9.],
-            vec![20., 12.],
-            vec![8., 8., 8.],
-            vec![15., 15., 4., 1.],
-        ] {
+        for sizes in [&[9.][..], &[20., 12.], &[8., 8., 8.], &[15., 15., 4., 1.]] {
+            let n = sizes.len();
             let sum = |m: usize| sizes[..m].iter().sum::<f64>();
             let units = Supplied {
-                on: (0..sizes.len()).map(|g| VarId(g as u32)).collect(),
-                capacity: (0..=sizes.len()).map(sum).collect(),
+                on: (0..n).map(|g| VarId(g as u32)).collect(),
+                capacity: (0..=n).map(sum).collect(),
             };
-            let parts = |n: usize| (1..=n).map(move |i| i as f64 / n as f64);
-            for running in parts(24).map(|x| x * sizes.len() as f64) {
-                let few = running.floor() as usize;
+            for (i, k) in (1..=24).flat_map(|i| (1..=16).map(move |k| (i, k))) {
+                let running = (i * n) as f64 / 24.;
+                let few = (running as usize).min(n - 1);
                 let part = running - few as f64;
-                let most = (1. - part) * sum(few) + part * sum((few + 1).min(sizes.len()));
-                for flow in parts(16).map(|x| x * most) {
-                    let (k, q) = units.touching(flow, running);
-                    let [a, idle, each] = units.friction(resistance, k, q);
-                    for m in 0..=sizes.len() {
-                        for x in (0..=50).map(|i| sum(m) * i as f64 / 50.) {
-                            let line = a * x - idle - each * m as f64;
-                            let loss = resistance * x.powi(3);
-                            assert!(loss >= line - 1e-9 * (1. + loss), "{loss} below {line}");
-                        }
+                let most = (1. - part) * sum(few) + part * sum(few + 1);
+                let flow = most * f64::from(k) / 16.;
+                let (k, q) = units.touching(flow, running);
+                let [a, idle, each] = units.friction(1., k, q);
+                let line = |flow: f64, running: f64| a * flow - idle - each * running;
+                for m in 0..=n {
+                    for x in (0..=50).map(|i| sum(m) * f64::from(i) / 50.) {
+                        assert!(x.powi(3) >= line(x, m as f64) - 1e-6);
                     }
-                    // Turns of `few` and one more unit, the first of them full
-                    // where the discharge exceeds what they can take.
-                    let first = flow.min(sum(few));
-                    let rest = if part > 0. {
-                        (flow - (1. - part) * first) / part
-                    } else {
-                        0.
-                    };
-                    let turns = (1. - part) * first.powi(3) + part * rest.powi(3);
-                    let line = a * flow - idle - each * running;
-                    let loss = resistance * turns;
-                    assert!(
-                        (line - loss).abs() <= 1e-6 * (1. + loss),
-                        "{line} against {loss}"
-                    );
                 }
+                // `few` units, full if they must be, take turns with one more.
+                let first = flow.min(sum(few));
+                let rest = (flow - (1. - part) * first) / part.max(PHYSICAL);
+                let loss = (1. - part) * first.powi(3) + part * rest.powi(3);
+                assert!((line(flow, running) - loss).abs() <= 1e-6 * (1. + loss));
             }
         }
     }

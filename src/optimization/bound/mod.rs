@@ -40,7 +40,6 @@ mod energy;
 mod gates;
 mod hydraulics;
 mod linearized;
-mod losses;
 mod master;
 mod minimums;
 mod model;
@@ -50,7 +49,6 @@ mod ranges;
 mod relaxation;
 mod search;
 mod spill;
-mod stage;
 mod surface;
 
 pub(crate) use master::Candidate;
@@ -144,12 +142,11 @@ pub struct ObjectiveBound {
 pub(crate) struct Relaxation {
     pub(crate) upper_bound: f64,
     pub(crate) coupled_upper_bound: Option<f64>,
-    /// What a search that stopped at its first schedule knows of better ones.
+    /// From a search that stopped at its first schedule.
     pub(crate) known: Option<Known>,
 }
 
-/// What a solution of the relaxation proves about schedules that earn more than
-/// a verified one.
+/// What the relaxation proves about schedules better than a verified one.
 pub(crate) struct Known {
     /// Volumes by reservoir and hydraulic vertex that they can reach, m³.
     volumes: Vec<Vec<Bounds>>,

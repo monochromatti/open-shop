@@ -71,13 +71,7 @@ pub fn linear_programs(case: &ScheduleCase) -> Result<Vec<Record>, Error> {
     let problem = PreparedProblem::new(case)?;
     let gap = SolveOptions::default().time_accuracy.relative_objective;
     let (records, result) = record("plan-search", || {
-        problem.solve_relaxation(
-            Search::Cold(None),
-            Deadline::default(),
-            gap,
-            &|_| None,
-            None,
-        )
+        problem.solve_relaxation(Search::Cold(None), Deadline::default(), gap, &|_| None)
     });
     match result {
         // The search ends once its programs are recorded.

@@ -784,7 +784,6 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             expired,
             0.,
             &|_| None,
-            None,
         )
         .unwrap();
     assert_eq!(interrupted.upper_bound, bound.upper_bound);
@@ -795,7 +794,6 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
             expired,
             0.,
             &|_| None,
-            None,
         ),
         Err(Error::TimeLimit)
     ));

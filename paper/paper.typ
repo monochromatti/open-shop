@@ -2916,48 +2916,33 @@ with the gate at its widest opening. This is the friction law of the energy
 balance with a constant $R$. For a full passage it is exact.
 
 Second, the flow $Q(H_s, H_r)$ from a supplying to a receiving level rises with
-$H_s$ and falls with $H_r$, and $abs(Q)$ grows with the opening. The planes are
-stated in the mean volumes $V_s, V_r$ of the lakes over the step, not in their
-levels. A level curve can bend sharply within the reachable volumes, and a short
-passage turns a few centimetres between a line and the curve into a large flow.
+$H_s$ and falls with $H_r$, and $abs(Q)$ grows with the opening. Over the
+reachable levels we therefore seek planes
 
-Let the volume stay within $W$ of its mean $V$ during a step. If the level curve
-$H$ is concave there, the mean level $overline(H)$ of every such path satisfies
+$ Q <= alpha H_s + beta H_r + gamma, quad alpha >= 0 >= beta, $
 
-$ 1/2 (H(V - W) + H(V + W)) <= overline(H) <= H(V), $
-
-because $H$ lies below its tangent at $V$ and above its chord from $V-W$ to $V+W$.
-The chord of $H$ between the least and the greatest volume during the step, taken at
-$V$, is another lower limit. It is the closer one where these volumes differ by
-less than $2 W$. For a convex curve the inequalities are reversed, and for any other
-$H(V - W) <= overline(H) <= H(V + W)$. Let $H^-(V)$ and $H^+(V)$ be the closest of these
-limits. They rise with $V$ and, for a table, are linear between its points, those
-shifted by $plus.minus W$ and the crossings with the chord. Over the reachable volumes we seek planes
-
-$ Q <= alpha V_s + beta V_r + gamma, quad alpha >= 0 >= beta, $
-
-above $Q(H^+(V_s), H^-(V_r))$ for the widest opening where $Q > 0$ and the narrowest where $Q < 0$. Exchanging
+for the widest opening where $Q > 0$ and the narrowest where $Q < 0$. Exchanging
 the ends bounds $-Q$ and thus gives the planes below $Q$. The slopes come from a
 linear program over a sample of the law that minimizes the plane at the solution
 to be cut. For the constant we use the level $N(H_r, Q)$ that a flow needs, which is
-explicit and increases with both arguments, and the least volume $S(H)$ with
-$H^+(S) >= H$. On a cell $[v_0, v_1] times [q_0, q_1]$ of receiving volumes and flows
+explicit and increases with both arguments. On a cell
+$[h_0, h_1] times [q_0, q_1]$ of receiving levels and flows
 
-$ Q - alpha V_s - beta V_r <= q_1 - alpha S(N(H^-(v_0), q_0)) - beta v_1. $
+$ Q - alpha H_s - beta H_r <= q_1 - alpha N(h_0, q_0) - beta h_1. $
 
 We halve the cell with the largest right side until it is within 0.01% of the
 flow range of a value that the law attains, and take that right side as $gamma$. It is
-valid wherever the division stops, so the slopes need not be exact. A volume that
+valid wherever the division stops, so the slopes need not be exact. A level that
 cannot change gets the slope zero: any slope would fit it, and a steep one would
 magnify rounding errors. Where
-$Q < 0$ the supplying volume and the needed receiving level take these roles.
+$Q < 0$ the supplying level and the needed receiving level take these roles.
 Where both levels can lie at or below the sill, the plane must also exceed
 $Q = 0$ there.
 
 With listed positions, let $m$ be the least value of the plane over the
-reachable volumes. Then $q_k <= alpha V_s + beta V_r + gamma - (1 - w_k) m$ holds
-for the chosen position and for one without flow. A pressure junction has no
-volume, and there the planes use the ends of its head range. A
+reachable levels. Then $q_k <= alpha H_s + beta H_r + gamma - (1 - w_k) m$ holds
+for the chosen position and for one without flow. The planes use linear bounds of the
+levels in the volumes and, at a pressure junction, the ends of its head range. A
 free fall has the constant target level $z_n$. Its planes follow when a solution
 violates them if the passage is dry in the middle of the reachable levels.
 
@@ -2971,56 +2956,13 @@ because $N_p <= N_p (H_(i+1))$ between two samples.
 The nonlinear network model states each element as it is, except that $Phi^"cd"$ of a
 partly full element lies between two tables.
 
-The planes are only as close as the range of volumes, because the flow through a
+The planes are only as close as the range of levels, because the flow through a
 partly full passage is convex in the supplying level. The law holds for the mean
 levels over a step. A mean level rises with the volumes before and after, so
 it lies between its values at both least and at both greatest volumes. This range is
 narrower than that of the levels during the step, and @eq:volume-step
 limits the volumes themselves. In the spatial search the opening stays free within
 its range, so the bound may choose it anew in every hydraulic step.
-
-=== Loss between two lakes
-<sec:lake-loss>
-
-The friction tangents price the flow of a tunnel alone, and the rows of the level
-difference enclose the flow alone. Between two lakes a small flow against the level
-difference then costs almost nothing in the relaxation, and lifts the lower lake.
-The loss, however, is the product of both. With the levels $H_a, H_b$ at the ends,
-
-$ ell = Q (H_a - H_b). $
-
-For any slopes $alpha, beta, kappa$ let
-
-$ c = max (alpha H_a + beta H_b + kappa Q - Q (H_a - H_b)) $
-
-over all levels and flows that satisfy the law of the tunnel. Then
-$ell >= alpha H_a + beta H_b + kappa Q - c$ at each of them. As for the planes of
-@sec:passage-bounds, the slopes come from a linear program over a sample of the law,
-and only $c$ must be a bound.
-
-In a full tunnel $H_a - H_b = R Q abs(Q)$. With $beta = -alpha$ the levels drop
-out, and
-
-$ c = max_Q (alpha R Q abs(Q) + kappa Q - R abs(Q)^3) $
-
-lies at an end of the flow range, at $Q = 0$ or, with $Q = s r$ and $s = plus.minus 1$,
-at $3 r = s alpha plus.minus sqrt(alpha^2 + 3 s kappa \/ R)$. The maximand is linear in
-$R$, so the two extremes of the resistance suffice for a gate. For flow in one
-direction and $alpha = 2 a$, $kappa = -R a^2$ the plane is
-$ell >= 2 a (H_a - H_b) - R a^2 Q$, which restates $R Q (Q - a)^2 >= 0$.
-
-In a passage we use the level $N(H_r, q)$ that a flow $q >= 0$ into the level $H_r$
-needs. On a cell $[h_0, h_1] times [q_0, q_1]$ the supplying level lies between
-$N(h_0, q_0)$ at the widest opening and $N(h_1, q_1)$ at the narrowest. The
-maximand is linear in each of $H_a$, $H_b$ and $Q$, so on this box it is greatest at
-a corner. Halving the cell with the largest corner value approaches $c$ from above.
-Where both levels lie at or below the sill, $Q = 0$ and no loss belongs to their
-difference. The corners of that region enter $c$ too.
-
-With listed positions, let $m$ be the greatest value of $alpha H_a + beta H_b - c$ over
-the reachable levels. The loss of position $k$ is then at least
-$alpha H_a + beta H_b + kappa q_k - c - (1 - w_k) m$. The planes are left out of the rough
-solutions that narrow the volumes, because they lower the accuracy of those.
 
 === Pricing the continuous master before branching
 <sec:pricing>

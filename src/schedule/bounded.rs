@@ -30,13 +30,8 @@ impl PreparedProblem<'_> {
             })?;
         let schedule = self.feasible_start(schedule)?;
         let deadline = Deadline::after(Instant::now(), allowance.as_secs_f64());
-        let relaxation = self.solve_relaxation(
-            Search::Bound(&schedule, scope),
-            deadline,
-            0.,
-            &|_| None,
-            None,
-        )?;
+        let relaxation =
+            self.solve_relaxation(Search::Bound(&schedule, scope), deadline, 0., &|_| None)?;
         ObjectiveBound::new(self, &schedule, scope, &relaxation)
     }
 

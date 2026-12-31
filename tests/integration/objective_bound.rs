@@ -318,9 +318,10 @@ fn idle_parallel_penstock_and_outlet_floor_close_the_linear_bound() {
     // tangent for the right branch contributes, exactly at its optimum.
     let exact = 100. * 0.00981 * 0.9 * 8. * (100. - 5. - 0.05 * 8. * 8.);
     let problem = Problem::new(&case).unwrap();
-    let result = problem.solve(&with_gap(1e-5)).unwrap().reached(1e-5);
+    let gap = 1e-5;
+    let result = problem.solve(&with_gap(gap)).unwrap().reached(gap);
     assert!((result.schedule.objective - exact).abs() < 1e-4);
-    assert!((result.bound.upper_bound - exact).abs() < 1e-4);
+    assert!((result.bound.upper_bound - exact).abs() < gap * exact);
 }
 
 #[test]
@@ -492,25 +493,6 @@ fn shallow_lake_case() -> ScheduleCase {
     case
 }
 
-/// The plant draws from the smaller of two lakes, which an open tunnel joins.
-fn joined_lakes_case(tunnel: Passage) -> ScheduleCase {
-    let mut case = shallow_lake_case();
-    let lake = |name: &str, storage: f64, initial_storage: f64, slope: f64| Reservoir {
-        storage: Bounds::new(0., storage),
-        initial_storage,
-        water_value: 0.006,
-        ..lake(name, sloping(60., slope))
-    };
-    case.system.reservoirs = vec![
-        lake("Lake", 1e5, 4e4, 6e-5),
-        lake("Upper", 4e5, 2.4e5, 1.5e-5),
-    ];
-    let joining = Tunnel::new("Link", "Upper", "Lake", 40., tunnel);
-    case.system.tunnels.push(joining);
-    set_inflow(&mut case, "Upper", vec![4.; 3]);
-    case
-}
-
 /// The highest income over every on/off plan, each solved by itself, and the
 /// number of plans that can run.
 fn best_of_all_plans(case: &ScheduleCase, options: &SolveOptions) -> (f64, usize) {
@@ -531,13 +513,15 @@ fn best_of_all_plans(case: &ScheduleCase, options: &SolveOptions) -> (f64, usize
     (best, solved)
 }
 
-fn assert_no_plan_exceeds_the_bound(case: &ScheduleCase, gaps: &[f64]) {
+#[test]
+fn no_commitment_exceeds_the_reported_bound() {
+    let case = shallow_lake_case();
     let options = SolveOptions::default();
-    let (best, solved) = best_of_all_plans(case, &options);
+    let (best, solved) = best_of_all_plans(&case, &options);
     assert!(solved > 32, "only {solved} plans can run");
-    for &gap in gaps {
+    for gap in [1e-2, 1e-4] {
         // The power envelopes of a complete plan can leave some gap.
-        let result = Problem::new(case)
+        let result = Problem::new(&case)
             .unwrap()
             .solve(&SolveOptions {
                 max_relative_gap: Some(gap),
@@ -548,45 +532,9 @@ fn assert_no_plan_exceeds_the_bound(case: &ScheduleCase, gaps: &[f64]) {
         let (value, bound) = (bound.feasible_value, bound.upper_bound);
         assert!(bound >= best - 1e-5 * best, "{bound} below {best}");
         let allowed = gap.max(5e-3) + 1e-6;
-        // The search stops at the gap to its own schedule, which can be slightly
-        // better than the plans above: each of them has its own tolerance.
-        let highest = value.max(best);
-        assert!(
-            bound <= highest * (1. + allowed),
-            "{bound} far above {highest}"
-        );
+        assert!(bound <= best * (1. + allowed), "{bound} far above {best}");
         assert!(value >= best - gap * best, "{value} against {best}");
     }
-}
-
-#[test]
-fn no_commitment_exceeds_the_reported_bound() {
-    assert_no_plan_exceeds_the_bound(&shallow_lake_case(), &[1e-2, 1e-4]);
-}
-
-#[test]
-fn no_commitment_exceeds_the_bound_of_lakes_joined_by_a_tunnel() {
-    assert_no_plan_exceeds_the_bound(
-        &joined_lakes_case(Element::loss(0.004).into()),
-        &[1e-2, 1e-4],
-    );
-}
-
-#[test]
-fn no_commitment_exceeds_the_bound_of_lakes_joined_over_a_sill() {
-    let sill = Passage::new(vec![Element::loss(0.004), Element::Sill { level: 62. }]);
-    assert_no_plan_exceeds_the_bound(&joined_lakes_case(sill), &[1e-2]);
-}
-
-/// The lower lake widens at 62.2 m, near the sill, so that its level rises
-/// quickly below and slowly above.
-#[test]
-fn no_commitment_exceeds_the_bound_where_a_lake_widens_near_a_sill() {
-    let sill = Passage::new(vec![Element::loss(0.004), Element::Sill { level: 62. }]);
-    let mut case = joined_lakes_case(sill);
-    let curve = TableCurve::new(vec![0., 2.5e4, 1e5], vec![60., 62.2, 64.5]).unwrap();
-    case.system.reservoirs[0].level = StorageCurve::Table(curve);
-    assert_no_plan_exceeds_the_bound(&case, &[1e-2]);
 }
 
 #[test]

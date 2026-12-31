@@ -131,9 +131,7 @@ impl State {
                 }
             }
         }
-        let allowed = budget * self.dispatcher.scale;
-        let laws = self.energy.violated(&x, allowed).into_iter();
-        for row in laws.chain(self.energy.violated_losses(&x, allowed)) {
+        for row in self.energy.violated(&x, budget * self.dispatcher.scale) {
             solver.add_constraint(&ScipLinearRow {
                 name: "law".into(),
                 coefficients: row

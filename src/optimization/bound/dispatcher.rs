@@ -4,13 +4,9 @@
 //!
 //! Many units run at a fraction in the relaxation, and rounding all of them
 //! gives a poor plan. A search from a schedule therefore first improves one
-//! station at a time. It solves the master with the units of every other
-//! station held as in the best schedule, rounds the units left free and
-//! dispatches the plan. If the master earns no more than the schedule, this
-//! station alone cannot improve it. The stations take turns until each has tried
-//! the best schedule. Fixing most decisions is the neighbourhood search of Danna,
-//! Rothberg and Le Pape, "Exploring relaxation induced neighborhoods to improve
-//! MIP solutions" (2005).
+//! station at a time: it holds the units of all others as in the best schedule,
+//! solves the master, rounds the units left free and dispatches the plan. The
+//! stations take turns until each has tried the best schedule.
 
 use super::{
     completion::Completion,
@@ -26,7 +22,6 @@ use std::{
     collections::{BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, channel},
     },
 };
@@ -61,9 +56,8 @@ enum Request {
 /// The best schedule, and what is left to try with it.
 #[derive(Default)]
 struct Turns {
-    /// The master with the cuts so far.
+    /// The master with the cuts so far, in a search from a schedule.
     program: Option<Arc<Program>>,
-    /// None in a search without a schedule to start from.
     best: Option<(f64, Arc<DiscreteControls>)>,
     stations: usize,
     /// The station whose turn is next, and how many turns are left until every
@@ -144,24 +138,23 @@ impl Work {
     fn found(&self, income: f64, plan: DiscreteControls) {
         let mut queue = self.queue.lock().unwrap();
         let turns = &mut queue.turns;
-        if turns.best.as_ref().is_some_and(|(best, _)| income > *best) {
+        if turns.best.as_ref().is_none_or(|(best, _)| income > *best) {
             turns.best = Some((income, Arc::new(plan)));
             turns.left = turns.stations;
             self.changed.notify_all();
         }
     }
 
-    /// Income that a turn has to exceed.
-    fn best(&self) -> f64 {
+    /// Income of the best schedule.
+    fn best(&self) -> Option<f64> {
         let queue = self.queue.lock().unwrap();
-        let best = queue.turns.best.as_ref();
-        best.map_or(f64::NEG_INFINITY, |(income, _)| *income)
+        queue.turns.best.as_ref().map(|(income, _)| *income)
     }
 
     /// Whether a station waits for its turn.
     fn turn_waits(&self) -> bool {
         let turns = &self.queue.lock().unwrap().turns;
-        turns.left > 0 && turns.program.is_some() && turns.best.is_some()
+        turns.left > 0 && turns.program.is_some()
     }
 
     /// Whether a complete plan waits because every thread is busy, or the search
@@ -227,28 +220,25 @@ impl Dispatcher {
         let work = Arc::new(Work::default());
         let stations = Arc::new(columns.stations());
         let known = known.map(|(value, plan)| (value / scale, Arc::new(plan)));
-        let best = known
-            .as_ref()
-            .map_or(f64::NEG_INFINITY, |(value, _)| *value);
-        let found = Arc::new(AtomicBool::new(known.is_some()));
-        {
-            let turns = &mut work.queue.lock().unwrap().turns;
-            (turns.best, turns.stations) = (known, stations.len());
-        }
+        let best = known.as_ref().map_or(f64::NEG_INFINITY, |k| k.0);
+        work.queue.lock().unwrap().turns = Turns {
+            best: known,
+            stations: stations.len(),
+            ..Default::default()
+        };
         // The same plan can appear in several parts of the tree.
         let dispatched = Arc::new(Mutex::new(BTreeSet::<DiscreteControls>::new()));
         let (answer, reply) = channel();
         for _ in 0..threads {
             let (worker, dispatched) = (Worker(Arc::clone(&work)), Arc::clone(&dispatched));
             let (answer, columns) = (answer.clone(), columns.clone());
-            let (found, stations) = (Arc::clone(&found), Arc::clone(&stations));
+            let stations = Arc::clone(&stations);
             scope.spawn(move || {
                 let work = &worker.0;
                 // Dispatch a plan that is new and report its income at once.
                 let value = |c: Candidate| {
                     let new = dispatched.lock().unwrap().insert(c.plan.clone());
                     if let Some(income) = new.then(|| dispatch(&c)).flatten() {
-                        found.store(true, Ordering::Relaxed);
                         work.found(income / scale, c.plan);
                         // The receiver is gone only when the search has ended.
                         let _ = answer.send(Answer::Income(income / scale));
@@ -268,7 +258,7 @@ impl Dispatcher {
                             if program.hold(&held)
                                 && !columns.settled(&program, &stations[station])
                                 && let Some(solution) = program.optimum(deadline)
-                                && program.value(&solution.point) > work.best()
+                                && Some(program.value(&solution.point)) > work.best()
                                 && !work.plan_waits()
                                 && let Some(candidate) =
                                     Completion::quick_candidate(&program, &solution.point, &columns)
@@ -291,7 +281,7 @@ impl Dispatcher {
                             // rounded plan directly without waiting on the completion LP.
                             // `Completion::near` still runs below so `plan.improve` can
                             // refine it; `dispatched` skips re-dispatching if unchanged.
-                            if !found.load(Ordering::Relaxed)
+                            if work.best().is_none()
                                 && !abandon()
                                 && let Some(candidate) =
                                     Completion::quick_candidate(&program, &point, &columns)
@@ -309,7 +299,7 @@ impl Dispatcher {
                             if let Some(mut plan) = plan {
                                 // A first schedule should not wait for a
                                 // better plan.
-                                if !found.load(Ordering::Relaxed) {
+                                if work.best().is_none() {
                                     value(plan.candidate(&columns));
                                 }
                                 plan.improve(deadline, abandon);
