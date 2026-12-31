@@ -2,7 +2,8 @@
 //! do not insert hydraulic states or create new control decisions.
 
 use super::{
-    DischargeColumns, HeadRule, ReleaseSeries, Routing, StorageCell, StoragePath, order_times,
+    DischargeColumns, EnteringFlow, HeadRule, ReleaseSeries, Routing, StorageCell, StoragePath,
+    order_times,
 };
 use crate::{
     Error, RiverTransport, RiverWave, Schedule, ScheduleCase,
@@ -49,6 +50,8 @@ pub(super) fn build(
         };
         n
     ];
+    let mut entering = Vec::new();
+    entering.resize_with(n, Vec::new);
     let mut arrivals = vec![vec![]; n];
     let mut inventory = vec![vec![]; n];
     let mut transfers = vec![];
@@ -152,6 +155,23 @@ pub(super) fn build(
                 .collect(),
             grid,
         };
+        entering[i] = match &inlet[i] {
+            Some(wave) => {
+                let mut grid = base.clone();
+                grid.extend_from_slice(interior_knots(wave, start, end));
+                order_times(&mut grid);
+                pieces(wave, &grid)
+            }
+            None => {
+                let mut flows = pieces(&emitted, &releases[i].grid);
+                for (flow, mean) in flows.iter_mut().zip(&releases[i].rates) {
+                    if let [rate] = flow.coefficients.as_mut_slice() {
+                        rate.clone_from(mean);
+                    }
+                }
+                flows
+            }
+        };
         waves[i] = Some(emitted);
         routed[i] = Some(arrival);
     }
@@ -233,6 +253,7 @@ pub(super) fn build(
         discharges: columns,
         transfers,
         releases,
+        entering,
         arrivals,
         inventory,
         reservoir_net,
@@ -291,6 +312,15 @@ fn route(
             .collect();
         Ok((emitted, arrival, transit))
     }
+}
+
+fn pieces(wave: &RiverWave, grid: &[f64]) -> Vec<EnteringFlow> {
+    (grid.windows(2))
+        .map(|w| EnteringFlow {
+            start: w[0],
+            coefficients: wave.coefficients_on(w[0], w[1]),
+        })
+        .collect()
 }
 
 pub(super) fn interior_knots(wave: &RiverWave, a: f64, b: f64) -> &[f64] {
