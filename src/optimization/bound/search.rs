@@ -180,8 +180,8 @@ impl State {
         laws.filter(|l| l.income > 0.).collect()
     }
 
-    /// The range to divide first, or `None` if the laws explain too little of
-    /// the gap of a complete plan.
+    /// The range to divide first, or `None` if the laws are worth next to
+    /// nothing or explain too little of the gap of a complete plan.
     ///
     /// A law matters as much as the linear program would lose if its rows met
     /// it: its excess times their multipliers. Rows that do not bind yet may do
@@ -193,6 +193,10 @@ impl State {
         bound: f64,
         complete: bool,
     ) -> Option<Division> {
+        // The result is no closer than the bound of a plan that left the tree.
+        if bound <= self.removed {
+            return None;
+        }
         let gap = bound - self.target();
         let multipliers = multipliers(context);
         let mut laws = self.exceeded(node.point);
@@ -201,10 +205,10 @@ impl State {
             l.income = priced + UNPRICED * l.income;
         }
         let total: f64 = laws.iter().map(|l| l.income).sum();
-        // Excesses worth nearly nothing explain the gap of a node only if it
-        // lies next to the target. Dividing would then go on for long.
+        // Next to the target, excesses worth nearly nothing would still explain
+        // the gap of a node, and dividing would go on for long.
         let least = LEAST_LOSS * self.budget(bound) / GAP_SHARE;
-        if complete && total < least.max(EXPLAINED * gap) {
+        if total < least || complete && total < EXPLAINED * gap {
             return None;
         }
         // A complete plan leaves nothing else to decide.

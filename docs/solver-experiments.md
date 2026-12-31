@@ -150,7 +150,9 @@ What decided the design:
   helped and 15% or less where it did not.
 - A complete plan also leaves once all its laws together are worth less than a
   thousandth of the requested gap. Without this, a node just above the target divided
-  ranges until the time limit. The same limit for each law by itself left one
+  ranges until the time limit. Nor is a node divided whose bound is below that of a
+  plan that left the tree, since the result cannot fall below it. That used up the time
+  of SCIP's later stages in up to half of the runs of one small case. The same limit for each law by itself left one
   day of October 2022 at 0.02%, as many small excesses add up.
 - Improving the first plan took 28 seconds in April 2020 while closer programs waited,
   whose rounding takes 4 seconds. The first program lacks most friction rows, so it

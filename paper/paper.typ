@@ -1325,7 +1325,8 @@ program and proceed in one of four ways.
 + Otherwise we branch on a fractional decision. When none is left we
   submit the plan to nonlinear dispatch, and go on dividing below it while the
   overstated laws explain at least a quarter of the remaining gap. A plan that
-  is left earlier keeps its bound in the reported gap.
+  is left earlier keeps its bound in the reported gap. Nodes with a lower bound
+  are then no longer divided.
 
 Before solving the program we tighten the range of each variable from the
 rows that contain it, as in @belotti2010, and round the range of a decision
