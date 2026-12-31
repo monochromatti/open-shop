@@ -688,7 +688,7 @@ struct Sqp<'a, 'f> {
     /// Share of income that the solve may leave.
     gain: f64,
     tolerance: f64,
-    deadline: Deadline<'a>,
+    deadline: Deadline,
     iterate: Iterate,
     /// `Δ`, a share of the range of each variable.
     trust_radius: f64,
@@ -716,7 +716,7 @@ struct Sqp<'a, 'f> {
 pub(crate) fn solve<'a, 'f>(
     evaluator: &'a mut dyn SqpProblem,
     options: &SolveOptions,
-    deadline: Deadline<'a>,
+    deadline: Deadline,
     gain: f64,
     replay: Option<&'a mut Replay<'f>>,
     hints: Option<&ReductionHints>,
@@ -824,7 +824,7 @@ impl<'a, 'f> Sqp<'a, 'f> {
     fn new(
         evaluator: &'a mut dyn SqpProblem,
         options: &SolveOptions,
-        deadline: Deadline<'a>,
+        deadline: Deadline,
         gain: f64,
         replay: Option<&'a mut Replay<'f>>,
     ) -> Result<Self, Error> {

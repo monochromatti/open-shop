@@ -18,8 +18,8 @@ use std::{
     },
 };
 
-/// Value of a plan's verified schedule in currency, found before the deadline.
-pub(crate) type Dispatch<'a> = dyn Fn(&Candidate, Deadline<'_>) -> Option<f64> + Sync + 'a;
+/// Value of a plan's verified schedule in currency.
+pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
 
 /// Tunnel and unit laws near the trajectory that follows from controls.
 pub(super) type Laws<'a> = dyn Fn(&Controls) -> Option<Linearization> + Sync + 'a;
@@ -102,7 +102,6 @@ impl Drop for Worker {
 pub(super) struct Dispatcher {
     work: Arc<Work>,
     reply: Receiver<Answer>,
-    stop: Arc<AtomicBool>,
     threads: usize,
     pending: usize,
     /// Currency per unit of the master's objective.
@@ -120,7 +119,7 @@ impl Dispatcher {
         dispatch: &'env Dispatch<'env>,
         laws: &'env Laws<'env>,
         columns: CommandColumns,
-        deadline: Deadline<'env>,
+        deadline: Deadline,
         known: Option<f64>,
         scale: f64,
     ) -> Self {
@@ -130,19 +129,17 @@ impl Dispatcher {
         // The same plan can appear in several parts of the tree.
         let dispatched = Arc::new(Mutex::new(BTreeSet::<DiscreteControls>::new()));
         let found = Arc::new(AtomicBool::new(known.is_some()));
-        let stop = Arc::new(AtomicBool::new(false));
         let (answer, reply) = channel();
         for _ in 0..threads {
             let (worker, dispatched) = (Worker(Arc::clone(&work)), Arc::clone(&dispatched));
             let (answer, columns) = (answer.clone(), columns.clone());
-            let (found, stop) = (Arc::clone(&found), Arc::clone(&stop));
+            let found = Arc::clone(&found);
             scope.spawn(move || {
                 let work = &worker.0;
-                let deadline = deadline.until(&stop);
                 // Dispatch a plan that is new and report its income at once.
                 let value = |c: Candidate| {
                     let new = dispatched.lock().unwrap().insert(c.plan.clone());
-                    if let Some(income) = new.then(|| dispatch(&c, deadline)).flatten() {
+                    if let Some(income) = new.then(|| dispatch(&c)).flatten() {
                         found.store(true, Ordering::Relaxed);
                         // The receiver is gone only when the search has ended.
                         let _ = answer.send(Answer::Income(income / scale));
@@ -197,7 +194,6 @@ impl Dispatcher {
         Self {
             work,
             reply,
-            stop,
             threads,
             pending: 0,
             scale,
@@ -242,11 +238,6 @@ impl Dispatcher {
     /// Whether a plan gave a verified schedule.
     pub fn found(&self) -> bool {
         self.best.is_finite()
-    }
-
-    /// Let the dispatches end early.
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
     }
 
     /// Wait for every submitted plan.

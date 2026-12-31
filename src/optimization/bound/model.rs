@@ -133,7 +133,6 @@ impl PreparedProblem<'_> {
             income_unit,
             feasible,
             gap: max_relative_gap,
-            flows_are_held: self.flows_are_held(),
         };
         cuts.add(cuts.energy.initial());
         if known.is_none()
@@ -247,8 +246,6 @@ struct Cuts<'a> {
     /// Verified objective.
     feasible: Option<f64>,
     gap: f64,
-    /// See [`PreparedProblem::flows_are_held`].
-    flows_are_held: bool,
 }
 
 impl Cuts<'_> {
@@ -418,12 +415,15 @@ impl Cuts<'_> {
                 dispatcher,
                 smallest(known, upper).unwrap_or(f64::INFINITY),
                 deadline,
-                self.flows_are_held,
                 self.gap,
             )
         })?;
         if bound.is_finite() {
             Ok(bound)
+        } else if bound < 0. {
+            Err(Error::Infeasible(
+                "limits, water balances and operating ranges contradict each other".into(),
+            ))
         } else if deadline.remaining() < 0.01 {
             Err(Error::TimeLimit)
         } else {

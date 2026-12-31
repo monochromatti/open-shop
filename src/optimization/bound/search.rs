@@ -346,12 +346,9 @@ pub(super) fn order_equal_units(model: &Model, columns: &CommandColumns) {
     }
 }
 
-/// Search every plan. The result is an upper bound for the whole case, not above
-/// the known one, `upper`, and infinite if there is none.
-///
-/// It is `Infeasible` if the limits contradict each other on the time steps of
-/// the case. Finer steps can still allow a schedule if a flow follows the water
-/// levels, so only with `flows_are_held` does this stop the dispatches.
+/// Search every plan. The result is an upper bound for the whole case, not
+/// above the known one, `upper`. It is −∞ if the limits rule out every plan, and
+/// +∞ if the search ended before it had a bound.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search(
     model: &Model,
@@ -361,7 +358,6 @@ pub(super) fn search(
     mut dispatcher: Dispatcher,
     upper: f64,
     deadline: Deadline,
-    flows_are_held: bool,
     gap: f64,
 ) -> Result<f64, Error> {
     let (cost, cost_offset) = {
@@ -432,23 +428,12 @@ pub(super) fn search(
         .solve(model, &options)
         .map_err(|e| Error::Solver(e.to_string()))?;
     let state = &mut *state.borrow_mut();
+    state.dispatcher.finish()?;
     let open = match result.best_bound {
         Some(b) if b.is_finite() => b,
         _ if matches!(result.termination, TerminationStatus::Infeasible) => f64::NEG_INFINITY,
         _ => f64::INFINITY,
     };
-    let left = open.max(state.removed);
-    // Without a value to exceed, only contradictions cut nodes off.
-    let contradiction = left == f64::NEG_INFINITY && !state.dispatcher.found();
-    if contradiction && flows_are_held {
-        state.dispatcher.stop();
-    }
-    state.dispatcher.finish()?;
-    if contradiction {
-        return Err(Error::Infeasible(
-            "limits, water balances and operating ranges contradict each other".into(),
-        ));
-    }
-    let tree = left.max(state.target());
+    let tree = open.max(state.removed).max(state.target());
     Ok(tree.min(upper / scale) * scale)
 }

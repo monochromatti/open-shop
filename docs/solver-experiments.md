@@ -123,23 +123,25 @@ plan by 2.5%.
 
 **Infeasible after a start.** The seven-day synthetic case
 `small-forebay-distributed` loses its first generating unit for the second half
-of the week. SCIP proves it infeasible in 0.16 s. From the earlier schedule the
-search still used all of 6 s, because it waited for the dispatch of the start,
-which divides time steps until its time is up. It then took the empty clock as a
-sign that nothing was proven.
+of the week. SCIP proves it infeasible in 0.16 s, but from the earlier schedule
+the search reported no proof after 6 s. It waited for the dispatch of the start,
+and then took the empty clock as a sign that nothing was proven. It now reports
+the proof, still after 6 s.
 
-Stopping every dispatch at the proof was wrong, since the proof holds on the time
-steps of the case only. A pond of 1,000 m³ cannot hold an inflow that stops within
-an hour, but an open tunnel passes it on, which one flow for the whole hour cannot
-show. In 60 random cases with such a tunnel, 10 of the 12 with a proof had a
-schedule that the dispatch of a start found. So the search now stops only if no
-flow follows the water levels, as in the outage above, which takes 0.17 s. In 138
-random cases without such a tunnel or a spillway, 44 had a proof and none had a
-schedule.
+The dispatch spends that time restoring limits that it cannot restore. Its first
+trajectory empties the forebay and exceeds the limits by 10⁷ times their range, of
+which each step of the SQP removes some 0.15%. Ending a solve that would need more
+than 30 or 100 further steps at its present rate did not help, since the next solve
+goes on with more operating points.
 
-From scratch, all 12 cases still end as infeasible. A trial that searched again on
-halved time steps, at most three times, found a schedule for each of 14 cases with
-a tunnel and 20 of 35 with a weir or spillway, and took 2 s for the outage.
+Two attempts to stop dispatch at the proof lost valid schedules and were dropped:
+
+- **Always.** The proof holds on the time steps of the case only. Of 60 random cases
+  with an open tunnel from a small pond, 12 had a proof, and dispatch of a start
+  found a schedule for 10 of these on finer steps.
+- **Only if no flow follows the water levels.** SCIP keeps limits to 1e-9 and
+  verification accepts 1e-7. A lake with one unit and prescribed decisions, whose
+  limit on storage is rounded by 0.01 m³, has a proof and a verified schedule.
 
 ## Time
 

@@ -99,9 +99,14 @@ method and [model scope](model-validity.md) for assumptions and limits.
 | `SolveError` | Meaning |
 | --- | --- |
 | `Input` | The case, options or start are invalid. |
-| `Infeasible` | Proven: no schedule keeps every limit on the operating grid and time steps of the case. Relax a limit, or divide the intervals. A small pond is a common cause: on these steps it must hold a release that arrives or stops within an interval, even if a tunnel or spillway would pass it on. A search from a start also tries finer time steps, and may still find a schedule. |
+| `Infeasible` | Proven: no schedule keeps every limit on the operating grid and time steps of the case. Relax a limit, or divide the intervals. |
 | `NoSolution` | No attempt passed verification, but a schedule may exist. Allow more time, or see what stands in the way. |
 | `Failed` | An equation or a solver library failed, as its `cause` says. |
+
+A small pond is a common cause of `Infeasible`. The proof allows one flow for each time
+step, so the pond must hold a release that arrives or stops within an interval, even if a
+tunnel or spillway would pass it on. A search from a start also tries finer time steps and
+may still find a schedule. If not, it can take all of its time before it reports the proof.
 
 All but `Input` carry a `FailedSearch`: the `log`, any `upper_bound`, whether the search
 was `out_of_time`, and the `nearest` attempt, which broke its limits the least:

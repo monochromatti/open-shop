@@ -213,7 +213,7 @@ impl PreparedProblem<'_> {
         {
             let search = Search::Tighten(schedule, relaxation.upper_bound);
             if let Ok(tighter) =
-                self.solve_relaxation(search, trace.deadline, max_relative_gap, &|_, _| None)
+                self.solve_relaxation(search, trace.deadline, max_relative_gap, &|_| None)
                 && tighter.upper_bound < relaxation.upper_bound
             {
                 found.relaxation = Ok(tighter);

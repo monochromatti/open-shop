@@ -976,40 +976,29 @@ fn a_pond_too_small_for_an_arrival_that_stops_makes_the_case_infeasible() {
     assert!(solve(&case, 1000.).is_ok());
 }
 
-/// No flow here follows the water levels, so the proof holds on any time steps.
-/// Dispatch would divide them until its time is up.
+/// With unit A out of service, a pond of 200 m³ cannot take what still arrives.
+/// Dispatch tries to repair the start until its time is up, long after the proof.
 #[test]
-fn a_proof_that_a_case_is_infeasible_ends_the_search() {
+fn a_start_does_not_hide_that_a_case_is_infeasible() {
     let mut case = dispersed_cascade();
     let start = solve(&case);
-    case.limits
-        .push(Limit::new("Outage", Quantity::running("A")).max(0.));
+    case.limits.push(held("A", false));
     let pond = &mut case.system.reservoirs[2];
     pond.storage = Bounds::new(0., 200.);
     pond.initial_storage = 100.;
-    let proven = |case: &ScheduleCase| {
-        let problem = Problem::new(case).unwrap();
-        let options = SolveOptions {
-            time_limit: 5.,
-            ..Default::default()
-        };
-        let error = (problem.search(&options).start(&start).run()).unwrap_err();
-        let SolveError::Infeasible { search, .. } = &error else {
-            panic!("{error}");
-        };
-        assert!(!search.out_of_time, "{error}");
+    let options = SolveOptions {
+        time_limit: 3.,
+        ..Default::default()
     };
-    proven(&case);
-    for unit in ["B", "Lower"] {
-        case.limits.push(held(unit, true));
-    }
-    proven(&case);
+    let problem = Problem::new(&case).unwrap();
+    let error = (problem.search(&options).start(&start).run()).unwrap_err();
+    assert!(matches!(error, SolveError::Infeasible { .. }), "{error}");
 }
 
-/// An inflow of 10 m³/s stops at 0.5 h. A tunnel to a large lake passes it on,
-/// but with one flow for the whole hour the pond would have to store 9000 m³.
+/// An inflow of 10 m³/s stops at 0.5 h. A tunnel to a lake passes it on, but
+/// with one flow for the whole hour the pond would have to store 9000 m³.
 #[test]
-fn a_tunnel_can_pass_on_what_a_pond_cannot_hold_on_the_time_steps_of_the_case() {
+fn a_start_can_lead_to_a_schedule_that_needs_finer_time_steps_than_the_case() {
     let mut case = reservoir_case();
     free_units(&mut case);
     let system = &mut case.system;
@@ -1019,25 +1008,12 @@ fn a_tunnel_can_pass_on_what_a_pond_cannot_hold_on_the_time_steps_of_the_case() 
             initial_storage: 500.,
             ..lake("Pond", sloping(100., 2e-3))
         },
-        Reservoir {
-            storage: Bounds::new(0., 4e6),
-            initial_storage: 2e6,
-            ..lake("Low lake", sloping(98., 1.5e-6))
-        },
+        lake("Side lake", flat(101.)),
     ]);
-    system.tunnels = vec![Tunnel::new(
-        "Link",
-        "Pond",
-        "Low lake",
-        60.,
-        Element::loss(0.001),
-    )];
-    let mut inflow = reach(
-        "Inflow",
-        "Lake",
-        "Pond",
-        RiverTransport::Fixed { delay: 1. },
-    );
+    let link = Tunnel::new("Link", "Pond", "Side lake", 60., Element::loss(0.001));
+    system.tunnels = vec![link];
+    let delay = RiverTransport::Fixed { delay: 1. };
+    let mut inflow = reach("Inflow", "Lake", "Pond", delay);
     inflow.history = History::steps(vec![-1., -0.5, 0.], vec![10., 0.]);
     system.rivers = vec![inflow];
     let start = Controls {
@@ -1050,6 +1026,6 @@ fn a_tunnel_can_pass_on_what_a_pond_cannot_hold_on_the_time_steps_of_the_case() 
     let problem = Problem::new(&case).unwrap();
     let options = SolveOptions::default();
     let solution = problem.search(&options).start(start).run().unwrap();
-    replay_finer(&problem, &solution.schedule);
-    assert!(solution.bound.is_err());
+    let reason = solution.bound.unwrap_err();
+    assert!(reason.contains("on the time steps of the case"), "{reason}");
 }

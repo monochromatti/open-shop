@@ -27,7 +27,7 @@ use std::time::Instant;
 /// What is known of a search while it runs.
 pub(super) struct Trace<'o> {
     pub started: Instant,
-    pub deadline: Deadline<'o>,
+    pub deadline: Deadline,
     pub log: SearchLog,
     /// The unverified schedule that lies least far outside its limits.
     pub nearest: Option<Schedule>,
@@ -145,22 +145,16 @@ impl PreparedProblem<'_> {
         {
             best = Some(plan);
         }
-        // If a flow follows the levels, finer time steps can still allow a schedule.
-        let impossible = best.is_none()
-            && matches!(relaxation, Err(Error::Infeasible(_)))
-            && self.flows_are_held();
         let relaxation = match relaxation {
             Err(error) if best.is_none() && !error.failed_attempt() => return Err(error),
             attempted => attempted,
         };
-        let schedule = if impossible {
-            None
-        } else if best.is_none()
+        let schedule = if best.is_none()
             && let Some(controls) = self.prescribed_controls()
             && deadline.remaining() > 0.
         {
             // With every decision prescribed there is nothing to search. Dispatch
-            // solves the equations directly, on finer time steps if need be.
+            // solves the equations directly, whatever the relaxation concluded.
             let mut budget = options.clone();
             budget.time_limit = deadline.remaining();
             let result = self.dispatch(controls, None, &budget, deadline);
@@ -242,7 +236,7 @@ impl PreparedProblem<'_> {
     ) -> (Result<Relaxation, Error>, Option<VerifiedSchedule>) {
         // The search values plans here, on other threads.
         let shared = std::sync::Mutex::new((trace, None::<VerifiedSchedule>));
-        let dispatch = |candidate: &Candidate, deadline: Deadline<'_>| -> Option<f64> {
+        let dispatch = |candidate: &Candidate| -> Option<f64> {
             let mut budget = options.clone();
             budget.time_limit = deadline.remaining();
             if budget.time_limit <= 0.01 {
@@ -276,8 +270,6 @@ impl PreparedProblem<'_> {
                 // `consider` has seen each verified plan.
                 Ok(plan) if plan.is_verified() => {}
                 Ok(plan) => consider(&plan),
-                // It was cut short, since no schedule exists.
-                Err(_) if deadline.stopped() => {}
                 Err(error) => {
                     let (trace, _) = &mut *shared.lock().unwrap();
                     trace.record(SearchStep::Dispatch, Err(error.to_string()));
