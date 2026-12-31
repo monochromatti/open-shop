@@ -2641,6 +2641,12 @@ this morning already contains today's warning, and only the value of future warn
 and nine of ten are announced the evening before. There the inflow forecast in the state reduced the loss from 0.45% to 0.16% for the smaller reservoir, and
 changed it from 0.21% to 0.24% for the larger one. It is an extension for small reservoirs with short, well-announced floods.
 
+The same comparison with Straum uses the lake and pond of @tab:uncertain, with warnings and with floods that rise, peak and recede. The
+forecasts are reliable, and an archive of 365 days gives $rho_k$. All methods look four days ahead to one end value. Over 60 paths of 14 days,
+@eq:scorechain with nine bands earned $533 plus.minus 258$ (0.05%) less than cuts from the true probabilities with the pond of 2.2 days,
+and $140 plus.minus 142$ (0.01%) less with that of 0.6 days. Nine sampled futures lost $1,138 plus.minus 450$ and $275 plus.minus 185$, a mean
+forecast $3,094 plus.minus 890$ and $811 plus.minus 355$. The solver gap alone permits about 0.03%, so the smaller differences are not resolved.
+
 == Cuts from sampled volumes
 
 Working backwards from day $D$, we solve a day from volumes $V^1, dots, V^N$ for
