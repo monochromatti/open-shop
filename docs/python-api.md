@@ -310,6 +310,10 @@ A reservoir with both is an error. `last_week` and `transit` follow the core, se
 [terminal water values](watercourse.md#terminal-water-values). All amounts
 are in m³, not million m³. `examples/market.py` uses both reserves and prices.
 
+Such cuts can also come from Straum itself. `examples/day_by_day.py` works backwards from a
+later day, one day at a time, and averages the income over what the next morning may show.
+Each day can then be planned alone, with cuts that know the probabilities of a flood.
+
 ## Known limits
 
 - After Ctrl-C the `KeyboardInterrupt` comes at once, but the solver thread runs
