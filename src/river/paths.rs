@@ -537,16 +537,31 @@ impl RiverPaths {
         self.inlet[river].as_ref().unwrap_or(&self.release[river])
     }
 
-    /// The pieces of the flow entering a river, each with its operating interval.
+    /// The pieces of the flow entering a river, each with its operating interval. A curved
+    /// piece is cut into quarters: its coefficients then lie closer to the flow, and its
+    /// ends closer to the peak.
     pub(crate) fn entering_pieces(
         &self,
         river: usize,
         grid: &[f64],
     ) -> Vec<(usize, Vec<LinearForm>)> {
         let wave = self.entering(river);
-        (grid.windows(2).enumerate())
-            .flat_map(|(t, w)| pieces(wave, w[0], w[1]).map(move |(_, q)| (t, q)))
-            .collect()
+        let mut limited = Vec::new();
+        for (t, w) in grid.windows(2).enumerate() {
+            for ([left, right], piece) in pieces(wave, w[0], w[1]) {
+                if piece.len() <= 2 {
+                    limited.push((t, piece));
+                    continue;
+                }
+                let time = |k: f64| left + (right - left) * k / 4.;
+                let cuts = [left, time(1.), time(2.), time(3.), right];
+                limited.extend(
+                    cuts.windows(2)
+                        .map(|c| (t, wave.coefficients_on(c[0], c[1]))),
+                );
+            }
+        }
+        limited
     }
 
     /// Greatest violation of the bounds between two times, at the knots and

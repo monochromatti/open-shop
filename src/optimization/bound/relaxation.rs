@@ -281,9 +281,8 @@ impl<'m> Network<'_, 'm> {
                         // A continuous range admits every resistance between
                         // its extremes; the residual is linear in resistance.
                         let b = if gate.opening > 0. {
-                            let low = tunnel_residual_bounds(*q, gate.resistance, slope);
-                            let high = tunnel_residual_bounds(*q, gate.resistance_max, slope);
-                            Bounds::new(low.min.min(high.min), low.max.max(high.max))
+                            let resistance = Bounds::new(gate.resistance, gate.resistance_max);
+                            tunnel_residual_bounds(*q, resistance, slope)
                         } else {
                             drop
                         };
@@ -485,23 +484,29 @@ pub(super) fn storage_residual_bounds(
     range
 }
 
-pub(super) fn tunnel_residual_bounds(flow: Bounds, resistance: f64, slope: f64) -> Bounds {
-    let stationary = if resistance > 0. {
-        (slope / resistance) / 2.
-    } else {
-        0.
-    };
-    [
-        flow.min,
-        flow.max,
-        stationary.clamp(flow.min, flow.max),
-        (-stationary).clamp(flow.min, flow.max),
-    ]
-    .into_iter()
-    .map(|q| q * (resistance * q.abs() - slope))
-    .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |b, r| {
-        Bounds::new(b.min.min(r), b.max.max(r))
-    })
+/// Range of `R q|q| − slope · q` over ranges of flows and resistances. It is
+/// linear in `R`, so the extremes are at its ends.
+pub(super) fn tunnel_residual_bounds(flow: Bounds, resistance: Bounds, slope: f64) -> Bounds {
+    let residuals = [resistance.min, resistance.max].map(|resistance| {
+        let stationary = if resistance > 0. {
+            (slope / resistance) / 2.
+        } else {
+            0.
+        };
+        [
+            flow.min,
+            flow.max,
+            stationary.clamp(flow.min, flow.max),
+            (-stationary).clamp(flow.min, flow.max),
+        ]
+        .map(|q| q * (resistance * q.abs() - slope))
+    });
+    residuals
+        .into_iter()
+        .flatten()
+        .fold(Bounds::new(f64::INFINITY, f64::NEG_INFINITY), |b, r| {
+            Bounds::new(b.min.min(r), b.max.max(r))
+        })
 }
 
 /// Heads at which a junction can balance its water. Tunnels supply

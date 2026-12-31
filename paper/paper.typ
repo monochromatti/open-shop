@@ -773,7 +773,9 @@ two consecutive knots the flow lies below its largest Bernstein coefficient
 every coefficient within $C_(r t)$. For ramps, which have two, this is
 exactly @eq:junctioncapacity; for higher degrees it is slightly stricter. The
 bounding model must not exclude an allowed schedule, so it limits only the
-first and last coefficients, the rates at the ends of the interval.
+first and last coefficients, the rates at the ends of the interval. We first
+cut an interval of higher degree into four equal parts, which brings both
+limits closer to the peak.
 
 == Storage between river events
 
@@ -1311,7 +1313,7 @@ Its controls therefore provide a starting trajectory after reconstruction
 with the current inputs. Without an earlier schedule, the first plans come from
 the search itself.
 
-The tree has a node for every set of fixed decisions it explores, and each node
+Each node of the tree has fixed some decisions and narrowed some ranges, and
 needs a bound. A linear program suits this: after a branch changes a few
 ranges, it can be solved again from the previous solution. The search
 relaxation is a linear program with the integer decisions of the operating
@@ -1319,19 +1321,35 @@ grid. It contains the water balances, river transport,
 operating limits, reserves and costs. In place of the pressure equations it
 carries the balance of mechanical energy derived in @sec:energy, whose
 inequalities hold for every physical schedule. At each node we solve this
-program and proceed in one of four ways.
+program and proceed in one of four ways, always at the node with the highest bound,
+since only that one limits the result.
 
 + If its value does not exceed the best verified income plus the requested
   gap, no plan below the node can improve on that income by more, and we
   discard the node.
 + If its solution violates the friction or turbine laws, we add the tangent
-  planes it violates and solve again. All these laws together may overstate
-  income by a tenth of the requested gap, divided equally among them.
-+ If it overstates the energy stored at some time, we divide the range of
-  that reservoir's volume in two. On each part the linear upper bound on
-  stored energy is tighter.
+  planes it violates, and if it breaks a law of @sec:energy for stored energy, a
+  product of flow and head, or friction, planes that are closer on the ranges of the
+  node. We solve again as long as this lowers the bound by more than the laws may
+  overstate it. All these laws together may overstate income by a tenth of the
+  requested gap, divided equally among them.
 + Otherwise we branch on a fractional decision. When none is left we
   submit the plan to nonlinear dispatch.
++ If a gap was requested and a law still errs by more than its part, we halve the
+  range of a volume, flow or head below the plan. For each such range we draw the
+  planes again on the half that holds the solution. The income by which they cut
+  off the solution, summed over the laws, tells what the division gains at least there,
+  and we take the range with the largest sum. If no division cuts off the solution, we
+  take the range whose laws err by the most income. Otherwise, or if another plan left with
+  a bound as high, the plan leaves the tree and its bound stays in the reported gap.
+
+An error of a law is counted as income at the highest price. An error in head counts
+for the flow that moves at that head in the solution, so it costs nothing where no water
+flows.
+
+The income that decides whether a node is discarded is that of the plan's controls on
+the time steps of the case, which the bound concerns. A schedule that needs
+finer steps to keep a limit may win the search but does not end it.
 
 Before solving the program we tighten the range of each variable from the
 rows that contain it, as in @belotti2010, and round the range of a decision
@@ -1419,25 +1437,6 @@ piecewise linear inflow, so storage within a step is a piecewise quadratic
 curve. Each piece lies between its smallest and largest Bernstein coefficients,
 and we limit these.
 
-Rounding ignores what a decision earns, so we then improve the plan. Let
-$x^circle.small$ be its on/off states and $V(x)$ the greatest income of the
-completion program with states $x$, a concave function. We solve
-
-$ max V(x) quad "with" quad abs(x_i - x_i^circle.small) <= Delta, quad
-  sum_i abs(x_i - x_i^circle.small) <= Delta n, $
-
-with $Delta = 0.3$, and complete a plan near
-$x^circle.small + (x - x^circle.small) \/ Delta$, which switches the states that
-used most of their room. A whole switch moves $1 \/ Delta$ times the water of
-a small move, so $n$ limits the number of switches. It is first the sum of the
-moves without this limit. Let $s = (V(x) - V(x^circle.small)) \/ Delta$ be the
-slope and let $m$ switches change income by $c$. The parabola through both has
-its top at $m s \/ (2 (s - c))$ switches. Repairs can switch more states than
-asked, $m > n$, so the next limit is $min(m, n) s \/ (2 (s - c))$. We keep a plan
-that earns more. Otherwise the limit at least halves. We stop when a small move
-gains less than the accuracy of the programs, when less than one switch is left,
-or when no plan is found.
-
 The rows for tunnels, units and storage within steps are approximate or stricter
 than the physics. They guide the completion of a plan only and never enter the
 bound.
@@ -1472,30 +1471,33 @@ first. There are finitely many sets of decisions, so the completion ends with a
 plan or with the proof that these rows allow none, unless time runs out or a
 linear program cannot be solved.
 
-These plans supply an early schedule while the tree is being prepared. In the
-tree, idle processors complete the solutions of its nodes in the same way. Many
+These plans supply an early schedule while the tree is being prepared. Rounding by
+tightening ranges alone takes the least time and usually gives most of the income.
+The processors therefore round every solution, the latest and thus closest first,
+and complete the last one rounded once nothing else waits. In the
+tree, idle processors do the same with the solutions of its nodes. Many
 of these solutions are near the same plan. Every plan dispatched so far is
 therefore excluded by the row below, so that each completion gives a new one.
 The rows near the simulated trajectory do not hold far from it. If they allow no
 new plan, we complete the solution without them.
 
 Where many units run at a fraction, rounding all of them at once gives a poor
-plan, and the improvement above asks for hundreds of switches together. A search
-that starts from a schedule therefore first improves one station at a time. A
+plan. A search that starts from a schedule therefore also improves one station at a time. A
 station holds the units of one plant, with equal units on equal pipes. We fix the
 on/off states of all other stations at those of the best schedule, solve the program,
 round the units left free and dispatch the plan. If the program earns no more than the
 schedule, this station cannot improve it alone. The stations take turns until each
-has tried the best schedule. Completions near the relaxation wait meanwhile. This is a
+has tried the best schedule. New solutions are still rounded meanwhile, but
+completions near the relaxation wait. This is a
 large neighbourhood search as in @blom2026, where mine plans are improved by leaving some
 decisions free and fixing the others as in the best plan, on several threads.
 
 Several plans are dispatched at once, one on each processor besides the one
 that searches the tree. The starting point of a dispatch is the relaxation's own trajectory, which already respects
 friction and the loss of head as reservoirs empty. Each verified income
-raises the value that a node must exceed.
+on the time steps of the case raises the value that a node must exceed.
 
-A dispatched plan leaves its subtree. Let $z$ collect the binary decisions
+Once division stops, a dispatched plan leaves its subtree. Let $z$ collect the binary decisions
 and $overline(z)$ their values in the plan. The inequality
 
 $ sum_(j: overline(z)_j=1) (1-z_j) + sum_(j: overline(z)_j=0) z_j >= 1 $
@@ -2830,6 +2832,27 @@ $ell >= 3 R x^2 abs(Q) - 2 R abs(x)^3 u$ of @frangioni2006. At a solution
 with $k <= sum u_g <= k+1$ we add the row that gives the loss of $k$ units for
 one part of the step and $k+1$ for the rest.
 
+The state of a unit also brings the planes of its own product closer. A running unit
+draws at least its least flow $a$. With head range $w=h_max-h_min$, the products
+$(q - a u)(h_max - h) >= 0$ and $(q - a u)(h-h_min) >= 0$ give two more planes. Because
+$u$ is zero or one, $u(h_max-h) >= h_max - h - (1-u) w$, and likewise for $h-h_min$. Hence
+
+$ q h &<= q h_max - a (h_max - h - (1-u) w), \
+  q h &>= q h_min + a (h - h_min - (1-u) w). $
+
+At $u=1$ they are the McCormick planes for a flow of at least $a$.
+
+At a node of the search the ranges of flows, heads and volumes are shorter
+than those of the case, and we draw the planes again on them. For
+$Q in [underline(Q),overline(Q)]$ and $h in [underline(h),overline(h)]$ the
+McCormick planes miss the product by at most
+$ (overline(Q)-underline(Q)) (overline(h)-underline(h)) \/ 4, $
+and the chords and tangents of $Psi$, of the level $Z(V)$ and of the friction
+$R Q abs(Q)$ miss by an amount that falls with the square of the length. The
+error of these laws therefore vanishes as ranges are divided. Laws that are
+bounded over the whole case only, such as the head during delayed arrivals, keep
+their error, so that not every gap closes.
+
 === Power limits at the ends of a step
 
 The variable for power is a mean over the step, but its limit holds at every
@@ -3034,6 +3057,11 @@ more than $L$, and the larger of the two values bounds all schedules.
 The final solution on these ranges has better prices and a smaller $U$. When only
 the bound is wanted, we narrow the ranges with them again and repeat while $U$
 falls by more than a tenth of its distance to $L$.
+
+At the root of the search tree, linear programs then find the least and greatest value
+of each volume, flow and head whose laws still err by more than their part, in the relaxation with the added row "income is
+at least the best verified one plus the requested gap". A schedule outside these ranges
+cannot improve on the best one by more than that gap.
 
 === Commands from the search relaxation
 <sec:recovery>
