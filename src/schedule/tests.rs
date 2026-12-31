@@ -763,18 +763,19 @@ fn merged_steps_are_long_enough_to_integrate() {
 
 #[test]
 fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
-    use crate::optimization::bound::Relaxation;
+    use crate::optimization::bound::{Relaxation, UpperBound};
     let case = reservoir_case();
     let public = Problem::new(&case).unwrap();
     let schedule = public.solve(&SolveOptions::default()).unwrap().schedule;
     let problem = &public.problem;
     let compare = |share: f64| {
         let relaxation = Relaxation {
-            upper_bound: schedule.objective * (1. - share),
+            upper_bound: UpperBound::stated(schedule.objective * (1. - share)),
             coupled_upper_bound: None,
             known: None,
         };
-        ObjectiveBound::new(problem, &schedule, BoundScope::Case, &relaxation)
+        let compared = problem.compared(&schedule);
+        ObjectiveBound::new(problem, compared, BoundScope::Case, &relaxation)
     };
     assert_eq!(compare(7e-6).unwrap().upper_bound, schedule.objective);
     assert!(compare(1e-4).is_err());
@@ -782,7 +783,7 @@ fn an_income_can_pass_its_bound_only_by_the_accuracy_of_replay() {
 
 #[test]
 fn interrupted_tightening_keeps_the_existing_case_bound() {
-    use crate::optimization::bound::Search;
+    use crate::optimization::bound::{Goal, Search, UpperBound, Value};
     use std::time::Instant;
     let case = reservoir_case();
     let public = Problem::new(&case).unwrap();
@@ -794,28 +795,172 @@ fn interrupted_tightening_keeps_the_existing_case_bound() {
         .unwrap();
     let bound = report.bound.expect("a finite bound");
     let problem = &public.problem;
-    let schedule = &report.schedule;
+    let schedule = problem.compared(&report.schedule);
     // An expired allowance must not discard a prior same-grid bound.
     let expired = Deadline::after(Instant::now(), 0.);
     let interrupted = problem
         .solve_relaxation(
-            Search::Tighten(schedule, bound.upper_bound),
+            Search::Tighten(schedule, UpperBound::stated(bound.upper_bound)),
             expired,
-            0.,
-            &|_| None,
+            Goal::within(0.),
+            &|_| Value::default(),
         )
         .unwrap();
-    assert_eq!(interrupted.upper_bound, bound.upper_bound);
+    assert_eq!(interrupted.upper_bound.income(), bound.upper_bound);
     // A first pass has no prior dual, even with a verified primal schedule.
     assert!(matches!(
         problem.solve_relaxation(
             Search::Bound(schedule, BoundScope::Case),
             expired,
-            0.,
-            &|_| None,
+            Goal::within(0.),
+            &|_| Value::default(),
         ),
         Err(Error::TimeLimit)
     ));
+}
+
+/// A tunnel feeds two unequal units from a small lake, whose level falls
+/// markedly as it is used.
+fn shallow_lake_case(prices: Vec<f64>) -> ScheduleCase {
+    let mut case = reservoir_case();
+    case.limits.clear();
+    case.grid = (0..=prices.len()).map(|j| j as f64).collect();
+    case.prices = Series::on_grid(&case.grid, prices);
+    let lake = &mut case.system.reservoirs[0];
+    lake.storage = Bounds::new(0., 3e5);
+    lake.initial_storage = 2.4e5;
+    lake.water_value = 0.008;
+    lake.level = StorageCurve::Polynomial {
+        reference_volume: 0.,
+        elevation: 80.,
+        slope: 1.8e-4,
+        curvature: -2e-10,
+    };
+    let loss = crate::Element::loss(0.01);
+    let headrace = crate::Tunnel::new("Headrace", "Lake", "Intake", 40., loss);
+    case.system.tunnels.push(headrace);
+    case.system.plants[0].source = "Intake".into();
+    let large = &mut case.system.units[0];
+    large.flow = Bounds::new(8., 20.);
+    large.head = Bounds::new(10., 200.);
+    large.switching.startup_cost = 100.0.into();
+    let mut small = large.clone();
+    small.name = "Small".into();
+    small.flow = Bounds::new(5., 12.);
+    case.system.units.push(small);
+    case
+}
+
+/// The bound and the income of the best schedule found, both on the steps of the
+/// case, if a search of half a second believes that every plan earns 0.2% less.
+/// Only the bound can then tell what the best one earns, so a row that cuts it
+/// off anywhere in the tree shows.
+fn understated(case: &ScheduleCase) -> (f64, f64) {
+    use crate::optimization::bound::{CaseIncome, Compared, Goal, Search, Value};
+    let public = Problem::new(case).unwrap();
+    let options = SolveOptions {
+        max_relative_gap: Some(0.02),
+        time_limit: 20.,
+        ..Default::default()
+    };
+    let schedule = &public.solve(&options).unwrap().schedule;
+    let best = public.problem.compared(schedule).on_case.unwrap().income();
+    let income = (1. - 2e-3) * best;
+    let on_case = Some(CaseIncome::stated(income));
+    let known = Compared { schedule, on_case };
+    let relaxation = public
+        .problem
+        .solve_relaxation(
+            Search::Improve(known, BoundScope::Case),
+            Deadline::after(std::time::Instant::now(), 0.5),
+            Goal::within(1e-4),
+            &|_| Value {
+                income: Some(income),
+                on_case,
+            },
+        )
+        .unwrap();
+    (relaxation.upper_bound.income(), best)
+}
+
+/// Finer steps can resolve a limit that the steps of the case cannot, and then
+/// allow a higher income. The bound concerns the steps of the case, so such an
+/// income must not end the search before it has tried every plan.
+#[test]
+fn an_income_on_finer_steps_does_not_end_the_search() {
+    use crate::optimization::bound::{Compared, Goal, Search, Value};
+    let case = shallow_lake_case(vec![30., 60., 45.]);
+    let public = Problem::new(&case).unwrap();
+    let solution = public.solve(&SolveOptions::default()).unwrap();
+    // Every plan can be better than this.
+    let mut schedule = Schedule::clone(&solution.schedule);
+    schedule.objective = 0.;
+    for factor in [1., 10.] {
+        let income = Some(factor * solution.schedule.objective);
+        let known = Compared {
+            schedule: &schedule,
+            on_case: None,
+        };
+        let plans = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let search = public.problem.solve_relaxation(
+            Search::Improve(known, BoundScope::Case),
+            Deadline::after(std::time::Instant::now(), 20.),
+            Goal {
+                gap: 1e-3,
+                tighten: false,
+            },
+            &|candidate| {
+                plans.lock().unwrap().insert(candidate.plan.clone());
+                Value {
+                    income,
+                    on_case: None,
+                }
+            },
+        );
+        let states = 2 * case.prices.values().len();
+        assert_eq!(plans.into_inner().unwrap().len(), 1 << states);
+        let upper = search.unwrap().upper_bound.income();
+        assert!(upper >= solution.schedule.objective);
+    }
+}
+
+/// Random prices, volumes and losses, with a second lake at the intake or behind
+/// the first one in two cases out of three. The bound holds whenever the search
+/// ends, so it is given little time. A row that holds in one part of the tree,
+/// taken for one of the whole tree, makes several of these bounds too low.
+#[test]
+fn the_tree_never_cuts_off_a_known_schedule() {
+    std::thread::scope(|scope| {
+        for first in 0..3 {
+            scope.spawn(move || {
+                for n in (first..12).step_by(3) {
+                    let mut k = 100. * f64::from(n);
+                    let mut draw = |min: f64, max: f64| {
+                        k += 1.;
+                        min + (max - min) * (k * 0.618_033_988_749_895).fract()
+                    };
+                    let prices = (0..3 + n % 4).map(|_| draw(20., 80.)).collect();
+                    let mut case = shallow_lake_case(prices);
+                    let system = &mut case.system;
+                    system.reservoirs[0].initial_storage = draw(1.2e5, 2.9e5);
+                    if let Some(end) = [None, Some("Intake"), Some("Lake")][first as usize] {
+                        let mut east = system.reservoirs[0].clone();
+                        east.name = "East".into();
+                        east.initial_storage = draw(1.2e5, 2.9e5);
+                        system.reservoirs.push(east);
+                        let loss = crate::Element::loss(draw(0.01, 0.05));
+                        let link = crate::Tunnel::new("Link", "East", end, 40., loss);
+                        system.tunnels.push(link);
+                    }
+                    let (bound, best) = understated(&case);
+                    assert!(
+                        bound >= best * (1. - 1e-6),
+                        "{bound} below {best} in case {n}"
+                    );
+                }
+            });
+        }
+    });
 }
 
 #[test]

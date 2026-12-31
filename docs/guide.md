@@ -168,7 +168,9 @@ match solution.bound.as_ref().map(|bound| bound.gap) {
 The gap is `(upper_bound - value) / max(1, abs(value))`, where `value` is
 `gap.objective`, the income of the schedule's controls on the time steps of the
 case. The solution holds the best verified schedule even outside the gap, and the
-search tightens a finite bound in the time that is left. All stages share one
+search tightens a finite bound in the time that is left. Without a requested gap it ends once
+every plan that could be better has a value. If all verified schedules need finer steps, no income
+can be compared with the bound, and a search with a requested gap uses all its time. All stages share one
 cooperative allowance: model translation and native solver calls may finish after
 it.
 
