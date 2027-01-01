@@ -42,7 +42,7 @@ pub use operation::history::{History, UnitHistory};
 pub use operation::limit_equations::LimitOutcome;
 pub use operation::limits::{Limit, LimitValue, Measure, Quantity, When, Window};
 pub use operation::series::Series;
-pub use optimization::bound::{BoundScope, ObjectiveBound};
+pub use optimization::bound::{BoundScope, Gap, ObjectiveBound};
 pub use optimization::nlp::SolverStatus;
 pub use reserves::{ReserveCapacity, ReserveGroup, ReserveQualification, ReserveSchedule};
 pub use river::history::{MinimumArrival, RiverReleaseHistory};
@@ -79,7 +79,7 @@ pub enum Error {
     /// No schedule can keep every limit of the case, on its operating grid and
     /// time steps. The relaxation allows more than the case does, and still has
     /// no solution.
-    #[error("no schedule on the time steps of the case can keep every limit: {0}")]
+    #[error("no schedule on these time steps can keep every limit: {0}")]
     Infeasible(String),
     /// A search ended without a candidate that passed verification. One may
     /// still exist.
@@ -136,7 +136,8 @@ pub struct SolveOptions {
     pub time_limit: f64,
     /// Stop once a case-wide upper bound is within this relative gap of a
     /// verified schedule. When `Some`, remaining time tightens the bound. When
-    /// `None`, the search uses `time_accuracy.relative_objective`. A search that
+    /// `None`, the search uses `time_accuracy.relative_objective` and ends once
+    /// every plan that could be better has a value. A search that
     /// ends outside the gap still returns its schedule, so check
     /// [`Solution::bound`].
     pub max_relative_gap: Option<f64>,

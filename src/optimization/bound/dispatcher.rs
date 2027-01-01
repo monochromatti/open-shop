@@ -1,15 +1,27 @@
 //! Dispatch threads for the search. SCIP and its callbacks own their data, so
-//! nonlinear dispatch runs on other threads, one plan on each, and exchanges
-//! messages with the tree.
+//! nonlinear dispatch runs on other threads, one plan on each.
 //!
-//! Many units run at a fraction in the relaxation, and rounding all of them
-//! gives a poor plan. A search from a schedule therefore first improves one
-//! station at a time: it holds the units of all others as in the best schedule,
-//! solves the master, rounds the units left free and dispatches the plan. The
-//! stations take turns until each has tried the best schedule.
+//! The solutions of the master lead to plans in three ways, in this order:
+//!
+//! ```text
+//!   round      decide every state by propagation alone
+//!   station    hold the units of all other stations as in the best schedule,
+//!              solve the master and round the units left free
+//!   complete   find the nearest plan that also obeys the laws near a
+//!              simulation                                   (completion.rs)
+//! ```
+//!
+//! Rounding takes the least time. If many units run at a fraction, rounding all
+//! of them gives a poor plan, so in a search from a schedule the stations take
+//! turns until each has tried the best one. Completion takes the longest, but
+//! finds plans where rounding meets a contradiction. The masters grow closer to
+//! the physics as cuts are added, so the latest comes first, and only the latest
+//! is completed. A complete plan that the search has reached goes before all of
+//! these.
 
 use super::{
-    completion::Completion,
+    completion,
+    income::CaseIncome,
     linearized::Linearization,
     master::{Candidate, CommandColumns},
     program::Program,
@@ -19,46 +31,74 @@ use crate::{
     optimization::start::DiscreteControls,
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
-    sync::{
-        Arc, Condvar, Mutex,
-        mpsc::{Receiver, channel},
-    },
+    collections::BTreeSet,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
-/// Value of a plan's verified schedule in currency.
-pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Option<f64> + Sync + 'a;
+/// Greatest incomes of verified schedules. `None` without one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Value {
+    /// On the steps of each schedule, which can be finer than those of the case,
+    /// in currency.
+    pub income: Option<f64>,
+    pub on_case: Option<CaseIncome>,
+}
+
+impl Value {
+    /// The income that better schedules exceed. It is the one that the bound
+    /// concerns, if there is one, as a higher one makes the bound looser.
+    pub fn to_exceed(self) -> Option<f64> {
+        self.on_case.map(CaseIncome::income).or(self.income)
+    }
+
+    pub fn max(self, other: Self) -> Self {
+        fn greatest<T: PartialOrd>(a: T, b: T) -> T {
+            if a < b { b } else { a }
+        }
+        Self {
+            income: greatest(self.income, other.income),
+            on_case: greatest(self.on_case, other.on_case),
+        }
+    }
+}
+
+/// Value of a plan.
+pub(crate) type Dispatch<'a> = dyn Fn(&Candidate) -> Value + Sync + 'a;
 
 /// Tunnel and unit laws near the trajectory that follows from controls.
 pub(super) type Laws<'a> = dyn Fn(&Controls) -> Option<Linearization> + Sync + 'a;
 
 /// A continuous master and its solution.
-pub(super) type Start = Box<(Program, Vec<f64>)>;
+pub(super) struct Start {
+    pub program: Program,
+    pub point: Vec<f64>,
+}
 
-/// Relative accuracy of the master in a turn, which decides whether it is worth
-/// dispatching.
+/// Relative accuracy of the master in a station's turn, which decides whether
+/// its plan is worth dispatching.
 const TURN: f64 = GAP_SHARE * GAP_SHARE * GAP_SHARE;
 
 /// Work for a dispatch thread.
-enum Request {
-    /// Value a plan.
-    Plan(Box<Candidate>),
-    /// Find a complete plan near a point of the master and value it.
-    Complete(Start),
+enum Task {
+    /// Value a complete plan of the search.
+    Value(Candidate),
+    Round(Start),
     /// Improve the units of one station and hold the others as in a plan.
-    Turn {
+    Station {
         program: Arc<Program>,
         plan: Arc<DiscreteControls>,
         station: usize,
     },
+    Complete(Start),
 }
 
-/// The best schedule, and what is left to try with it.
+/// The turns of the stations to improve the best schedule.
 #[derive(Default)]
 struct Turns {
     /// The master with the cuts so far, in a search from a schedule.
     program: Option<Arc<Program>>,
-    best: Option<(f64, Arc<DiscreteControls>)>,
+    /// The plan of the best schedule.
+    plan: Option<Arc<DiscreteControls>>,
     stations: usize,
     /// The station whose turn is next, and how many turns are left until every
     /// station has tried the best schedule.
@@ -67,12 +107,12 @@ struct Turns {
 }
 
 impl Turns {
-    fn take(&mut self) -> Option<Request> {
-        let (program, (_, plan)) = (self.program.as_ref()?, self.best.as_ref()?);
+    fn take(&mut self) -> Option<Task> {
+        let (program, plan) = (self.program.as_ref()?, self.plan.as_ref()?);
         self.left = self.left.checked_sub(1)?;
         let station = self.next;
         self.next = (station + 1) % self.stations;
-        Some(Request::Turn {
+        Some(Task::Station {
             program: Arc::clone(program),
             plan: Arc::clone(plan),
             station,
@@ -80,101 +120,64 @@ impl Turns {
     }
 }
 
-/// Requests that no thread has taken yet.
 #[derive(Default)]
 struct Queue {
-    requests: VecDeque<Request>,
+    values: Vec<Candidate>,
+    rounds: Vec<Start>,
     turns: Turns,
+    /// The latest start that has been rounded.
+    complete: Option<Start>,
+    /// Threads at work on anything but a station.
+    busy: usize,
     closed: bool,
+    best: Value,
+    /// The same plan can appear in several parts of the tree.
+    dispatched: BTreeSet<DiscreteControls>,
 }
 
 impl Queue {
-    /// A complete plan of the tree comes first. While the best schedule can
-    /// improve, that is worth more than another plan near the relaxation.
-    fn next(&mut self) -> Option<Request> {
-        let plan = self
-            .requests
-            .iter()
-            .position(|r| matches!(r, Request::Plan(_)));
-        plan.and_then(|k| self.requests.remove(k))
+    fn next(&mut self) -> Option<Task> {
+        let value = self.values.pop().map(Task::Value);
+        value
+            .or_else(|| self.rounds.pop().map(Task::Round))
             .or_else(|| self.turns.take())
-            .or_else(|| self.requests.pop_front())
+            .or_else(|| self.complete.take().map(Task::Complete))
+    }
+
+    /// Plans of the search and starts that wait or are at work.
+    fn pending(&self) -> usize {
+        self.values.len() + self.rounds.len() + usize::from(self.complete.is_some()) + self.busy
     }
 }
 
-#[derive(Default)]
 struct Work {
     queue: Mutex<Queue>,
     changed: Condvar,
 }
 
 impl Work {
-    fn add(&self, request: Request) {
-        self.queue.lock().unwrap().requests.push_back(request);
-        self.changed.notify_one();
+    /// Change the queue and wake every thread that waits for a change.
+    fn update(&self, change: impl FnOnce(&mut Queue)) {
+        change(&mut self.lock());
+        self.changed.notify_all();
     }
 
-    /// Wait for a request. `None` once the queue is closed.
-    fn take(&self) -> Option<Request> {
-        let mut queue = self.queue.lock().unwrap();
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap()
+    }
+
+    /// Wait for the next task. `None` once the queue is closed.
+    fn take(&self) -> Option<Task> {
+        let mut queue = self.lock();
         while !queue.closed {
-            if let Some(request) = queue.next() {
-                return Some(request);
+            if let Some(task) = queue.next() {
+                queue.busy += usize::from(!matches!(task, Task::Station { .. }));
+                return Some(task);
             }
             queue = self.changed.wait(queue).unwrap();
         }
         None
     }
-
-    /// Start the turns again with a program that has more cuts.
-    fn renew(&self, program: &Program) {
-        let program = Arc::new(program.clone());
-        let turns = &mut self.queue.lock().unwrap().turns;
-        (turns.program, turns.left) = (Some(program), turns.stations);
-        self.changed.notify_all();
-    }
-
-    /// Let every station try a schedule that is better than the best so far.
-    fn found(&self, income: f64, plan: DiscreteControls) {
-        let mut queue = self.queue.lock().unwrap();
-        let turns = &mut queue.turns;
-        if turns.best.as_ref().is_none_or(|(best, _)| income > *best) {
-            turns.best = Some((income, Arc::new(plan)));
-            turns.left = turns.stations;
-            self.changed.notify_all();
-        }
-    }
-
-    /// Income of the best schedule.
-    fn best(&self) -> Option<f64> {
-        let queue = self.queue.lock().unwrap();
-        queue.turns.best.as_ref().map(|(income, _)| *income)
-    }
-
-    /// Whether a station waits for its turn.
-    fn turn_waits(&self) -> bool {
-        let turns = &self.queue.lock().unwrap().turns;
-        turns.left > 0 && turns.program.is_some()
-    }
-
-    /// Whether a complete plan waits because every thread is busy, or the search
-    /// has ended.
-    fn plan_waits(&self) -> bool {
-        let queue = self.queue.lock().unwrap();
-        queue.closed || queue.requests.iter().any(|r| matches!(r, Request::Plan(_)))
-    }
-
-    fn close(&self) {
-        self.queue.lock().unwrap().closed = true;
-        self.changed.notify_all();
-    }
-}
-
-enum Answer {
-    /// Income of a verified schedule.
-    Income(f64),
-    /// A request is finished.
-    Done,
 }
 
 /// Closes the queue if its thread panics, so that no one waits for its answer.
@@ -183,7 +186,86 @@ struct Worker(Arc<Work>);
 impl Drop for Worker {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.close();
+            self.0.update(|queue| queue.closed = true);
+        }
+    }
+}
+
+/// What a dispatch thread needs besides its tasks.
+#[derive(Clone)]
+struct Planner<'a> {
+    dispatch: &'a Dispatch<'a>,
+    laws: &'a Laws<'a>,
+    columns: CommandColumns,
+    /// Units that are decided together.
+    stations: Vec<Vec<usize>>,
+    deadline: Deadline,
+    /// Currency per unit of the master's objective.
+    scale: f64,
+}
+
+impl Planner<'_> {
+    /// Dispatch a plan that is new.
+    fn value(&self, work: &Work, candidate: &Candidate) {
+        let mut queue = work.lock();
+        if queue.closed || !queue.dispatched.insert(candidate.plan.clone()) {
+            return;
+        }
+        drop(queue);
+        let value = (self.dispatch)(candidate);
+        work.update(|queue| {
+            if value.income > queue.best.income {
+                queue.turns.plan = Some(Arc::new(candidate.plan.clone()));
+                queue.turns.left = queue.turns.stations;
+            }
+            queue.best = queue.best.max(value);
+        });
+    }
+
+    /// Find the plan of a task. A start is rounded first, then waits to be
+    /// completed.
+    fn plan(&self, work: &Work, task: Task) -> Option<Candidate> {
+        let (columns, deadline) = (&self.columns, self.deadline);
+        deadline.check().ok()?;
+        match task {
+            Task::Value(candidate) => Some(candidate),
+            Task::Round(mut start) => {
+                // Many points are near the same plan, so ask for another one.
+                for plan in &work.lock().dispatched {
+                    start.program.exclude(columns.another_plan(plan));
+                }
+                let plan = completion::rounded(&start.program, &start.point, columns);
+                work.lock().complete = Some(start);
+                plan
+            }
+            Task::Station {
+                program,
+                plan,
+                station,
+            } => {
+                let units = &self.stations[station];
+                let mut program = Program::clone(&program);
+                program.refine(TURN);
+                if !program.hold(&columns.held(&plan, units)) || columns.settled(&program, units) {
+                    return None;
+                }
+                let point = program.optimum(deadline)?.point;
+                let income = program.value(&point) * self.scale;
+                let better = Some(income) > work.lock().best.income;
+                better
+                    .then(|| completion::rounded(&program, &point, columns))
+                    .flatten()
+            }
+            Task::Complete(start) => {
+                let abandon = || work.lock().closed || deadline.check().is_err();
+                let near = |laws: &Laws<'_>| {
+                    let (program, point) = (&start.program, start.point.clone());
+                    completion::nearest(program, point, columns, laws, deadline, abandon)
+                };
+                // The laws hold near one trajectory. Plans that contradict them
+                // can be far from it.
+                near(self.laws).or_else(|| near(&|_| None))
+            }
         }
     }
 }
@@ -193,13 +275,7 @@ impl Drop for Worker {
 /// are ready.
 pub(super) struct Dispatcher {
     work: Arc<Work>,
-    reply: Receiver<Answer>,
     threads: usize,
-    pending: usize,
-    /// Currency per unit of the master's objective.
-    pub scale: f64,
-    /// Best dispatched value in units of the master's objective.
-    pub best: f64,
 }
 
 impl Dispatcher {
@@ -212,177 +288,85 @@ impl Dispatcher {
         laws: &'env Laws<'env>,
         columns: CommandColumns,
         deadline: Deadline,
-        known: Option<(f64, DiscreteControls)>,
+        known: Option<(Value, DiscreteControls)>,
         scale: f64,
     ) -> Self {
         let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
         let threads = processors.saturating_sub(1).max(1);
-        let work = Arc::new(Work::default());
-        let stations = Arc::new(columns.stations());
-        let known = known.map(|(value, plan)| (value / scale, Arc::new(plan)));
-        let best = known.as_ref().map_or(f64::NEG_INFINITY, |k| k.0);
-        work.queue.lock().unwrap().turns = Turns {
-            best: known,
-            stations: stations.len(),
+        let (found, plan) = known.unzip();
+        let stations = columns.stations();
+        let queue = Queue {
+            best: found.unwrap_or_default(),
+            turns: Turns {
+                plan: plan.map(Arc::new),
+                stations: stations.len(),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        // The same plan can appear in several parts of the tree.
-        let dispatched = Arc::new(Mutex::new(BTreeSet::<DiscreteControls>::new()));
-        let (answer, reply) = channel();
+        let work = Arc::new(Work {
+            queue: Mutex::new(queue),
+            changed: Condvar::new(),
+        });
+        let planner = Planner {
+            dispatch,
+            laws,
+            columns,
+            stations,
+            deadline,
+            scale,
+        };
         for _ in 0..threads {
-            let (worker, dispatched) = (Worker(Arc::clone(&work)), Arc::clone(&dispatched));
-            let (answer, columns) = (answer.clone(), columns.clone());
-            let stations = Arc::clone(&stations);
+            let (worker, planner) = (Worker(Arc::clone(&work)), planner.clone());
             scope.spawn(move || {
-                let work = &worker.0;
-                // Dispatch a plan that is new and report its income at once.
-                let value = |c: Candidate| {
-                    let new = dispatched.lock().unwrap().insert(c.plan.clone());
-                    if let Some(income) = new.then(|| dispatch(&c)).flatten() {
-                        work.found(income / scale, c.plan);
-                        // The receiver is gone only when the search has ended.
-                        let _ = answer.send(Answer::Income(income / scale));
+                let work = &*worker.0;
+                while let Some(task) = work.take() {
+                    let station = matches!(task, Task::Station { .. });
+                    if let Some(plan) = planner.plan(work, task) {
+                        planner.value(work, &plan);
                     }
-                };
-                while let Some(request) = work.take() {
-                    match request {
-                        Request::Plan(candidate) => value(*candidate),
-                        Request::Turn {
-                            program,
-                            plan,
-                            station,
-                        } => {
-                            let mut program = Program::clone(&program);
-                            program.refine(TURN);
-                            let held = columns.held(&plan, &stations[station]);
-                            if program.hold(&held)
-                                && !columns.settled(&program, &stations[station])
-                                && let Some(solution) = program.optimum(deadline)
-                                && Some(program.value(&solution.point)) > work.best()
-                                && !work.plan_waits()
-                                && let Some(candidate) =
-                                    Completion::quick_candidate(&program, &solution.point, &columns)
-                            {
-                                value(candidate);
-                            }
-                            // Nobody waits for this answer.
-                            continue;
-                        }
-                        Request::Complete(start) => {
-                            let (mut program, point) = (*start).clone();
-                            // Many points of the tree are near the same plan.
-                            for plan in &*dispatched.lock().unwrap() {
-                                program.exclude(columns.another_plan(plan));
-                            }
-                            let abandon = || {
-                                work.plan_waits() || work.turn_waits() || deadline.check().is_err()
-                            };
-                            // Before any schedule is verified, dispatch a conflict-free
-                            // rounded plan directly without waiting on the completion LP.
-                            // `Completion::near` still runs below so `plan.improve` can
-                            // refine it; `dispatched` skips re-dispatching if unchanged.
-                            if work.best().is_none()
-                                && !abandon()
-                                && let Some(candidate) =
-                                    Completion::quick_candidate(&program, &point, &columns)
-                            {
-                                value(candidate);
-                            }
-                            let near = |laws| {
-                                let (program, point) = (program.clone(), point.clone());
-                                Completion::near(program, point, &columns, laws, deadline, abandon)
-                            };
-                            // The laws hold near one trajectory. Plans that
-                            // contradict them can be far from it.
-                            let plan = near(laws).or_else(|| near(&|_| None));
-                            let mut complete = plan.is_none() && !work.turn_waits();
-                            if let Some(mut plan) = plan {
-                                // A first schedule should not wait for a
-                                // better plan.
-                                if work.best().is_none() {
-                                    value(plan.candidate(&columns));
-                                }
-                                plan.improve(deadline, abandon);
-                                complete = !work.turn_waits();
-                                if !abandon() {
-                                    value(plan.candidate(&columns));
-                                }
-                            }
-                            if !complete {
-                                // Again after the turns, with no answer yet.
-                                work.add(Request::Complete(start));
-                                continue;
-                            }
-                        }
-                    }
-                    if answer.send(Answer::Done).is_err() {
-                        break;
-                    }
+                    work.update(|queue| queue.busy -= usize::from(!station));
                 }
             });
         }
-        Self {
-            work,
-            reply,
-            threads,
-            pending: 0,
-            scale,
-            best,
-        }
+        Self { work, threads }
     }
 
     /// Queue a plan to be valued.
-    pub fn submit(&mut self, candidate: Candidate) {
-        self.send(Request::Plan(Box::new(candidate)));
+    pub fn submit(&self, candidate: Candidate) {
+        self.work.update(|queue| queue.values.push(candidate));
     }
 
-    /// Queue a point of the master, near which to complete and value a plan.
-    pub fn complete(&mut self, start: Start) {
-        self.send(Request::Complete(start));
+    /// Queue a point of the master, near which to find plans.
+    pub fn plan_near(&self, start: Start) {
+        self.work.update(|queue| queue.rounds.push(start));
     }
 
     /// Let every station try the best schedule with the cuts of `program`.
     pub fn renew(&self, program: &Program) {
-        self.work.renew(program);
+        let program = Arc::new(program.clone());
+        self.work.update(|Queue { turns, .. }| {
+            (turns.program, turns.left) = (Some(program), turns.stations);
+        });
     }
 
-    /// Whether a thread has nothing to do.
-    pub fn idle(&mut self) -> bool {
-        self.collect();
-        self.pending < self.threads
+    /// Whether a thread has nothing better to do than a station's turn.
+    pub fn idle(&self) -> bool {
+        self.work.lock().pending() < self.threads
     }
 
-    fn send(&mut self, request: Request) {
-        self.work.add(request);
-        self.pending += 1;
+    /// Greatest incomes so far.
+    pub fn found(&self) -> Value {
+        self.work.lock().best
     }
 
-    fn receive(&mut self, answer: Answer) {
-        match answer {
-            Answer::Income(income) => self.best = self.best.max(income),
-            Answer::Done => self.pending -= 1,
-        }
-    }
-
-    pub fn collect(&mut self) {
-        while let Ok(answer) = self.reply.try_recv() {
-            self.receive(answer);
-        }
-    }
-
-    /// Whether a plan gave a verified schedule.
-    pub fn found(&self) -> bool {
-        self.best.is_finite()
-    }
-
-    /// Wait for every submitted plan.
-    pub fn finish(&mut self) -> Result<(), Error> {
-        while self.pending > 0 {
-            let answer = self
-                .reply
-                .recv()
-                .map_err(|_| Error::Solver("a dispatch thread ended".into()))?;
-            self.receive(answer);
+    /// Wait for all work but the turns of stations, or until the incomes are
+    /// `enough`.
+    pub fn finish(&self, enough: impl Fn(Value) -> bool) -> Result<(), Error> {
+        let busy = |q: &mut Queue| !q.closed && q.pending() > 0 && !enough(q.best);
+        let queue = self.work.changed.wait_while(self.work.lock(), busy);
+        if queue.unwrap().closed {
+            return Err(Error::Solver("a dispatch thread ended".into()));
         }
         Ok(())
     }
@@ -390,6 +374,6 @@ impl Dispatcher {
 
 impl Drop for Dispatcher {
     fn drop(&mut self) {
-        self.work.close();
+        self.work.update(|queue| queue.closed = true);
     }
 }

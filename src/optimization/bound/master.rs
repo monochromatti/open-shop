@@ -4,7 +4,7 @@
 use super::relaxation::StorageDomains;
 use super::{
     curves,
-    cuts::Cut,
+    cuts::{Exclusion, Inequality},
     gates::{Gates, Position},
     program::Program,
 };
@@ -497,7 +497,7 @@ impl CommandColumns {
     }
 
     /// The row `Σ_on x − Σ_off x ≤ |on| − 1` that every plan but this one obeys.
-    pub fn another_plan(&self, plan: &DiscreteControls) -> Cut {
+    pub fn another_plan(&self, plan: &DiscreteControls) -> Exclusion {
         let units = self.on.iter().zip(&plan.unit_on);
         let rivers = self.river_on.iter().zip(&plan.river_on);
         let states = units
@@ -512,13 +512,13 @@ impl CommandColumns {
             });
         let states: Vec<_> = states.chain(gates).collect();
         let on = states.iter().filter(|(_, on)| *on).count();
-        Cut {
+        Exclusion(Inequality {
             terms: states
                 .into_iter()
                 .map(|(v, on)| (v, if on { 1. } else { -1. }))
                 .collect(),
             upper: on as f64 - 1.,
-        }
+        })
     }
 
     /// The plan at a point where every decision is integral.

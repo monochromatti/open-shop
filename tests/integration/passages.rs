@@ -704,7 +704,7 @@ fn the_search_and_its_bound_agree_on_partly_full_passages() {
             12,
         );
         let (s, bound) = solve(&c);
-        assert!(bound.relative_gap < 2e-3, "{bound:?}");
+        assert!(bound.gap.unwrap().relative < 2e-3, "{bound:?}");
         // Dispatch of plans that run throughout.
         for opening in [1., 0.3] {
             let other = refine(&c, opening, 20.);
@@ -771,7 +771,7 @@ fn the_search_finds_the_best_of_all_gate_plans() {
         if s.grid == c.grid {
             assert!(bound.upper_bound >= best * (1. - 1e-6), "{bound:?} {best}");
         }
-        assert!(bound.relative_gap < 0.02, "{bound:?}");
+        assert!(bound.gap.unwrap().relative < 0.02, "{bound:?}");
     }
 }
 
@@ -791,7 +791,7 @@ fn a_station_behind_a_partly_full_passage_is_searched_and_bounded() {
     let (s, bound) = solve(&c);
     let other = refine(&c, 1., 20.);
     assert!(s.objective >= other.objective * (1. - 1e-3));
-    assert!(bound.relative_gap < 0.03, "{bound:?}");
+    assert!(bound.gap.unwrap().relative < 0.03, "{bound:?}");
 }
 
 #[test]

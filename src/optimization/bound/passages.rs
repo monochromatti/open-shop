@@ -42,20 +42,19 @@
 //!   Q ≤ α H_s + β H_r + γ − (1 − w) m.
 //! ```
 
-use super::cuts::Cut;
+use super::cuts::Inequality;
+use super::local::column_id;
 use crate::Bounds;
 use crate::hydraulics::passage::{PassageLaw, PreparedPassage};
-use crate::numerics::accuracy::PHYSICAL;
+use crate::numerics::{
+    VariableForm,
+    accuracy::{PHYSICAL, linear},
+};
 use crate::optimization::nlp::quadratic;
-use oximo::expr::{LinearTerms, VarId};
+use oximo::expr::VarId;
 use piqp::{CscMatrix, Problem};
 use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
 
-/// Flow error of the constant, as a share of the flow range.
-const ACCURACY: f64 = 1e-4;
-/// Level differences at which the first planes touch the law, as shares of the
-/// greatest one.
-const DROPS: [f64; 4] = [0.01, 0.04, 0.16, 0.5];
 /// Most cells that are halved for one constant.
 const CELLS: usize = 1500;
 /// Intervals of the sample in a level and in the flow.
@@ -63,13 +62,10 @@ const SAMPLES: usize = 10;
 /// Greatest slope, in ranges of the flow per range of a level.
 const STEEPEST: f64 = 1e3;
 
-/// Head of one end of a passage, with linear estimates on both sides.
+/// Elevation at one end of a passage.
 #[derive(Clone)]
 pub(super) struct End {
-    pub above: LinearTerms<'static>,
-    pub below: LinearTerms<'static>,
-    /// Elevation from which the estimates count.
-    pub datum: f64,
+    pub level: VariableForm,
     /// Reachable elevations.
     pub range: Bounds,
 }
@@ -77,22 +73,11 @@ pub(super) struct End {
 impl End {
     /// A constant level.
     pub fn at(level: f64) -> Self {
-        let form = LinearTerms {
-            coeffs: Default::default(),
-            constant: 0.,
-        };
         Self {
-            above: form.clone(),
-            below: form,
-            datum: level,
+            level: VariableForm::constant(level),
             range: Bounds::new(level, level),
         }
     }
-}
-
-fn value(form: &LinearTerms<'_>, x: impl Fn(VarId) -> f64) -> f64 {
-    let terms = form.coeffs.iter().map(|&(v, a)| a * x(v));
-    form.constant + terms.sum::<f64>()
 }
 
 /// A passage at one gate position over one hydraulic step.
@@ -125,44 +110,14 @@ impl PassageStep {
         [Some(true), both.then_some(false)].into_iter().flatten()
     }
 
-    /// Planes that are close in the middle and at the ends of the levels and,
-    /// between two bodies of water, where their levels nearly meet: there the
-    /// flow changes most with the levels, as `√ΔH`.
-    pub fn initial(&self, scale: f64) -> Vec<Cut> {
-        let (wide, narrow) = self.laws();
-        let middle = |b: Bounds| (b.min + b.max) / 2.;
-        let mut rows = Vec::new();
-        // Most spillways stay dry. Their planes can wait until water reaches
-        // the crest in a solution.
-        if wide.discharge(middle(self.source.range), middle(self.target.range)) == 0. {
-            return rows;
-        }
-        for forward in self.directions(&narrow) {
-            let side = Side::new(self, &wide, narrow.as_ref().unwrap_or(&wide), forward);
-            let sign = if forward { 1. } else { -1. };
-            let at = |b: Bounds, share: f64| b.min + share * (b.max - b.min);
-            let (supply, receive) = (side.ends.0.range, side.ends.1.range);
-            let sample = side.sample();
-            let across = [0., 0.5, 1.].map(|share| [at(supply, share), at(receive, 1. - share)]);
-            let mut points = across.to_vec();
-            if !self.falls {
-                let most = supply.max - receive.min;
-                for from in [at(supply, 0.5), supply.max] {
-                    let near = DROPS.map(|d| (from - d * most).clamp(receive.min, receive.max));
-                    points.extend(near.map(|to| [from, to]));
-                }
-            }
-            for levels in points {
-                let plane = side.plane(&sample, levels, 1.);
-                rows.extend(plane.map(|p| self.row(&p, side.ends, sign, scale)));
-            }
-        }
-        rows
-    }
-
     /// The planes that a point of the master exceeds by more than `tolerance`,
     /// in m³/s. `scale` is the unit of the flow column.
-    pub fn violated(&self, x: impl Fn(VarId) -> f64, scale: f64, tolerance: f64) -> Vec<Cut> {
+    pub fn violated(
+        &self,
+        x: impl Fn(VarId) -> f64,
+        scale: f64,
+        tolerance: f64,
+    ) -> Vec<Inequality> {
         let share = self.chosen.map_or(1., &x);
         if share < PHYSICAL {
             return vec![];
@@ -174,17 +129,17 @@ impl PassageStep {
                 let sign = if forward { 1. } else { -1. };
                 let flow = sign * x(self.flow) * scale;
                 let (supplying, receiving) = side.ends;
-                let levels = [
-                    value(&supplying.above, &x) + supplying.datum,
-                    value(&receiving.below, &x) + receiving.datum,
-                ];
+                let levels = [supplying, receiving].map(|end| {
+                    let terms = end.level.coefficients.iter();
+                    end.level.constant + terms.map(|(&i, &a)| a * x(column_id(i))).sum::<f64>()
+                });
                 if side.attains(
                     (flow - tolerance) / share,
                     side.chosen_levels(levels, share),
                 ) {
                     return None;
                 }
-                let plane = side.plane(&side.sample(), levels, share)?;
+                let plane = side.plane(&side.sample(), levels, share, tolerance)?;
                 let row = self.row(&plane, side.ends, sign, scale);
                 (row.excess(&x) * scale > tolerance).then_some(row)
             })
@@ -197,16 +152,13 @@ impl PassageStep {
         (supplying, receiving): (&End, &End),
         sign: f64,
         scale: f64,
-    ) -> Cut {
+    ) -> Inequality {
         let mut terms = vec![(self.flow, sign)];
         let mut upper = plane.constant;
-        for (slope, form, datum) in [
-            (plane.supply, &supplying.above, supplying.datum),
-            (plane.receive, &receiving.below, receiving.datum),
-        ] {
-            let coefficients = form.coeffs.iter();
-            terms.extend(coefficients.map(|&(v, a)| (v, -slope * a / scale)));
-            upper += slope * (form.constant + datum);
+        for (slope, end) in [(plane.supply, supplying), (plane.receive, receiving)] {
+            let coefficients = end.level.coefficients.iter();
+            terms.extend(coefficients.map(|(&i, &a)| (column_id(i), -slope * a / scale)));
+            upper += slope * end.level.constant;
         }
         if let Some(chosen) = self.chosen {
             let least = plane.supply * supplying.range.min
@@ -223,7 +175,7 @@ impl PassageStep {
             }
             same
         });
-        Cut {
+        Inequality {
             terms,
             upper: upper / scale,
         }
@@ -404,10 +356,9 @@ impl<'a> Side<'a> {
             .then(|| [supply.min, receive.max.min(sill)])
     }
 
-    /// The valid constant for two slopes.
-    fn constant(&self, slopes: [f64; 2]) -> f64 {
-        let span = (self.flow.max - self.flow.min).max(self.flow.max.abs());
-        let accuracy = ACCURACY * span;
+    /// The valid constant for two slopes, at most `accuracy` above the least one
+    /// unless that takes too many cells.
+    fn constant(&self, slopes: [f64; 2], accuracy: f64) -> f64 {
         let dry = self
             .dry()
             .map(|[s, r]| -slopes[0] * s - slopes[1] * r)
@@ -489,8 +440,15 @@ impl<'a> Side<'a> {
         points
     }
 
-    /// The least plane at two levels and a share `w` of the choice.
-    fn plane(&self, points: &[[f64; 3]], levels: [f64; 2], share: f64) -> Option<Plane> {
+    /// The least plane at two levels and a share `w` of the choice, for a calculation
+    /// that tells flows apart by `tolerance`.
+    fn plane(
+        &self,
+        points: &[[f64; 3]],
+        levels: [f64; 2],
+        share: f64,
+        tolerance: f64,
+    ) -> Option<Plane> {
         let (supply, receive) = (self.ends.0.range, self.ends.1.range);
         let width = |b: Bounds| (b.max - b.min).max(PHYSICAL);
         let flows = points.iter().map(|p| p[2]);
@@ -535,7 +493,7 @@ impl<'a> Side<'a> {
         if !slopes.iter().all(|s| s.is_finite()) {
             return None;
         }
-        let constant = self.constant(slopes);
+        let constant = self.constant(slopes, linear(tolerance));
         constant.is_finite().then_some(Plane {
             supply: slopes[0],
             receive: slopes[1],
@@ -550,11 +508,8 @@ mod tests {
     use crate::{Element, Passage, Section};
 
     fn end(range: Bounds) -> End {
-        let zero = LinearTerms::owned(vec![], 0.);
         End {
-            above: zero.clone(),
-            below: zero,
-            datum: 0.,
+            level: VariableForm::constant(0.),
             range,
         }
     }
@@ -590,13 +545,14 @@ mod tests {
                 passage: Arc::clone(&passage),
             };
             let (wide, narrow) = (passage.law(openings.max), passage.law(openings.min));
+            let span = (step.range.max - step.range.min).max(step.range.max.abs());
             for forward in [true, false] {
                 let side = Side::new(&step, &wide, &narrow, forward);
                 let (supply, receive) = (side.ends.0.range, side.ends.1.range);
                 let at = |b: Bounds, f: f64| b.min + f * (b.max - b.min);
                 for middle in [0.2, 0.5, 0.9] {
                     let levels = [at(supply, middle), at(receive, 1. - middle)];
-                    let plane = side.plane(&side.sample(), levels, 1.).unwrap();
+                    let plane = side.plane(&side.sample(), levels, 1., 1e-3 * span).unwrap();
                     // Rounding errors in a level must not matter.
                     assert!(plane.supply.abs().max(plane.receive.abs()) < 1e6);
                     let mut least = f64::INFINITY;
@@ -609,7 +565,6 @@ mod tests {
                             least = least.min(excess);
                         }
                     }
-                    let span = (step.range.max - step.range.min).max(step.range.max.abs());
                     assert!(least < 0.02 * span, "{least} {span}");
                 }
             }

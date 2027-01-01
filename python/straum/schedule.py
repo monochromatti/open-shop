@@ -14,7 +14,7 @@ from itertools import pairwise
 from typing import TypedDict, cast
 
 from . import _native
-from ._clock import Clock, Time, hours
+from ._clock import Clock, Duration, Time, hours, seconds
 from ._core_case import CoreCase
 from ._errors import InputError, SearchEvent, choices
 from ._json import Json
@@ -67,11 +67,12 @@ class Income:
 
 @dataclass(frozen=True)
 class Bound:
-    """No schedule on the same time steps earns more than `upper`."""
+    """No schedule on the time steps of this bound earns more than `upper`."""
 
     upper: float
-    gap: float
-    """Distance from the schedule to the bound, relative to the objective."""
+    gap: float | None
+    """Distance to the bound, relative to the income on these time steps. None if the
+    schedule breaks a limit on these time steps, so that the bound does not concern it."""
 
 
 @dataclass(frozen=True)
@@ -130,9 +131,13 @@ class _Components(TypedDict):
     limit_cost: float
 
 
+class _Gap(TypedDict):
+    relative: float
+
+
 class _Bound(TypedDict):
     upper_bound: float
-    relative_gap: float
+    gap: _Gap | None
 
 
 class _Reserve(TypedDict):
@@ -231,9 +236,28 @@ class Schedule[T: Time = datetime]:
 
     @property
     def bound(self) -> Bound | None:
-        """A bound on what any schedule can earn, when a finite bound was found in time."""
+        """What any schedule on the time steps of the case can earn at most.
+
+        The solve found it, or None. If it has no `gap`, use `find_bound`.
+        """
         bound = self._summary["bound"]
-        return Bound(bound["upper_bound"], bound["relative_gap"]) if bound else None
+        if bound is None:
+            return None
+        gap = bound["gap"]
+        return Bound(bound["upper_bound"], gap["relative"] if gap else None)
+
+    def find_bound(self, *, time_limit: Duration = "30s") -> Bound | None:
+        """Calculate what any schedule on the time steps of this one can earn at most.
+
+        These can be finer than the steps of the case. Schedules that need other steps can
+        still earn more. There is still no `gap` if a limit is just missed when all parts
+        of the watercourse get the same steps. None if no bound was found in time.
+
+        Raises:
+            InputError: The schedule breaks a limit, as a simulation can.
+        """
+        found = self._solution.find_bound(seconds(time_limit))
+        return Bound(*found) if found else None
 
     @property
     def _bound_failure(self) -> str | None:

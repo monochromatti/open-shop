@@ -37,6 +37,10 @@ impl Bounds {
     pub fn contains(self, value: f64) -> bool {
         value.is_finite() && self.min <= value && value <= self.max
     }
+    /// The smallest range that holds both.
+    pub(crate) fn hull(self, other: Self) -> Self {
+        Self::new(self.min.min(other.min), self.max.max(other.max))
+    }
     /// Distance of `value` from this range, relative to `scale`.
     pub(crate) fn excess(self, value: f64, scale: f64) -> f64 {
         if value.is_finite() {

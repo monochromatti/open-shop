@@ -203,9 +203,11 @@ fn plans_with_other_outlets_meet_their_equations_and_bounds() {
             let head = 300. - level - [0.01, 0.02][g] * q[g] * q[g];
             assert!((plan.unit_head[g][0] - head).abs() < 1e-6, "{outlet:?}");
         }
-        let excess = s.bound.upper_bound - plan.objective;
+        // On the steps of the case, as the bound.
+        let income = s.bound.gap.unwrap().objective;
+        let excess = s.bound.upper_bound - income;
         assert!(excess >= -1e-6, "{outlet:?}: {excess}");
-        assert!(excess <= GAP * plan.objective.abs(), "{outlet:?}: {excess}");
+        assert!(excess <= GAP * income.abs(), "{outlet:?}: {excess}");
     }
 }
 

@@ -12,8 +12,13 @@
 //! On a cell between table knots the shaft power and both products are
 //! polynomials in `(q, n)`. The largest Bernstein coefficient of a
 //! polynomial bounds it from above on the whole cell, so `c` is a bound and
-//! not a sample. A generator curve enters through a line above it on the cell. Multiplying `c` by the on/off variable gives a row of the
-//! commitment model that also holds when the unit is off.
+//! not a sample. A generator curve enters through a line above it on the cell.
+//! Multiplying `c` by the on/off variable gives a row of the commitment model
+//! that also holds when the unit is off.
+//!
+//! Any slopes give a valid plane. Those that matter make it lowest at a point of the
+//! commitment model, where it then touches the concave envelope of the power at the
+//! corners of the cells.
 
 use super::curves;
 use crate::hydraulics::physics::WATER_WEIGHT;
@@ -41,6 +46,65 @@ fn bernstein(n: usize, i: usize, monomial: impl Fn(usize) -> f64) -> f64 {
     (0..=i)
         .map(|k| monomial(k) * BINOMIAL[i][k] / BINOMIAL[n][k])
         .sum()
+}
+
+/// Corners of cells: rising discharges, each with pairs of energy flux `q z` and power.
+struct Corners(Vec<(f64, Vec<(f64, f64)>)>);
+
+/// The lowest plane with slope `energy` above all corners at some `(q, x)`, where its
+/// value would change by `rise` per unit of slope.
+struct Touching {
+    energy: f64,
+    flow: f64,
+    value: f64,
+    rise: f64,
+}
+
+impl Corners {
+    /// For a fixed `α` the highest `P − α x` of each discharge counts. The plane holds an
+    /// edge of their concave hull over `q`.
+    fn touching(&self, energy: f64, [q, x]: [f64; 2]) -> Touching {
+        let slope = |a: &[f64; 3], b: &[f64; 3]| (b[1] - a[1]) / (b[0] - a[0]);
+        let mut hull: Vec<[f64; 3]> = Vec::with_capacity(self.0.len());
+        for (q, points) in &self.0 {
+            let points = points.iter().map(|&(x, p)| [*q, p - energy * x, x]);
+            let top = points.max_by(|a, b| a[1].total_cmp(&b[1])).unwrap();
+            while let [.., a, b] = &hull[..]
+                && slope(a, b) <= slope(b, &top)
+            {
+                hull.pop();
+            }
+            hull.push(top);
+        }
+        let end = hull
+            .partition_point(|a| a[0] < q)
+            .max(1)
+            .min(hull.len() - 1);
+        let (a, b) = (hull[end.saturating_sub(1)], hull[end]);
+        let (flow, rate) = if end > 0 {
+            (slope(&a, &b), (b[2] - a[2]) / (b[0] - a[0]))
+        } else {
+            (0., 0.)
+        };
+        let (height, drawn) = (a[1] + flow * (q - a[0]), a[2] + rate * (q - a[0]));
+        Touching {
+            energy,
+            flow,
+            value: energy * x + height,
+            rise: x - drawn,
+        }
+    }
+
+    /// The `α` beyond which every discharge has its highest `P − α x` at the lowest head.
+    fn steepest(&self) -> f64 {
+        let slopes = self.0.iter().flat_map(|(_, points)| {
+            let lowest = points.iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            points
+                .iter()
+                .map(move |b| (b.1 - lowest.1) / (b.0 - lowest.0))
+        });
+        slopes.filter(|a| a.is_finite()).fold(0., f64::max)
+    }
 }
 
 struct Cell {
@@ -129,41 +193,83 @@ impl PowerSurface {
         self.unit.trial_power(q, head).min(limit)
     }
 
-    /// `(α, a)` of the tangent plane at `(q, z)`, by central differences.
-    pub fn slopes(&self, q: f64, z: f64, limit: f64) -> (f64, f64) {
-        let e = 1e-3 * q.max(1e-3);
-        let d = 1e-3 * z.abs().max(1.);
-        let by_head = (self.power(q, z + d, limit) - self.power(q, z - d, limit)) / (2. * d);
-        let by_flow = (self.power(q + e, z, limit) - self.power(q - e, z, limit)) / (2. * e);
-        // More head never lowers the ceiling, which keeps the plane valid
-        // when tailrace losses exceed the least one counted in `z`.
-        let energy = (by_head / q.max(1e-9)).max(0.);
-        (energy, by_flow - energy * z)
+    /// The cells that meet `reach`.
+    fn cells(&self, reach: Reach) -> impl Iterator<Item = &Cell> {
+        self.cells.iter().filter(move |cell| {
+            let (flow, head) = (cell.flow, cell.head);
+            let lowest = head.min + self.loss * flow.min * flow.min;
+            let highest = head.max + self.loss * flow.max * flow.max;
+            flow.max >= reach.flow.min
+                && flow.min <= reach.flow.max
+                && highest >= reach.head.min
+                && lowest <= reach.top(flow.min)
+        })
     }
 
-    /// Bound `min(P, limit) − α q z − a q` on every cell that meets `reach`
-    /// and pass it on with the range of `z` on that cell.
-    pub fn excess(
+    fn corners(&self, reach: &Reach, limit: f64) -> Corners {
+        let mut corners: Vec<(f64, Vec<(f64, f64)>)> = Vec::new();
+        for cell in self.cells(*reach) {
+            for (q, i) in [(cell.flow.min, 0), (cell.flow.max, 4)] {
+                let at = corners.iter().rposition(|c| c.0 == q);
+                let at = at.unwrap_or_else(|| {
+                    corners.push((q, vec![]));
+                    corners.len() - 1
+                });
+                for (n, j) in [(cell.head.min, 0), (cell.head.max, 3)] {
+                    let x = q * (n + self.loss * q * q);
+                    corners[at].1.push((x, cell.power[i][j].min(limit)));
+                }
+            }
+        }
+        Corners(corners)
+    }
+
+    /// The plane that is lowest at a point `(q, z)`, to within `tolerance`, of all those
+    /// above the corners of the cells. `None` when the unit cannot run. Its value there,
+    ///
+    /// ```text
+    ///   G(α) = α q z + [concave envelope over q of max over z (P − α q z)],   α ≥ 0
+    /// ```
+    ///
+    /// is convex and piecewise linear in `α`. Two lines that touch `G` on either side
+    /// of its least value cross no higher than that. At the crossing `G` meets them, or
+    /// gives a closer line. More head never lowers the plane, which keeps it valid when
+    /// tailrace losses exceed the least one counted in `z`.
+    pub fn touching(
         &self,
         reach: &Reach,
         limit: f64,
-        energy: f64,
-        slope: f64,
-        mut visit: impl FnMut(Bounds, f64),
-    ) {
-        for cell in &self.cells {
-            let (q0, q1) = (cell.flow.min, cell.flow.max);
-            let z = Bounds::new(
-                cell.head.min + self.loss * q0 * q0,
-                cell.head.max + self.loss * q1 * q1,
-            );
-            if q1 < reach.flow.min
-                || q0 > reach.flow.max
-                || z.max < reach.head.min
-                || z.min > reach.top(q0)
-            {
-                continue;
+        [q, z]: [f64; 2],
+        tolerance: f64,
+    ) -> Option<Plane> {
+        let corners = self.corners(reach, limit);
+        if corners.0.is_empty() {
+            return None;
+        }
+        let at = |energy: f64| corners.touching(energy, [q, q * z]);
+        let (mut low, mut high) = (at(0.), at(corners.steepest()));
+        while low.rise <= 0. && high.rise > low.rise {
+            let level = |line: &Touching| line.value - line.rise * line.energy;
+            let crossing = (level(&low) - level(&high)) / (high.rise - low.rise);
+            let new = at(crossing.clamp(low.energy, high.energy));
+            if new.value <= low.value + low.rise * (new.energy - low.energy) + tolerance {
+                return self.plane(reach, limit, [new.energy, new.flow]);
             }
+            if new.rise <= 0. {
+                low = new;
+            } else {
+                high = new;
+            }
+        }
+        self.plane(reach, limit, [low.energy, low.flow])
+    }
+
+    /// The plane with the given slopes, or `None` when the unit cannot run.
+    fn plane(&self, reach: &Reach, limit: f64, [energy, slope]: [f64; 2]) -> Option<Plane> {
+        // The largest `min(P, limit) − α q z − a q` on the cells that meet `reach`.
+        let mut on = f64::NEG_INFINITY;
+        for cell in self.cells(*reach) {
+            let (q0, q1) = (cell.flow.min, cell.flow.max);
             // α q (n + k q²) + a q in the cell coordinates (s, r).
             let (w, n0, d) = (q1 - q0, cell.head.min, cell.head.max - cell.head.min);
             let k = self.loss;
@@ -186,14 +292,8 @@ impl PowerSurface {
                     least = least.min(plane);
                 }
             }
-            visit(z, above.min(limit - least));
+            on = on.max(above.min(limit - least));
         }
-    }
-
-    /// The plane with the given slopes, or `None` when the unit cannot run.
-    pub fn plane(&self, reach: &Reach, limit: f64, energy: f64, slope: f64) -> Option<Plane> {
-        let mut on = f64::NEG_INFINITY;
-        self.excess(reach, limit, energy, slope, |_, value| on = on.max(value));
         on.is_finite().then(|| Plane {
             energy,
             flow: slope,
@@ -346,12 +446,45 @@ mod tests {
             others: 0.,
         };
         let power = surface.power(20., gross, unit.power.max);
-        let plane = surface.plane(&reach, unit.power.max, 0., 0.).unwrap();
+        let plane = surface.plane(&reach, unit.power.max, [0., 0.]).unwrap();
         assert!(
             (0. ..1e-6).contains(&(plane.on - power)),
             "{} {power}",
             plane.on
         );
+    }
+
+    /// The plane made for a point is the lowest there, also of those made for others
+    /// and where power is not concave, and it lies above the power.
+    #[test]
+    fn a_touching_plane_is_the_lowest_at_its_point() {
+        let unit = table_unit(true);
+        let surface = PowerSurface::new(&unit, unit.flow, Bounds::new(60., 130.));
+        // More than the unit yields: a cell across its limit has a looser bound.
+        let (limit, tolerance) = (40., 1e-6);
+        let reach = Reach {
+            flow: unit.flow,
+            head: Bounds::new(70., 128.),
+            resistance: 0.002,
+            others: 3.,
+        };
+        let points = (0..=6).flat_map(|i| (0..=4).map(move |k| (i, k)));
+        let points = points.map(|(i, k)| {
+            let q = 8. + 22. * f64::from(i) / 6.;
+            [q, 70. + (reach.top(q) - 70.) * f64::from(k) / 4.]
+        });
+        let planes = points.map(|at| (at, surface.touching(&reach, limit, at, tolerance).unwrap()));
+        let planes: Vec<_> = planes.collect();
+        // The corners leave out what the power rises above them within a cell.
+        let within_cells = 1e-3 * limit;
+        for ([q, z], own) in &planes {
+            let value = |p: &Plane| (p.energy * z + p.flow) * q + p.on;
+            assert!(value(own) >= surface.power(*q, *z, limit));
+            for (_, other) in &planes {
+                let (own, other) = (value(own), value(other));
+                assert!(own <= other + within_cells, "{q} {z}: {own} {other}");
+            }
+        }
     }
 
     /// Every operating point lies below every plane, and planes with the
@@ -377,7 +510,7 @@ mod tests {
                 let energy = (power(qc, zc + e) - power(qc, zc - e)) / (2. * e) / qc;
                 let slope = (power(qc + e, zc) - power(qc - e, zc)) / (2. * e) - energy * zc;
                 let plane = surface
-                    .plane(&reach, unit.power.max, energy, slope)
+                    .plane(&reach, unit.power.max, [energy, slope])
                     .unwrap();
                 let mut nearest = f64::INFINITY;
                 for i in 0..=110 {

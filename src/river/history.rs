@@ -93,11 +93,7 @@ impl PreparedProblem<'_> {
             .iter()
             .position(|reach| reach.name == river)
             .ok_or_else(|| Error::Input(format!("unknown river {river}")))?;
-        if schedule.operating_grid != self.case().grid {
-            return Err(Error::Input(
-                "schedule operating grid does not match the case".into(),
-            ));
-        }
+        schedule.check_grid(self.case())?;
         let problem = self.on_time(&schedule.time, crate::deadline::Deadline::default())?;
         let physical = problem.reconstruct(&schedule.controls()?)?;
         if !physical.validation.feasible {

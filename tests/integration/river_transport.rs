@@ -1027,7 +1027,7 @@ fn a_start_can_lead_to_a_schedule_that_needs_finer_time_steps_than_the_case() {
     let options = SolveOptions::default();
     let solution = problem.search(&options).start(start).run().unwrap();
     let reason = solution.bound.unwrap_err();
-    assert!(reason.contains("on the time steps of the case"), "{reason}");
+    assert!(reason.contains("on these time steps"), "{reason}");
 }
 
 /// Arrivals that change within a step divide it, and the mean level is then a
@@ -1056,5 +1056,42 @@ fn a_lake_with_constant_level_has_a_bound() {
         system.rivers = vec![inflow, brook];
         let problem = Problem::new(&case).unwrap();
         problem.solve(&with_gap(0.01)).unwrap().reached(0.01);
+    }
+}
+
+#[test]
+fn a_river_below_dispersed_reaches_is_limited_at_its_peak() {
+    // Each delay is uniform over an hour. A held release leaves one reach as a ramp and two
+    // as a parabola.
+    for reaches in [1, 2] {
+        let (mut upper, mut lower) = (lake("Upper", flat(100.)), lake("Lower", flat(0.)));
+        upper.water_value = 0.;
+        lower.water_value = 0.01;
+        let nodes = ["Upper", "Middle", "Below"];
+        let mut rivers = vec![river("Last", nodes[reaches], "Lower", 4.)];
+        for w in nodes[..=reaches].windows(2) {
+            let mut reach = river(&format!("From {}", w[0]), w[0], w[1], 10.);
+            reach.transport = RiverTransport::Distributed {
+                curves: vec![DelayCurve::new(0., vec![0.5, 1.5], vec![1.]).unwrap()],
+            };
+            reach.water_value = 0.01;
+            rivers.push(reach);
+        }
+        let case = ScheduleCase::new(
+            HydroSystem {
+                reservoirs: vec![upper, lower],
+                rivers,
+                ..Default::default()
+            },
+            (0..=6).map(f64::from).collect(),
+            vec![0.; 6],
+        );
+        let options = SolveOptions {
+            max_relative_gap: Some(0.01),
+            ..Default::default()
+        };
+        let solution = Problem::new(&case).unwrap().solve(&options).unwrap();
+        let gap = solution.bound.unwrap().gap.unwrap().relative;
+        assert!(gap <= 0.01, "{reaches} reaches: {gap}");
     }
 }

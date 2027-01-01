@@ -229,6 +229,9 @@ A search that fails says why, and the error has the evidence: the `nearest` atte
 steps. What the nearest attempt breaks is a clue, not a proof. If a `gap` was asked for and
 not reached, `GapNotReachedError` has the verified `schedule` with its `bound`.
 
+`schedule.bound` holds for the time steps of the case. A schedule that needs finer steps has
+no `gap` there, and `schedule.find_bound(time_limit="30s")` calculates one on its own steps.
+
 ```python
 try:
     schedule = case.solve(progress=print)

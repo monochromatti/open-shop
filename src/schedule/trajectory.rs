@@ -303,11 +303,7 @@ impl PreparedProblem<'_> {
     pub(super) fn check_objects(&self, schedule: &Schedule) -> Result<(), Error> {
         let case = self.case();
         let system = &case.system;
-        if schedule.operating_grid != case.grid {
-            return Err(Error::Input(
-                "schedule operating grid does not match the case".into(),
-            ));
-        }
+        schedule.check_grid(case)?;
         schedule.time.validate_schedule(schedule)?;
         if schedule.storage.len() != system.reservoirs.len()
             || schedule.unit_flow.len() != system.units.len()

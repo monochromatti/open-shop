@@ -8,7 +8,7 @@ use super::{
 use crate::{
     BoundScope, Controls, Error, ObjectiveBound, PreparedProblem, Schedule, ScheduleCase,
     ScheduleTime, SolveOptions, VerifiedSchedule,
-    optimization::bound::{Search, relative_gap},
+    optimization::bound::{Candidate, Goal, Search, Value},
 };
 use std::convert::Infallible;
 
@@ -197,23 +197,21 @@ impl PreparedProblem<'_> {
         options: &SolveOptions,
         trace: &mut Trace<'_>,
     ) -> Result<Found, Error> {
-        // A gap finer than the time steps can resolve is not sought unless asked.
-        let target_gap = options
-            .max_relative_gap
-            .unwrap_or(options.time_accuracy.relative_objective);
-        let mut found = self.search_schedule(options, start, target_gap, trace)?;
+        let goal = Goal::of(options);
+        let mut found = self.search_schedule(options, start, goal, trace)?;
         // When a gap is requested, linear programs can overestimate generation.
         // With a verified schedule, continue with the spatial model. A failure
         // here keeps the bound from the first pass.
-        if let Some(max_relative_gap) = options.max_relative_gap
+        if goal.tighten
             && options.scope == BoundScope::Case
             && let (Some(schedule), Ok(relaxation)) = (&found.schedule, &found.relaxation)
-            && relative_gap(relaxation.upper_bound, schedule.objective) > max_relative_gap
+            && let (compared, upper) = (self.compared(schedule), relaxation.upper_bound)
+            && !goal.reached(upper, compared.on_case)
             && trace.deadline.remaining() > 0.01
         {
-            let search = Search::Tighten(schedule, relaxation.upper_bound);
-            if let Ok(tighter) =
-                self.solve_relaxation(search, trace.deadline, max_relative_gap, &|_| None)
+            let search = Search::Tighten(compared, upper);
+            let none = |_: &Candidate| Value::default();
+            if let Ok(tighter) = self.solve_relaxation(search, trace.deadline, goal, &none)
                 && tighter.upper_bound < relaxation.upper_bound
             {
                 found.relaxation = Ok(tighter);
@@ -238,7 +236,8 @@ impl PreparedProblem<'_> {
             relaxation: Err(error),
         });
         if let Some(schedule) = schedule {
-            let bound = relaxation.and_then(|r| ObjectiveBound::new(self, &schedule, scope, &r));
+            let bound = relaxation
+                .and_then(|r| ObjectiveBound::new(self, self.compared(&schedule), scope, &r));
             return Ok(Solution {
                 schedule,
                 bound: bound.map_err(|error| error.to_string()),
@@ -248,7 +247,7 @@ impl PreparedProblem<'_> {
         let (error, upper_bound) = match relaxation {
             Ok(relaxation) => {
                 let error = Error::NoSolution("no plan passed verification".into());
-                (error, Some(relaxation.upper_bound))
+                (error, Some(relaxation.upper_bound.income()))
             }
             Err(error) => (error, None),
         };
