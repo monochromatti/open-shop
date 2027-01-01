@@ -11,8 +11,11 @@
 //!   passage     the same with its least loss, and planes around its
 //!               discharge between two levels                  (passages.rs)
 //!   junction    Σ drawn by units and leaving tunnels ≤ Σ delivered
-//!   unit        x + y = q h_source,   y ≥ q (h_outlet − lowest outlet head)
+//!   unit        x + y = q h_source,   y ≥ q (h_behind − lowest outlet head)
 //!               P ≤ α x + a q + c · on                              (surface.rs)
+//!               P and q within what the machine does at its head    (machine.rs)
+//!   outlet      h_behind is the head behind the machines. A tunnel or a passage leads
+//!               their flow from there to the receiving node
 //!   reserve     P ± r is the power at other discharges `q±` and the same heads of the
 //!               nodes                                         (machine.rs)
 //! ```

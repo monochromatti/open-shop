@@ -309,6 +309,23 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
 - Of 55 random cases of eight steps, those left open after six seconds fell from 12 to 2.
   The days of `mixed-valley`, `small-forebay`, `adjustable-gates` and Tokke–Vinje take as
   long as before within the spread between runs.
+- Larger real cases, each started from the same plan, two processors per run:
+
+  | Tokke–Vinje from | Length | Time | Gap before | Gap after |
+  | --- | --- | --- | --- | --- |
+  | 2024, hour 72 | 24 h | 120 s | 1.35 % | 1.16 % |
+  | 2024, hour 72 | 48 h | 120 s | 3.84 % | 3.89 % |
+  | 15 March 2024 | 7 days | 120 s | 2.74 % | 2.72 % |
+  | 15 April 2020 | 7 days | 120 s | 0.89 % | 0.89 % |
+
+  The laws are exact in narrow ranges, and in long cases the tree has no time to make them
+  narrow. Short runs mislead here: twelve hours ended at 0.26 % before and 0.43 % after in
+  30 s, and at 0.29 % and 0.28 % in 120 s. In 30 s the tree visits fewer than 250 nodes, and
+  the result depends on how the time limit is shared between the phases.
+- Every law may err by an equal part of the allowed gap. Laws with small errors could leave
+  their rest to the others, with the greatest `τ` for which `Σ min(error, τ)` is within the
+  gap. The Tokke–Vinje day closed in 17 s instead of 20 s, but `adjustable-gates` stayed at
+  1.5 % instead of 1.3 % in each of two runs, and the other cases did not change. Dropped.
 
 ### Closing the gap of single days
 
