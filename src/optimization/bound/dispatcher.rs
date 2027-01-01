@@ -17,7 +17,8 @@
 //! finds plans where rounding meets a contradiction. The masters grow closer to
 //! the physics as cuts are added, so the latest comes first, and only the latest
 //! is completed. A complete plan that the search has reached goes before all of
-//! these.
+//! these. One worker is reserved for complete plans from the search, so a
+//! long heuristic completion cannot prevent such a plan from being dispatched.
 
 use super::{
     completion,
@@ -136,8 +137,11 @@ struct Queue {
 }
 
 impl Queue {
-    fn next(&mut self) -> Option<Task> {
+    fn next(&mut self, exact_only: bool) -> Option<Task> {
         let value = self.values.pop().map(Task::Value);
+        if exact_only {
+            return value;
+        }
         value
             .or_else(|| self.rounds.pop().map(Task::Round))
             .or_else(|| self.turns.take())
@@ -167,10 +171,10 @@ impl Work {
     }
 
     /// Wait for the next task. `None` once the queue is closed.
-    fn take(&self) -> Option<Task> {
+    fn take(&self, exact_only: bool) -> Option<Task> {
         let mut queue = self.lock();
         while !queue.closed {
-            if let Some(task) = queue.next() {
+            if let Some(task) = queue.next(exact_only) {
                 queue.busy += usize::from(!matches!(task, Task::Station { .. }));
                 return Some(task);
             }
@@ -275,13 +279,14 @@ impl Planner<'_> {
 /// are ready.
 pub(super) struct Dispatcher {
     work: Arc<Work>,
-    threads: usize,
+    heuristic_threads: usize,
 }
 
 impl Dispatcher {
-    /// Dispatch until the returned handle is dropped, on every processor but
-    /// the one that searches. A schedule already known sets the first value
-    /// to exceed, and its plan takes the first turns.
+    /// Dispatch until the returned handle is dropped. Leave a processor for
+    /// the search, but always keep one exact worker and one general worker,
+    /// even if they have to share a processor. A schedule already known sets
+    /// the first value to exceed, and its plan takes the first turns.
     pub fn start<'scope, 'env>(
         scope: &'scope std::thread::Scope<'scope, 'env>,
         dispatch: &'env Dispatch<'env>,
@@ -292,7 +297,7 @@ impl Dispatcher {
         scale: f64,
     ) -> Self {
         let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let threads = processors.saturating_sub(1).max(1);
+        let heuristic_threads = processors.saturating_sub(2).max(1);
         let (found, plan) = known.unzip();
         let stations = columns.stations();
         let queue = Queue {
@@ -316,11 +321,12 @@ impl Dispatcher {
             deadline,
             scale,
         };
-        for _ in 0..threads {
+        for exact_only in std::iter::once(true).chain(std::iter::repeat_n(false, heuristic_threads))
+        {
             let (worker, planner) = (Worker(Arc::clone(&work)), planner.clone());
             scope.spawn(move || {
                 let work = &*worker.0;
-                while let Some(task) = work.take() {
+                while let Some(task) = work.take(exact_only) {
                     let station = matches!(task, Task::Station { .. });
                     if let Some(plan) = planner.plan(work, task) {
                         planner.value(work, &plan);
@@ -329,7 +335,10 @@ impl Dispatcher {
                 }
             });
         }
-        Self { work, threads }
+        Self {
+            work,
+            heuristic_threads,
+        }
     }
 
     /// Queue a plan to be valued.
@@ -350,9 +359,9 @@ impl Dispatcher {
         });
     }
 
-    /// Whether a thread has nothing better to do than a station's turn.
+    /// Whether a general worker has room for another heuristic plan.
     pub fn idle(&self) -> bool {
-        self.work.lock().pending() < self.threads
+        self.work.lock().pending() < self.heuristic_threads
     }
 
     /// Greatest incomes so far.
@@ -375,5 +384,50 @@ impl Dispatcher {
 impl Drop for Dispatcher {
     fn drop(&mut self) {
         self.work.update(|queue| queue.closed = true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oximo::prelude::*;
+
+    #[test]
+    fn exact_work_can_start_while_heuristic_completions_are_pending() {
+        let model = Model::new("dispatch-queue");
+        variable!(model, on, Bin);
+        objective!(model, Max, on);
+        let completion = || Start {
+            program: Program::new(&model, &[], 1e-6).unwrap(),
+            point: vec![0.5],
+        };
+        let work = Work {
+            queue: Mutex::new(Queue {
+                complete: Some(completion()),
+                ..Queue::default()
+            }),
+            changed: Condvar::new(),
+        };
+        // The only general worker has taken a long completion. The next one
+        // can wait without the reserved worker taking it.
+        assert!(matches!(work.take(false), Some(Task::Complete(_))));
+        let plan = DiscreteControls {
+            unit_on: vec![vec![true]],
+            gate_position: vec![],
+            river_on: vec![],
+        };
+        work.update(|queue| {
+            queue.complete = Some(completion());
+            assert!(queue.next(true).is_none());
+            queue.values.push(Candidate {
+                plan: plan.clone(),
+                controls: None,
+            });
+        });
+        match work.take(true) {
+            Some(Task::Value(candidate)) => assert_eq!(candidate.plan, plan),
+            _ => panic!("reserved worker did not take the exact plan"),
+        }
+        assert!(work.lock().complete.is_some());
     }
 }
