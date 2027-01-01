@@ -535,8 +535,15 @@ are known only from forecasts. The day itself is then an ordinary case.
 
 Each case states what water is worth after the last day. On earlier days the computed value
 takes its place for the sampled reservoirs, and other reservoirs keep theirs. So sample the
-reservoirs that can fill or empty within the days ahead, and give a seasonal lake its own
-water value. A group that values sampled and other reservoirs together is refused.
+reservoirs that can fill or empty within the days ahead, and give a seasonal lake its own water
+value. A group that values sampled and other reservoirs together is refused. Water in a river of
+`transit_to` counts with its lake throughout, so the river cannot have another water value.
+
+Choose bands with the work in mind. More of them follow the forecast more closely, but each
+state adds schedules. The single band `[0., 1.]` is a mean forecast, which is quick to compare
+with. Correct a forecast if its mean error in the archive is several times the standard error.
+`value_future` does not do so, because a correction learned from a short archive makes good
+forecasts worse.
 
 The work is one schedule for each day, state and sample. Set `SolveOptions::max_absolute_gap`, an
 amount well below the differences between samples. The result reports the `largest_gap`, the

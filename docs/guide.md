@@ -288,18 +288,8 @@ and operating decisions remain coupled in one nonlinear optimization.
 
 ## Plan before uncertain days
 
-A schedule of one day needs to know what the water that it leaves will earn. `value_future`
-finds this from forecasts of the days ahead, as percentiles or ensembles, and
-an archive of earlier forecasts and outcomes. See
-[uncertain days ahead](watercourse.md#uncertain-days-ahead), and for Python
-[its own guide](python-api.md#uncertain-days-ahead) with an example.
-
-## Economic accounting
-
-`problem.objective_components(&schedule)?` recomputes energy revenue, inventory
-value and each cost from the schedule arrays and prepared operating inputs.
-Its `total()` gives the objective in the case's currency. Reconstruction and
-finer replay are separate physical checks.
+`value_future` finds what the water left tonight will earn from forecasts of the days ahead. See
+[uncertain days ahead](watercourse.md#uncertain-days-ahead).
 
 `remaining_water_value` is the value of all water left at the end, and `income_to_go()`
 the income of the horizon plus that value. The total counts changes in the value of water,

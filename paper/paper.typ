@@ -2586,58 +2586,41 @@ sorted members, with an outcome outside all of them placed half a member beyond 
 middle of the jump. From here on the two formats are treated alike.
 Scores or ranks are the usual way to join separate forecasts @schefzik2013 @grothe2023, and Zhao et al.~@zhao2013 use scores for streamflow forecasts.
 
-*Outcome as state.* The simplest chain assumes that the scores of successive days have a correlation $rho_k$:
+*One day to the next.* We assume that the scores of successive days are jointly normal,
 
-$ x_(k+1) = rho_k x_k + sqrt(1 - rho_k^2) thin e_(k+1), $ <eq:scorechain>
+$ vec(x_k, x_(k+1)) tilde cal(N) (0, mat(C_k, D_k^top; D_k, C_(k+1))), $ <eq:jointscores>
 
-with independent standard normal $e$. Every $x_k$ is then standard normal, whatever $rho_k$ is, so each later day keeps
-the distribution of this morning's forecast. For each archived morning we calculate the scores of the outcomes of days $k$ and $k+1$ in the
-distributions issued on that morning, and take their correlation over all mornings. It depends strongly on $k$. Mornings may be pooled, but
-not lead times. Price and inflow together form a vector, $rho_k$ a matrix, and the correlation of the two on the same
-day must be estimated as well.
+where $C_k$ is the correlation of the quantities on day $k$, such as price and inflow, and $D_k$ that of day $k+1$ with day $k$.
+For each archived morning we calculate the scores of the outcomes of all days in the
+distributions issued on that morning, and take the correlations over all mornings. They depend strongly on $k$, so mornings
+may be pooled but not lead times. All come from the same mornings, so they cannot contradict each other. Assumed values can, and are then refused.
 
 Such a planner expects to learn from outcomes only. In reality the next forecasts bring news as well, such as a flood
-warning. Heath and Jackson @heath1994 model how forecasts evolve. With the first forecast for tomorrow in the state too, a test changed
-the loss by about 0.1 percentage points at most, except for a small reservoir with floods of one day that are announced the evening before.
+warning, whose evolution Heath and Jackson @heath1994 model. In our tests this news was worth having in the state only for a small
+reservoir with floods of one day that are announced the evening before.
 
-*Transitions.* Divide the scores into bands. The probability from one band to
-another follows from @eq:scorechain by integration. The value of a band is the mean of $F_k^(-1)$ over it, which keeps the
-mean of the forecast, but loses some of its spread. Bands should be narrow at the top of the inflow. With five
-bands of equal probability, a flood of $40 thin "m"^3"/s"$ with a probability of 12% would become one of $24 thin "m"^3"/s"$ with 20%. For a detailed day, a band also needs a course
-over the hours, from a typical ensemble member in the band or an archived day of similar score.
+*States.* The scores of each quantity are divided into bands, and a state is one band of each. Bands should be narrow at the top of the
+inflow: with five bands of equal probability, a flood of $40 thin "m"^3"/s"$ with a probability of 12% would become one of
+$24 thin "m"^3"/s"$ with 20%. We draw at least $2^16$ evenly spread points (Halton's sequence) from @eq:jointscores and count
+them in a table $N_(s s')$ of pairs of states.
 
-*Test.* A dynamic program solves the following model exactly, and it does not obey @eq:scorechain. Floods rise in one or two days, last several and
-recede slowly, and are sometimes announced. Prices persist, fall with high inflow and have spikes. Each forecast is the exact distribution given all
-that is known, before we distort it. The plans treat price and inflow as independent, which they are not. All methods share the
-end value after seven days. The loss of a plan follows from its stationary distribution, without simulation error.
+*Fitting.* Scaling $N$ alternately by rows and columns until it converges gives a table with two properties. Its row sums are the
+probabilities of the states on day $k$, and every band of every quantity has on day $k+1$ the
+probability that the forecast gives it. Its rows divided by their sums are $bb(P)_k$. Errors of the points
+therefore change how days follow each other, but never the distribution of a day.
 
-#figure(
-  table(
-    columns: 5,
-    align: (left, right, right, right, right),
-    table.header([Forecast], [Not corrected, 2 days], [Corrected, 2 days], [Not corrected, 6 days], [Corrected, 6 days]),
-    [Reliable, full distribution], [0.08%], [0.42%], [0.04%], [0.33%],
-    [Percentiles 1 to 99], [0.04%], [0.30%], [0.02%], [0.24%],
-    [Percentiles 10 to 90], [0.09%], [1.39%], [0.17%], [0.92%],
-    [Ensemble of 50], [0.30%], [0.36%], [0.19%], [0.23%],
-    [Ensemble of 10], [1.09%], [1.09%], [0.66%], [0.70%],
-    [Spread 30% too narrow], [0.17%], [0.74%], [0.19%], [0.53%],
-    [Price 8% high, floods 30% low], [2.71%], [0.42%], [2.05%], [0.33%],
-  ),
-  caption: [Income lost against the optimum with the outcome as state, for reservoirs that empty in 2 and 6 days and an archive of 365 days. The correction maps each
-    forecast value to the archived outcome of the same rank. Means of three or four archives.],
-) <tab:transitions>
+*Courses.* A forecast is ordered by its mean over the day. For percentiles, a band has the mean of the
+quantile function of each hour over the band, linear between percentiles and continued beyond the
+outermost, but not below zero for a quantity without negative values. For an ensemble, it has the member nearest to the
+mean course of the band. It is moved towards the highest or lowest value of each hour in the band until its mean is that of the band, so it stays
+within the forecast. The mean course itself would smooth out the variation
+within the day.
 
-With reliable forecasts the chain is nearly optimal. Independent days lost 0.21% and 0.10%, and 500 sampled futures 0.61% and 0.19%.
-Bias costs far more than any choice of state. Correcting it helps, but the correction is itself estimated from few
-floods. With a forecast that was already reliable, it cost 1.27% after 60 days of archive, 0.42% after 365 and 0.07% after 1,095, for the smaller
-reservoir. Forecasts should be corrected only for errors that the archive shows clearly.
-
-The same comparison with Straum uses the lake and pond of @tab:uncertain, with warnings and with floods that rise, peak and recede. The
-forecasts are reliable, and an archive of 365 days gives $rho_k$. All methods look four days ahead to one end value. Over 60 paths of 14 days,
-@eq:scorechain with nine bands earned $533 plus.minus 258$ (0.05%) less than cuts from the true probabilities with the pond of 2.2 days,
-and $140 plus.minus 142$ (0.01%) less with that of 0.6 days. Nine sampled futures lost $1,138 plus.minus 450$ and $275 plus.minus 185$, a mean
-forecast $3,094 plus.minus 890$ and $811 plus.minus 355$. The solver gap alone permits about 0.03%, so the smaller differences are not resolved.
+*Tests.* An exact dynamic program measured the income that these probabilities lose against the true ones, in a model that does not obey
+@eq:jointscores. With reliable forecasts and an archive of a year the loss was below 0.1%, against 0.1 to 0.2% for independent days. Forecasts
+with prices 8% too high and floods 30% too low lost 2 to 3%. Correcting such errors helps, but the correction is itself estimated from few
+floods, and made reliable forecasts worse by about 0.4%. Forecasts should therefore be corrected only for errors that the archive shows
+clearly. With Straum itself, nine bands lost 0.05% or less against the true probabilities, which is hardly more than the solver gap permits.
 
 == Cuts from sampled volumes
 
@@ -2670,19 +2653,15 @@ true function nonconcave in places, and there the envelope can lie above it. Sta
 discharge limits have the same effect @schaffer2022. Terminal income from cuts cannot represent
 such places.
 
-One could also find the envelope of $hat(J)_(d+1)$ for each $omega'$ and average afterwards. Write $"env"$ for
-the operation @eq:envelope. The average of envelopes is concave and nowhere
-below the averaged samples, hence
+One could also find an envelope for each $omega'$ and average afterwards. The result is nowhere lower. With several
+reservoirs it can be closer to the income, but it adds up the excess of every envelope where the incomes are nonconcave. We average
+first, which needs one set of cuts per $omega$.
 
-$ "env" (sum_(omega') bb(P)_d thin hat(J)_(d+1) (dot, omega'))
-  <= sum_(omega') bb(P)_d thin "env"(hat(J)_(d+1) (dot, omega')). $
-
-With one reservoir and concave samples the two are equal. With several reservoirs the left side can be too
-low. Take samples at the corners of the unit square and two equally likely incomes $min(x, y)$ and
-$min(1-x, y)$. At the centre their mean is $1/2$. Averaging the envelopes gives $1/2$, but the
-envelope of the averages gives $1/4$, because the two incomes join different corners. We average first, which needs
-one set of cuts per $omega$ and does not add up the excess of the envelope where the incomes are nonconcave.
-For several reservoirs the choice should be tested.
+*Finding the cuts.* With $R$ reservoirs, the envelope is the upper side of a convex hull in $R+1$ dimensions. The
+simplex method finds the side above the mean of $R+1$ spread samples. Each side passes through $R+1$ samples and has a neighbour
+across every ridge of $R$ of them. Turning the plane about the ridge until it meets the next sample gives this
+neighbour, and so all sides are found from the first. Samples in a common plane are separated by incomes
+moved by about $10^(-8)$ of their range. The cuts themselves use the original incomes.
 
 A recursion over $D-1$ days with $S$ states and $N$ volumes solves $(D-1) S N$ cases
 of one day. Those of the same day are independent and can be solved in
@@ -2723,125 +2702,27 @@ with the square of the number of days. It explains which errors matter, but is n
 estimate, because $W_d$ is unknown. It covers neither the omitted history nor
 wrong probabilities.
 
-== Bounds on the expected income
-<sec:expectedbound>
+The objective of a day can be near zero, since it counts the change in the value of water. The solves therefore
+stop at an absolute gap, which is $delta_d$.
 
-Simulation measures a plan in the system with its full history. It draws the information of
-each morning, plans the day with $hat(W)_d$, and passes units, gates and river water on to the
-next day. The mean income estimates without bias what the plan earns there, which
-cannot exceed the optimum of that system. It is not an estimate of $G_1$ and may even exceed $J_1$, for
-example if the reference state has all units stopped and a start is charged every day.
-
-An upper bound must cover the same histories. Let $overline(W)_d (V, omega)$ be at least the optimal expected
-income after day $d$, for every history and every division of $V$ between reservoirs and rivers. Let the volumes
-in the morning be decisions with price $m$, and maximize also over the history $h$:
-
-$ a(m, omega) = max_(V, thin h, thin u in cal(U)(V, h, omega))
-  (r(u, omega) + overline(W)_d (V^+ (u), omega) - m^top V). $ <eq:pricedstart>
-
-Then $a(m, omega) + m^top V$ is at least the optimal income from day $d$ on, for every $V$, every history and every $m$, since each
-of them is included in the maximum. An upper bound on $a$ from a relaxation
-serves equally well. Averages of such cuts over
-$omega'$ are cuts for day $d-1$, so induction gives an upper bound on the first day if
-$overline(W)_D$ bounds the given terminal income. Because $V$ includes the river water, its price $m$
-also applies there, and the bound gives away no water. It does give away the starts that a favourable
-history avoids.
-
-This relaxes the condition that fixes the morning volumes and prices it by $m$. With $m$ from the
-dual of the linear relaxation, it is the strengthened Benders cut of Zou et al.~@zou2019. With the $m$ that gives the
-lowest value at a volume, it is their Lagrangian cut. Hjelmeland et
-al.~@hjelmeland2019 apply both to hydropower with start-up costs. Such cuts can at best reach the
-least concave function above each $J_(d+1) (dot, omega')$, and leave a gap where the income is
-nonconcave. Straum's bound holds the initial volumes fixed, so it does not yet provide them.
+A bound on the expected income would need an upper bound for each day from every volume, with a price on the volume in the
+morning, as in the strengthened Benders and Lagrangian cuts of Zou et al.~@zou2019. Hjelmeland et al.~@hjelmeland2019 apply both
+to hydropower. Straum's bound holds the initial volumes fixed, so it does not provide them.
 
 == Simpler treatments of the future
 
-*Sampled futures* draw sequences of information, solve each to the end of the
+*Sampled futures* draw sequences of days, solve each to the end of the
 horizon as if it were known, and average the results. This is the familiar two-stage model. From the second
-day on, every plan sees its own future. With exact solutions and in expectation over the
-draws, the average is an upper bound on $W_1$, because foresight cannot reduce income.
-Its slopes can be too high or too low. More draws remove the noise, but not the foresight. The draws also need a
-dependence between days. An ensemble of whole paths has one. Percentiles need @eq:scorechain or the order of archived ranks.
+day on, every plan sees its own future, so the average is in expectation an upper bound on $W_1$, and its slopes can be too high or too low.
 
-*A mean forecast* replaces every later day by its mean price and inflow. It serves here only as a baseline.
-It ignores the option to wait for a better price, and its slopes at a nearly full reservoir are typically too high, because the
-mean flood does not spill.
+*A mean forecast* replaces every later day by its mean price and inflow. It ignores the option to wait for a better price, and
+its slopes at a nearly full reservoir are typically too high, because the mean flood does not spill.
 
-We compared the methods on a lake of half a year above
-a pond with a spillway. Each morning reveals one of three price levels
-and whether a flood of two days has begun, with a probability of 12% a day.
-The plans run over 80 random paths of 20 days. Each method uses the same cuts for a state $omega$ on every
-day. "Common end" looks five days ahead to the same $W_D$, which comes from
-@eq:recursion over 14 more days and has nearly converged. Its mean forecast
-therefore knows about floods beyond the fifth day. The other mean forecast looks 14 days ahead
-by itself.
-
-#figure(
-  table(
-    columns: 3,
-    align: (left, right, right),
-    table.header([Terminal income], [Pond of 2.2 days], [Pond of 0.6 days]),
-    [Mean forecast, common end], [936,297], [904,431],
-    [Mean forecast, 14 days], [$-17,303 plus.minus 1,263$], [$-6 plus.minus 17$],
-    [Day by day, common end], [$+3,087 plus.minus 813$], [$+922 plus.minus 504$],
-    [Twelve sampled futures, common end], [$+2,485 plus.minus 596$], [$+310 plus.minus 279$],
-  ),
-  caption: [Income over 20 days, relative to the first row. Errors are one standard error of the paired
-    difference over paths. The size of a pond is the
-    time in which its station empties it at full flow.],
-) <tab:uncertain>
-
-With the slow pond, the recursion earns $20,390 plus.minus 1,915$, or 2.2%, more than the mean forecast over 14 days.
-Replacing only the end value of the mean forecast recovers 17,303 of this. The fast pond can be lowered on the day when the flood
-appears, and there the difference is about 0.1% and not clearly positive. @sec:firstday
-explains when such gains can be expected. Sampled futures and the recursion do not differ clearly.
-
-The standard errors cover the 80 paths only. They omit that the twelve futures were drawn once, and that each
-day was solved to a relative gap of 0.03% or for one second. In an earlier run of the same kind this left 11 to 12 a day, or
-some 230 over 20 days, which matters for the smaller differences. The prices and floods are invented, all methods
-use their true probabilities, and the water left on day 20 is valued by the common $W_D$, which favours the
-methods that use it.
-
-== The implemented method
-
-Straum computes $hat(W)_1$ from forecasts by @eq:scorechain and @eq:envelope. Today's information is known, so only
-the later days need a chain.
-
-*States.* Each uncertain quantity, such as the price or the inflow, has bands of its scores, and a state is one band of each.
-The scores of two successive days are taken as jointly normal,
-
-$ vec(x_k, x_(k+1)) tilde cal(N) (0, mat(C_k, D_k^top; D_k, C_(k+1))), $ <eq:jointscores>
-
-where $C_k$ is the correlation of the quantities on day $k$ and $D_k$ that of day $k+1$ with day $k$. All come from the same
-mornings of the archive, so they cannot contradict each other. Assumed values can, and are then refused. We
-draw at least $2^16$ evenly spread points (Halton's sequence) from @eq:jointscores and count them in a table
-$N_(s s')$ of pairs of states.
-
-*Fitting.* Scaling $N$ alternately by rows and columns until it converges gives a table with two properties. Its row sums are the
-probabilities of the states on day $k$, and every band of every quantity has on day $k+1$ the
-probability that the forecast gives it. Its rows divided by their sums are $bb(P)_k$. Errors of the points
-therefore change how days follow each other, but never the distribution of a day.
-
-*Courses.* A forecast is ordered by its mean over the day. For percentiles, a band has the mean of the
-quantile function of each hour over the band, linear between percentiles and continued beyond the
-outermost, but not below zero for a quantity without negative values. For an ensemble, it has the member nearest to the
-mean course of the band. It is moved towards the highest or lowest value of each hour in the band until its mean is that of the band, so it stays
-within the forecast. The mean course itself would smooth out the variation
-within the day.
-
-*Cuts.* With $R$ reservoirs, the envelope @eq:envelope is the upper side of a convex hull in $R+1$ dimensions. The
-simplex method finds the side above the mean of $R+1$ spread samples. Each side passes through $R+1$ samples and has a neighbour
-across every ridge of $R$ of them. Turning the plane about the ridge until it meets the next sample gives this
-neighbour, and so all sides are found from the first. Samples in a common plane are separated by incomes
-moved by about $10^(-8)$ of their range. The cuts themselves use the original incomes.
-
-*Accuracy.* The income of a day is $J = "objective" + hat(W)(V)$ at the initial volume, since the objective counts the change of the terminal
-income. The objective of a day can be near zero, so the solves stop at an absolute gap, the $delta_d$ of
-@eq:policyloss.
-
-The implementation is tested against exact recursions. For a reservoir of constant head and three price levels,
-all incomes of three days agree with a dynamic program. For two reservoirs joined by a river with a delay, one
-day with the computed cuts earns the same as a joint plan over three certain days.
+We compared them on a lake of half a year above a pond with a spillway, with three price levels and floods of two days that begin with a
+probability of 12% a day, over 80 random paths of 20 days. If the pond takes 2.2 days to empty, the recursion earns 2.2% more than a mean forecast that
+looks 14 days ahead. Most of this comes from what the water is worth after those days: given the same end value, the mean forecast
+is only 0.3% behind. If the pond empties in 0.6 days it can be lowered when the flood appears, and the
+difference is about 0.1% and not clear. Sampled futures and the recursion do not differ clearly. These prices and floods are invented.
 
 == When uncertainty changes the first day
 <sec:firstday>

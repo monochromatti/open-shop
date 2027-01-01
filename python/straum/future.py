@@ -344,8 +344,8 @@ def value_future[T: Time](
         volumes: Volumes to sample of each reservoir, m³. They should span what can be
             reached, and every combination needs a feasible schedule.
         transit: `{river.storage: pond.storage}` counts water on its way with the reservoir
-            that it will reach. It has the value of that water then, and
-            otherwise the water value of its river, 0 if unstated.
+            that it will reach, and at its value. The river cannot have another one. Rivers
+            that are left out keep their own, 0 if unstated.
         absolute_gap: As in `Case.solve`, for each schedule. Take it small beside the
             differences between samples. A schedule outside it is no error: see `largest_gap`.
         time_limit: For each schedule.

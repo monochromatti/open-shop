@@ -336,9 +336,9 @@ a tuple of storages and tuples of volumes. See
 
 ### Uncertain days ahead
 
-With forecasts of the days ahead, `value_future` does this for all of them. Today is planned in
-detail for its known prices. The forecasts say what tomorrow and later days may bring, and
-an archive says how one day follows from another:
+`value_future` does this for several days from forecasts and an archive of earlier ones. How it
+works, and how to choose bands and volumes, is in
+[the guide to watercourses](watercourse.md#uncertain-days-ahead).
 
 ```python
 # By quantity, for each day ahead: the forecast of that morning, and what came.
@@ -377,34 +377,19 @@ income = 0.029 * lake.storage + future.tonight.value
 schedule = today.expect({valley.future_income: income}).solve()
 ```
 
-- *Courses.* Each course has one value for each interval of the day: 24 in hourly cases, and
-  23 or 25 when the clock changes. Percentiles and ensembles can be used side by side.
-  Inflows that rise together are one key, `(upper.inflow, lower.inflow)`, and their courses
+- Each course has one value for each interval of the day: 24 in hourly cases, and 23 or 25 when
+  the clock changes. Percentiles and ensembles can be used side by side.
+- Inflows that rise together are one key, `(upper.inflow, lower.inflow)`, and their courses
   one list, `[*of_upper, *of_lower]`.
-- *Archive.* `persistence.reliability` compares the forecasts with what came, by day ahead.
-  Correct your forecasts if `error` is several times its `standard_error`, which needs the
-  mornings in order. We do not do so by ourselves, because a correction learned from a short
-  archive makes good forecasts worse. Without an archive, assume
+- `persistence.reliability` compares the forecasts with what came. Without an archive, assume
   `op.Persistence.constant({valley.price: 0.6, pond.inflow: 0.9})`.
-- *Bands.* A state is one band of each quantity. More bands follow the forecast more closely,
-  and every state adds schedules. The single band `(0, 100)` is a mean forecast, which is quick
-  to compare with. A narrow band at the top keeps a rare flood apart.
-- *Volumes.* Sample the reservoirs that fill or empty within the days ahead, over all that
-  they can reach. They need no observed level on later days, and no `water_value` today. What
-  the later days say about their value holds after the last day only. Other reservoirs keep the
-  volume and value that you state.
-- *Rivers.* With `transit={river.storage: pond.storage}`, water on its way counts with the
-  pond that it will reach. Without it, a river keeps its own `water_value`, which is 0 if you
-  state none.
-- *Work.* There is one schedule for each day, state and combination of volumes. Four days, nine
-  states and five volumes make 180, which take about 35 seconds on four processors for a lake
-  and a pond.
+- Sampled reservoirs need no observed level on later days, and no `water_value` today.
+- With `transit={river.storage: pond.storage}`, water on its way counts with the pond that it
+  will reach.
+- Four days, nine states and five volumes make 180 schedules, which take about 35 seconds on
+  four processors for a lake and a pond.
 
-`examples/uncertain_days.py` runs all of this on made-up data. The mathematics is in the section on
-uncertain prices and inflows of the [paper](../paper/paper.pdf).
-
-`examples/day_by_day.py` writes the same recursion out by hand, for made-up prices and floods
-whose probabilities are known, and compares it with a mean forecast.
+`examples/uncertain_days.py` runs all of this on made-up data.
 
 ## Known limits
 
