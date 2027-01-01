@@ -403,6 +403,9 @@ schedule = today.expect({valley.future_income: income}).solve()
 `examples/uncertain_days.py` runs all of this on made-up data. The mathematics is in the section on
 uncertain prices and inflows of the [paper](../paper/paper.pdf).
 
+`examples/day_by_day.py` writes the same recursion out by hand, for made-up prices and floods
+whose probabilities are known, and compares it with a mean forecast.
+
 ## Known limits
 
 - After Ctrl-C the `KeyboardInterrupt` comes at once, but the solver thread runs
