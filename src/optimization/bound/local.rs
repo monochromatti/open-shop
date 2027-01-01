@@ -7,7 +7,7 @@
 //!   product, curve     here
 //!   mean level         mean_level.rs
 //!   lost energy        cuts.rs
-//!   unit power         surface.rs, least_power.rs
+//!   unit power         surface.rs, machine_power.rs
 //!   passage            passages.rs
 //! ```
 //!
@@ -76,21 +76,27 @@ pub(super) trait Law: Send + Sync {
     }
 
     /// Planes that a point violates by more than `tolerance`: one for the whole case, and
-    /// one over the ranges of a node if it is closer.
+    /// one over the ranges of a node if it is closer. Planes over a part of the ranges are
+    /// no further away, so without one there we need not look over the whole.
     fn violated(
         &self,
         point: &[f64],
         node: Option<&Node>,
         tolerance: f64,
     ) -> (Option<Cut>, Option<LocalCut>) {
-        let everywhere = self.most_violated(point, None, tolerance);
+        let violated = |ranges: Option<&[Bounds]>| {
+            let most = self.most_violated(point, ranges, tolerance);
+            most.filter(|&(_, excess)| excess > tolerance)
+        };
+        let Some(node) = node else {
+            return (violated(None).map(|(row, _)| Cut(row)), None);
+        };
+        let Some((row, excess)) = violated(Some(&node.region.ranges)) else {
+            return (None, None);
+        };
+        let everywhere = violated(None);
         let reached = everywhere.as_ref().map_or(0., |&(_, excess)| excess);
-        let closer = node.and_then(|node| {
-            let ranges = Some(&node.region.ranges[..]);
-            let (row, excess) = self.most_violated(point, ranges, tolerance)?;
-            (excess > tolerance && excess > reached + LINEAR).then(|| node.confine(row))
-        });
-        let everywhere = everywhere.filter(|&(_, excess)| excess > tolerance);
+        let closer = (excess > reached + LINEAR).then(|| node.confine(row));
         (everywhere.map(|(row, _)| Cut(row)), closer)
     }
 
@@ -159,6 +165,16 @@ impl Argument {
 pub(super) enum Side {
     Below,
     Above,
+}
+
+impl Side {
+    /// The direction in which the quantity stays free.
+    pub fn sign(self) -> f64 {
+        match self {
+            Self::Below => -1.,
+            Self::Above => 1.,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

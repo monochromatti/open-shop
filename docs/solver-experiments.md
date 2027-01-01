@@ -257,7 +257,9 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
 | Least level at a junction | 0.99 % | 0.01 %, 0.1 s | head at the ends of a step, not only its mean |
 | River delay that depends on flow | 0.92 % | 0.025 %, 5 s | arriving part of a release, mean level |
 | Fixed river delay, small curved lake | 0.021 % | 0.01 %, 0.6 s | mean level of a lake |
-| Capacity reserves | 7.6 % | 7.6 % | open |
+| Capacity reserves | 7.6 % | 0.079 %, 5 s | power at the activated discharges |
+| Capacity reserves and a loss in the outlet | 43.5 % | 0.04 to 6 %, 5 s | the same with its own level behind the machines |
+| Capacity reserves, level of the lake nearly constant | | 0.01 %, 0.5 s | |
 
 - The level behind the machines is now a head of its own. The outlet links it to the
   receiving node by the law of a tunnel or passage.
@@ -271,6 +273,16 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
 - One law for every outlet, with planes around `N(Q, h)` from halved cells, was simpler but
   slower: the outlet loss ended at 1.3 % after 5 s instead of closing in 3.8 s. The limits on a
   cell err to first order in its width, and two dimensions need too many cells.
+- Reserves only had limits on `P ± r` from the capacity of a unit. They now have a discharge
+  of their own in each direction, with the power of a unit as its law. One side of that law
+  is enough: lower each `q⁺` until its unit gives just `P + r`, which also lowers the level
+  in the outlet for the others. What stays in the first case is no law of the bound. A
+  schedule holds its reserves at every moment, the bound at the mean head of a step, and
+  the lake falls by 0.8 m in an hour. With a nearly constant level the gap closes.
+- Computing planes took 80 % of the search with reserves, and solving the linear programs the
+  rest. Every law was tried over the whole case first and then over the ranges of the node,
+  where planes are no further away. With the node first, and the whole only if a plane there
+  is violated, a search visits five times as many nodes in the same time.
 - A first version held power from below with the least of `1/η` over the ranges. Its
   error shrinks in proportion to the width, and a case with negative prices that had closed
   in 1.9 s stayed at 0.14 %: the tree had to divide the ranges of many nodes near the
@@ -279,7 +291,7 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
 - Dividing the column of the law that errs by most income, instead of the one with the
   largest gain from a single halving, closed a case in 0.7 s that had stayed at 0.18 %.
   A law whose ranges are wide gains nothing from one halving and never had its turn.
-- Of 55 random cases of eight steps, those left open after six seconds fell from 12 to 3.
+- Of 55 random cases of eight steps, those left open after six seconds fell from 12 to 2.
   The days of `mixed-valley`, `small-forebay`, `adjustable-gates` and Tokke–Vinje take as
   long as before within the spread between runs.
 

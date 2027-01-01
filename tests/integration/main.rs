@@ -1,6 +1,7 @@
 //! Tests of the public API, one module per physical topic. They share one
 //! executable because linking the native solvers for each file is slow.
 
+mod bound_laws;
 mod boundary_levels;
 mod commitment_search;
 mod finer_steps;

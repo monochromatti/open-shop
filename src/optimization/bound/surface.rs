@@ -48,7 +48,7 @@ use crate::numerics::{
 };
 use crate::{Bounds, Efficiency, ElectricalEfficiency, Unit, UnitMode};
 use oximo::expr::VarId;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 /// Rows: powers of the discharge coordinate. Columns: powers of the head
 /// coordinate. Both coordinates run over [0, 1] on a cell.
@@ -224,6 +224,11 @@ impl PowerSurface {
         }
     }
 
+    /// The side of the power on which the planes lie.
+    pub fn side(&self) -> Side {
+        self.side
+    }
+
     /// Power at discharge `q` and head `z` between both sides, up to `limit`.
     pub fn power(&self, q: f64, z: f64, limit: f64) -> f64 {
         let head = (z - self.loss * q * q).max(1e-3);
@@ -231,7 +236,7 @@ impl PowerSurface {
     }
 
     /// The parts of the cells within `reach`.
-    fn within(&self, reach: &Reach) -> Vec<Cell> {
+    fn within(&self, reach: &Reach) -> Vec<Cow<'_, Cell>> {
         let cells = self.cells.iter().filter_map(|cell| {
             let flow = Bounds::new(
                 cell.flow.min.max(reach.flow.min),
@@ -245,18 +250,16 @@ impl PowerSurface {
             if flow.min > flow.max || head.min > head.max {
                 return None;
             }
-            let whole = (flow, head) == (cell.flow, cell.head);
-            let power = || power(&self.unit, flow, head, self.side);
-            Some(Cell {
-                flow,
-                head,
-                power: if whole { cell.power } else { power() },
-            })
+            if (flow, head) == (cell.flow, cell.head) {
+                return Some(Cow::Borrowed(cell));
+            }
+            let power = power(&self.unit, flow, head, self.side);
+            Some(Cow::Owned(Cell { flow, head, power }))
         });
         cells.collect()
     }
 
-    fn corners(&self, cells: &[Cell], limit: f64) -> Corners {
+    fn corners(&self, cells: &[Cow<'_, Cell>], limit: f64) -> Corners {
         let mut corners: Vec<(f64, Vec<(f64, f64)>)> = Vec::new();
         for cell in cells {
             for (q, i) in [(cell.flow.min, 0), (cell.flow.max, 4)] {
@@ -316,7 +319,12 @@ impl PowerSurface {
     }
 
     /// The plane with the given slopes, or `None` when the unit cannot run.
-    fn plane(&self, cells: &[Cell], limit: f64, [energy, slope]: [f64; 2]) -> Option<Plane> {
+    fn plane(
+        &self,
+        cells: &[Cow<'_, Cell>],
+        limit: f64,
+        [energy, slope]: [f64; 2],
+    ) -> Option<Plane> {
         // The largest `min(P, limit) − α q z − a q` on the cells.
         let mut on = f64::NEG_INFINITY;
         for cell in cells {
