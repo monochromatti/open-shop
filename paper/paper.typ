@@ -775,7 +775,9 @@ two consecutive knots the flow lies below its largest Bernstein coefficient
 every coefficient within $C_(r t)$. For ramps, which have two, this is
 exactly @eq:junctioncapacity; for higher degrees it is slightly stricter. The
 bounding model must not exclude an allowed schedule, so it limits only the
-first and last coefficients, the rates at the ends of the interval.
+first and last coefficients, the rates at the ends of the interval. We first
+cut an interval of higher degree into four equal parts, which brings both
+limits closer to the peak.
 
 == Storage between river events
 

@@ -298,6 +298,23 @@ pub(super) fn interior_knots(wave: &RiverWave, a: f64, b: f64) -> &[f64] {
     &grid[grid.partition_point(|&x| x <= a)..grid.partition_point(|&x| x < b)]
 }
 
+/// The polynomials that make up a flow between two times, each with its first and last time.
+/// Planner, dispatch and verification all limit the flow on these pieces. Its Bernstein
+/// coefficients start and end with the values at the ends, and it never exceeds the largest.
+fn pieces(
+    wave: &RiverWave,
+    start: f64,
+    end: f64,
+) -> impl Iterator<Item = ([f64; 2], Vec<LinearForm>)> + '_ {
+    let mut left = start;
+    (interior_knots(wave, start, end).iter().copied())
+        .chain([end])
+        .map(move |right| {
+            let ends = [std::mem::replace(&mut left, right), right];
+            (ends, wave.coefficients_on(ends[0], ends[1]))
+        })
+}
+
 fn correction(wave: &RiverWave, mean: &LinearForm, start: f64, time: f64) -> LinearForm {
     let mut volume = wave.integral(start, time);
     volume.add_scaled(mean, start - time);
@@ -520,24 +537,31 @@ impl RiverPaths {
         self.inlet[river].as_ref().unwrap_or(&self.release[river])
     }
 
-    /// Flow entering a river on each piece between its knots, with the operating interval of
-    /// the piece. The Bernstein coefficients start and end with the values at the ends, and
-    /// the flow never exceeds the largest.
+    /// The pieces of the flow entering a river, each with its operating interval. A curved
+    /// piece is cut into quarters: its coefficients then lie closer to the flow, and its
+    /// ends closer to the peak.
     pub(crate) fn entering_pieces(
         &self,
         river: usize,
         grid: &[f64],
     ) -> Vec<(usize, Vec<LinearForm>)> {
         let wave = self.entering(river);
-        let mut pieces = Vec::new();
+        let mut limited = Vec::new();
         for (t, w) in grid.windows(2).enumerate() {
-            let mut left = w[0];
-            for &right in interior_knots(wave, w[0], w[1]).iter().chain([&w[1]]) {
-                pieces.push((t, wave.coefficients_on(left, right)));
-                left = right;
+            for ([left, right], piece) in pieces(wave, w[0], w[1]) {
+                if piece.len() <= 2 {
+                    limited.push((t, piece));
+                    continue;
+                }
+                let time = |k: f64| left + (right - left) * k / 4.;
+                let cuts = [left, time(1.), time(2.), time(3.), right];
+                limited.extend(
+                    cuts.windows(2)
+                        .map(|c| (t, wave.coefficients_on(c[0], c[1]))),
+                );
             }
         }
-        pieces
+        limited
     }
 
     /// Greatest violation of the bounds between two times, at the knots and
@@ -558,17 +582,8 @@ impl RiverPaths {
             self.entering(river)
         };
         let mut residual = 0_f64;
-        let mut left = start;
-        for right in interior_knots(wave, start, end)
-            .iter()
-            .copied()
-            .chain([end])
-        {
-            let coeff: Vec<_> = wave
-                .coefficients_on(left, right)
-                .iter()
-                .map(|q| q.value(columns))
-                .collect();
+        for ([left, right], piece) in pieces(wave, start, end) {
+            let coeff: Vec<_> = piece.iter().map(|q| q.value(columns)).collect();
             if coeff.iter().any(|x| !x.is_finite()) {
                 return seen.note(subject, left, f64::INFINITY, f64::INFINITY);
             }
@@ -578,7 +593,6 @@ impl RiverPaths {
                     residual = residual.max(seen.outside(subject, time, q, bounds, scale));
                 }
             }
-            left = right;
         }
         residual
     }

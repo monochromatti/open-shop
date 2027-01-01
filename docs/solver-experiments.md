@@ -139,9 +139,12 @@ plan by 2.5%.
 **Rivers in series.** Below a reach with a spread of travel times the flow arrives as a
 ramp, and the next river can be fullest within a step. Verification checked that peak, but
 the planner and the dispatch limited only means, so 131 random cases with a feasible
-schedule returned none. With the limit on the polynomial of the flow all are solved, with
-a median gap of 0.004%. Seven-day synthetic cases and Tokke–Vinje, which has no such
-reach, showed no difference in income or time beyond the spread.
+schedule returned none. With the limit on the polynomial of the flow all are solved.
+After two such reaches the flow is a parabola. In a six-hour case with an exact optimum of
+1088.02, limiting its coefficients gave a schedule of 1080.00 and the ends of its pieces a
+bound of 1224.00. Cutting curved pieces into 2, 3, 4 and 8 parts leaves gaps of 2.7, 1.5,
+0.4 and 0.2%, and we use four. Four alternated 12 s runs showed no difference on Tokke–Vinje
+over one and seven days and two synthetic weeks, and 0.008% less income on `distributed`.
 
 **Infeasible after a start.** The seven-day synthetic case
 `small-forebay-distributed` loses its first generating unit for the second half
