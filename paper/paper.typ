@@ -766,6 +766,17 @@ of the rate polynomial on each interval, including both sides of any jump.
 A mean of five cubic metres per second can hide a peak of ten; conservation
 and cumulative delivery cannot detect that violation.
 
+Release that enters a dispersed reach at a constant rate leaves it as a ramp,
+so the river below a junction can be fullest in the middle of a step. Between
+two consecutive knots the flow lies below its largest Bernstein coefficient
+@bernstein, and the coefficients are affine in the discharges. Dispatch keeps
+every coefficient within $C_(r t)$. For ramps, which have two, this is
+exactly @eq:junctioncapacity; for higher degrees it is slightly stricter. The
+bounding model must not exclude an allowed schedule, so it limits only the
+first and last coefficients, the rates at the ends of the interval. We first
+cut an interval of higher degree into four equal parts, which brings both
+limits closer to the peak.
+
 == Storage between river events
 
 A reservoir that receives delayed water can pass a limit within a hydraulic
