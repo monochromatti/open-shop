@@ -80,6 +80,32 @@ impl<X> LinearForm<X> {
     }
 }
 
+/// Tangents or planes around a law from above: at both ends of a range, and between
+/// two neighbours wherever one more is lower there by over `tolerance`. `touch` draws
+/// the one at a place and `height` is its value at another.
+pub(crate) fn enclose<T>(
+    range: crate::Bounds,
+    tolerance: f64,
+    touch: impl Fn(f64) -> Option<T>,
+    height: impl Fn(&T, f64) -> f64,
+) -> Vec<T> {
+    let (Some(first), Some(last)) = (touch(range.min), touch(range.max)) else {
+        return vec![];
+    };
+    let (mut drawn, mut ahead) = (vec![], vec![(range.max, last)]);
+    let mut left = (range.min, first);
+    while let Some(right) = ahead.pop() {
+        let middle = 0.5 * (left.0 + right.0);
+        let lowest = height(&left.1, middle).min(height(&right.1, middle));
+        match touch(middle).filter(|t| lowest - height(t, middle) > tolerance) {
+            Some(between) => ahead.extend([right, (middle, between)]),
+            None => drawn.push(std::mem::replace(&mut left, right).1),
+        }
+    }
+    drawn.push(left.1);
+    drawn
+}
+
 /// Upper bound on the maximum of a scalar function over `[range.min, range.max]`
 /// by best-first interval halving.
 ///
@@ -223,5 +249,26 @@ mod tests {
             |x, fx| fx - x,
         );
         assert!(unsplit >= exact);
+    }
+
+    /// Tangents of a concave curve stay within the tolerance of it, and a hundred times
+    /// less takes about ten times as many, as their error grows with the square of
+    /// their distance.
+    #[test]
+    fn tangents_enclose_a_curve_to_a_tolerance() {
+        let curve = |x: f64| -x.powi(3);
+        let count = |tolerance: f64| {
+            let range = crate::Bounds::new(0., 2.);
+            let value = |&at: &f64, x: f64| curve(at) - 3. * at * at * (x - at);
+            let tangents = enclose(range, tolerance, Some, value);
+            for x in (0..=1000).map(|i| f64::from(i) / 500.) {
+                let least = tangents.iter().map(|t| value(t, x));
+                let error = least.fold(f64::INFINITY, f64::min) - curve(x);
+                assert!((-1e-12..=2. * tolerance).contains(&error), "{x}: {error}");
+            }
+            tangents.len()
+        };
+        let (few, many) = (count(1e-2), count(1e-4));
+        assert!((5 * few..=20 * few).contains(&many), "{few} {many}");
     }
 }

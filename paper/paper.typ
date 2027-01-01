@@ -1329,8 +1329,8 @@ since only that one limits the result.
   discard the node.
 + If its solution violates the friction or turbine laws, we add the tangent
   planes it violates, and if it breaks a law of @sec:energy for stored energy, a
-  product of flow and head, or friction, planes that are closer on the ranges of the
-  node. We solve again as long as this lowers the bound by more than the laws may
+  product of flow and head, friction, or the output of a unit, planes that are closer
+  on the ranges of the node. We solve again as long as this lowers the bound by more than the laws may
   overstate it. All these laws together may overstate income by a tenth of the
   requested gap, divided equally among them.
 + Otherwise we branch on a fractional decision. When none is left we
@@ -1365,9 +1365,14 @@ in the same way with equal plants on equal pipes.
 Before the tree starts we solve the program and add violated tangent planes
 repeatedly. Until the planes are in place, a solution only shows where to cut
 and which plan to try. The first program is therefore solved to a relative
-accuracy of 1%, and each later one ten times as accurately, down to a tenth
+accuracy of 1%, and each later one ten times as accurately, down to a hundredth
 of the requested gap. The bound holds at any accuracy, because it is computed
-from the row prices alone.
+from the row prices alone. A program is always ten times as accurate as the laws
+it uses, so together they may err by 10% in the first one. Before there is a
+solution we measure this by the energy of the greatest flow over the whole drop of
+the watercourse, and give each law an equal part. Friction, stored energy and the
+output of each unit get tangents at both ends of their range and then between two
+neighbours, wherever one more would lie closer to the law by more than that part.
 
 A verified schedule narrows the volumes that a better one can reach
 (@sec:narrowing). A search without a schedule therefore stops at the first
@@ -2913,9 +2918,22 @@ $ c = max_(q,n) (P(q,n) - alpha q (n+k q^2) - a q). $
 Then $P <= alpha x + a q + c u$ at every operating point, and for the idle
 unit. Between the knots of a turbine table each term is a polynomial in $q$
 and $n$. Its largest Bernstein coefficient bounds the maximum on that cell,
-so $c$ is a bound and not a sample. Given a trial point, we choose the
-slopes that cut it off most deeply. Units of one plant share their head,
-and their planes are combined in the same way.
+so $c$ is a bound and not a sample.
+
+To cut off a trial point $(q^*, x^*)$ we seek the plane that is lowest there. We
+compare planes by the corners $(q_i,x_(i j),P_(i j))$ of the cells that $c$ covers. For a given
+$alpha$ the lowest plane above all corners has the value
+
+$ G(alpha) = alpha x^* + hat(p)_alpha (q^*), $
+
+where $hat(p)_alpha$ is the upper concave envelope over $q$ of the points
+$(q_i, max_j (P_(i j) - alpha x_(i j)))$. The edge of this envelope at $q^*$ gives the slope $a$. As a
+least value over planes, $G$ is convex in $alpha$, and it is piecewise linear. Two lines that touch
+$G$ on either side of its minimum cross at or below the minimum. If $G$ meets them at the
+crossing, the minimum is found. Otherwise the crossing gives a closer line on one side. At
+$alpha=0$ and at the steepest slope between two corners of equal $q$, the search for
+$alpha >= 0$ has its first two lines, and it ends after finitely many pieces. At a node of the
+search the same plane is found for the cells within the node's range of $q$.
 
 === Listed gate positions
 
@@ -2963,8 +2981,9 @@ $[h_0, h_1] times [q_0, q_1]$ of receiving levels and flows
 
 $ Q - alpha H_s - beta H_r <= q_1 - alpha N(h_0, q_0) - beta h_1. $
 
-We halve the cell with the largest right side until it is within 0.01% of the
-flow range of a value that the law attains, and take that right side as $gamma$. It is
+We halve the cell with the largest right side until it is close to a value that the
+law attains, to a tenth of the flow by which the plane must cut off the solution, and take
+that right side as $gamma$. It is
 valid wherever the division stops, so the slopes need not be exact. A level that
 cannot change gets the slope zero: any slope would fit it, and a steep one would
 magnify rounding errors. Where
