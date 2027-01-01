@@ -166,6 +166,44 @@ new planes. For April it stopped without confirming the optimum, but agrees with
   program has a solution with these states, as HiGHS confirms, so the bound is valid but useless: our interior-point solver does not
   converge. Scaling flows by the largest unit flow (169 m³/s) instead of the largest river capacity (11,844) did not help.
 
+### No single law: wide lake volumes hold up the Tokke–Vinje weeks
+
+With all flows held, we compared the energy of the networks of Vinje and Kjela in the March program with the schedule, term by term.
+We expected the tunnels between the lakes to be at fault. Instead, products of flow and lake level were: water arriving
+at Førsvatn and Venemo is credited at levels 3–4 m too high, and the level below the Vinje turbines is 0.8 m too
+low. Correcting both by hand lowers that gap only from 1.01% to 0.78%, so they are not the main cause.
+
+Next we drew the whole bound with lake volumes kept within a band around the schedule, as a share of the
+range of each lake, and left all flows and on/off states free (50–75 seconds, one core). This is a test, not a bound, since better schedules may
+lie outside the band.
+
+| Lakes kept in the band | Band | 15 April 2020 | 15 March 2024 |
+| --- | ---: | ---: | ---: |
+| None | | 0.87% | 2.76% |
+| All | ±5% | 0.25% | 1.40% |
+| All | ±1% | 0.13% | 0.95% |
+| Vinjevatn | ±5% | | 2.22% |
+| Totak, Våmarvatn, Venemo | ±5% | | 2.19% |
+| Bordalsvatn, Førsvatn | ±5% | | 2.51% |
+| These six | ±5% | | 1.60% |
+| The other eleven, less Vatjern | ±5% | | 2.57% |
+| Venemo | ±5% | | 2.76% |
+
+The bound already narrows volumes with the multipliers of the income. We asked HiGHS for the least and greatest volume in
+the middle of the week (hour 84) at which the March program still earns more than the schedule. Each answer took 1–2 minutes.
+
+| Lake | Range now | Reachable | Schedule |
+| --- | --- | --- | ---: |
+| Vinjevatn | 0–1 | 0–1 | 0.63 |
+| Venemo | 0–1 | 0.01–0.39 | 0.06 |
+| Totak | 0–0.24 | 0.06–0.19 | 0.13 |
+| Førsvatn | 0–0.23 | 0–0.20 | 0.15 |
+| Våmarvatn | 0–0.24 | 0–0.23 | 0.06 |
+| Bordalsvatn | 0.006–0.026 | 0.006–0.026 | 0.02 |
+
+Better multipliers would therefore help only at Totak and Venemo, and Venemo does not matter for the gap. The rest of the ranges must be divided, as
+a tree does. These tests do not show how many divisions a week needs.
+
 ### Closing the gap of single days
 
 Every plan near the optimum used to be dispatched long before the time limit, after which
