@@ -134,29 +134,36 @@ impl State {
     }
 
     /// The column to divide: one of the law that errs by most income, so that every law
-    /// has its turn. Of its columns we take the one that, once halved, lets the planes of
-    /// all laws take the most income from the solution, or the widest if none does yet.
-    /// `None` if every law is close enough. Ranges halve, so the divisions of a plan come
-    /// to an end.
+    /// has its turn. Of its columns we take the one that, once halved around the solution,
+    /// lets the planes of all laws take the most income from it. If none takes more than the
+    /// `budget` that the laws may err by, one halving tells nothing, and we compare two,
+    /// then three. `None` if every law is close enough. Ranges halve, so the divisions of a
+    /// plan come to an end.
     fn division(&self, node: &Node, budget: f64) -> Option<usize> {
+        let point = &node.region.point;
         let laws: Vec<_> = self.exceeded(node, budget).collect();
         let errors = laws.iter().filter_map(|law| {
             let columns = divisible(node, law.columns());
-            (!columns.is_empty()).then(|| (law.error(&node.region.point), columns))
+            (!columns.is_empty()).then(|| (law.error(point), columns))
         });
         let (_, columns) = errors.max_by(|(a, _), (b, _)| a.total_cmp(b))?;
-        let mut half = node.region.clone();
-        let gains = columns.into_iter().map(|i| {
-            let range = half.ranges[i];
-            let [low, high] = halves(range);
-            half.ranges[i] = if half.point[i] < low.max { low } else { high };
-            let of = laws.iter().filter(|law| law.columns().contains(&i));
-            let taken: f64 = of.map(|law| law.taken(&half)).sum();
-            half.ranges[i] = range;
-            (i, [taken, half.width(i)])
-        });
-        let most = gains.max_by(|(_, a), (_, b)| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-        most.map(|(i, _)| i)
+        let widest = |&a: &usize, &b: &usize| node.region.width(a).total_cmp(&node.region.width(b));
+        let widest = columns.iter().copied().max_by(widest);
+        let mut parts: Vec<_> = columns.iter().map(|&i| (i, node.region.clone())).collect();
+        loop {
+            parts.retain(|(i, part)| part.width(*i) > PHYSICAL);
+            let gains = parts.iter_mut().map(|(i, part)| {
+                let [low, high] = halves(part.ranges[*i]);
+                part.ranges[*i] = if point[*i] < low.max { low } else { high };
+                let of = laws.iter().filter(|law| law.columns().contains(i));
+                (*i, of.map(|law| law.taken(part)).sum::<f64>())
+            });
+            match gains.max_by(|(_, a), (_, b)| a.total_cmp(b)) {
+                Some((_, gain)) if gain <= budget => (),
+                Some((i, _)) => return Some(i),
+                None => return widest,
+            }
+        }
     }
 
     /// Closer rows around the laws beyond which a node's solution lies, and the

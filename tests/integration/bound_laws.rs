@@ -5,7 +5,7 @@ use crate::support::*;
 use serde_json::{Value, json};
 use straum::*;
 
-/// Largest relative gap. A bound that misses a law here stayed at 3.6 to 540 times this.
+/// Largest relative gap. A bound that misses a law here stayed at 1.5 to 540 times this.
 const GAP: f64 = 1e-3;
 
 fn unit(name: &str, plant: &str, flow: [f64; 2], best: f64) -> Value {
@@ -75,9 +75,13 @@ fn pumped_storage() -> Value {
 }
 
 fn closes(case: Value) {
+    closes_to(case, GAP);
+}
+
+fn closes_to(case: Value, gap: f64) {
     let case: ScheduleCase = serde_json::from_value(case).unwrap();
     let problem = Problem::new(&case).unwrap();
-    let result = problem.solve(&with_gap(GAP)).unwrap().reached(GAP);
+    let result = problem.solve(&with_gap(gap)).unwrap().reached(gap);
     let bound = &result.bound;
     assert!(bound.upper_bound >= bound.gap.unwrap().objective - 1e-6);
 }
@@ -132,26 +136,87 @@ fn a_pump_of_fixed_speed_lifts_the_discharge_of_its_head() {
     closes(case);
 }
 
-/// A lake whose level hardly changes. Otherwise the schedule keeps a margin for the heads
-/// within a step where a limit depends on them.
-fn steady_lake() -> Value {
-    storage("High", 1.2e6, 2e6, [311.9, 1e-7], 0.008)
-}
-
 #[test]
 fn a_turbine_passes_more_at_a_greater_head() {
     let mut case = plant_behind_a_tunnel();
-    let system = &mut case["system"];
-    system["reservoirs"][0] = steady_lake();
+    let units = &mut case["system"]["units"];
     let curve = json!({ "x": [5., 15., 24., 34.], "y": [0.74, 0.87, 0.91, 0.86] });
     let flow =
         [[8., 14.], [10., 22.], [12., 30.]].map(|[min, max]| json!({ "min": min, "max": max }));
-    system["units"][0]["efficiency"] = json!({
+    units[0]["efficiency"] = json!({
         "kind": "table", "heads": [110., 130., 150.], "curves": [curve, curve, curve],
         "flow": flow
     });
-    system["units"][0]["head"] = json!({ "min": 110., "max": 150. });
+    units[0]["head"] = json!({ "min": 110., "max": 150. });
+    units[1]["flow"]["max"] = json!(8.);
     closes(case);
+}
+
+/// The level falls by metres in an hour, and the units keep their limits at both ends.
+#[test]
+fn a_rating_limits_the_power_throughout_a_step() {
+    let mut case = plant_behind_a_tunnel();
+    let system = &mut case["system"];
+    system["reservoirs"][0] = storage("High", 1e5, 2e5, [300., 1.5e-4], 0.005);
+    system["reservoirs"][0]["inflow"] = json!(25.);
+    system["units"][0]["power"]["max"] = json!(22.);
+    system["units"][1]["power"]["max"] = json!(11.);
+    closes(case);
+}
+
+#[test]
+fn a_least_level_holds_at_a_junction_between_two_lakes() {
+    let mut case = plant_behind_a_tunnel();
+    let side = storage("Side", 1.2e6, 2e6, [298., 1e-5], 0.008);
+    push(&mut case["system"]["reservoirs"], side);
+    let tunnel = json!({
+        "name": "Side tunnel", "source": "Side", "target": "Fork", "capacity": 60.,
+        "passage": [{ "kind": "loss", "factor": 0.02 }]
+    });
+    push(&mut case["system"]["tunnels"], tunnel);
+    case["limits"] = json!([{ "name": "Level", "quantity": { "level": "Fork" }, "min": 309. }]);
+    closes(case);
+}
+
+/// Water reaches the lower lake in waves within a step, and lifts its level by metres. A
+/// bound with the waves only estimated stayed at 1.5 times this gap.
+#[test]
+fn water_arrives_at_the_level_of_its_moment() {
+    let mut case = plant_behind_a_tunnel();
+    let system = &mut case["system"];
+    system["reservoirs"] = json!([
+        storage("High", 6e4, 1.2e5, [300., 2e-4], 0.006),
+        storage("Up", 1e6, 2e6, [420., 1e-5], 0.012)
+    ]);
+    system["reservoirs"][0]["level"]["curvature"] = json!(-4e-10);
+    system["reservoirs"][1]["level"]["curvature"] = json!(-1e-12);
+    push(
+        &mut system["boundaries"],
+        json!({ "name": "Tail", "head": 325. }),
+    );
+    let plant = json!({
+        "name": "Upper", "source": "Up", "target": "Tail", "discharge_river": "River"
+    });
+    push(&mut system["plants"], plant);
+    push(&mut system["units"], unit("Top", "Upper", [6., 25.], 22.));
+    let curves = [[0., 1.2], [15., 0.6], [40., 0.2]].map(|[flow, first]| {
+        json!({
+            "reference_flow": flow, "edges": [first, first + 0.3, first + 0.9],
+            "weights": [0.5, 0.5]
+        })
+    });
+    system["rivers"] = json!([{
+        "name": "River", "source": "Out", "target": "High", "capacity": 40.,
+        "transport": { "kind": "distributed", "curves": curves },
+        "history": { "times": [-3., 0.], "values": [8.] }
+    }]);
+    closes_to(case, 1.5e-4);
+}
+
+/// A lake whose level hardly changes. Otherwise the schedule keeps a margin for the heads
+/// within a step where a reserve depends on them.
+fn steady_lake() -> Value {
+    storage("High", 1.2e6, 2e6, [311.9, 1e-7], 0.008)
 }
 
 #[test]

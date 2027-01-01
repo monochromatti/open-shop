@@ -247,7 +247,7 @@ impl<'m> Network<'_, 'm> {
             for &junction in &step.leaving[junctions.clone()] {
                 constraint!(model, junction / account.s <= 0.);
             }
-            account.keep_junctions(&step)?;
+            account.keep_limits(&step, &units)?;
             for p in 0..topology.plants.len() {
                 account.activate(&step, p, &units)?;
             }
@@ -292,6 +292,15 @@ struct Account<'a, 'm> {
     datum: Vec<f64>,
     s: f64,
     laws: RefCell<Vec<Box<dyn Law>>>,
+}
+
+/// One end of a hydraulic step.
+struct End<'s, 'm> {
+    step: &'s Step<'m>,
+    /// The storage vertex there.
+    vertex: usize,
+    /// Heads of the nodes at that moment, as far as they have been needed.
+    heads: RefCell<Vec<Option<Expr<'m>>>>,
 }
 
 /// The account of one hydraulic step.
@@ -571,6 +580,18 @@ impl<'a, 'm> Account<'a, 'm> {
         self.argument(head.h + datum, range)
     }
 
+    /// Range of the head that unit `g` works over, from the ranges of the heads before and
+    /// behind it, each above the datum of its node.
+    fn gross(&self, g: usize, [from, behind]: [Bounds; 2]) -> Bounds {
+        let [source, target] = self.problem.data.topology.plant_of(g).ends;
+        let apart = self.datum[source] - self.datum[target];
+        let range = Bounds::new(from.min - behind.max + apart, from.max - behind.min + apart);
+        match self.problem.case().system.units[g].mode {
+            UnitMode::Generate => range,
+            UnitMode::Pump => Bounds::new(-range.max, -range.min),
+        }
+    }
+
     /// Hold the power of unit `g` on the sides of `surfaces`, and its discharge within the
     /// limits at its head, given the heads before and behind it. An error of 1 MWh is worth
     /// up to `price`.
@@ -589,13 +610,9 @@ impl<'a, 'm> Account<'a, 'm> {
         let sign = unit.mode.power_sign();
         let mut gross = up.form.scaled(sign);
         gross.add_scaled(&down.form, -sign);
-        let range = up.range.add_scaled(-1., down.range);
         let gross = Argument {
             form: gross,
-            range: match unit.mode {
-                UnitMode::Generate => range,
-                UnitMode::Pump => Bounds::new(-range.max, -range.min),
-            },
+            range: self.gross(g, [from.range, behind.range]),
         };
         let flow = self.argument(flow, problem.unit_discharge_bounds(g, j))?;
         let hold = |surface: Arc<dyn Surface>, quantity: &VariableForm, scale: f64, power: f64| {
@@ -1025,66 +1042,277 @@ impl<'a, 'm> Account<'a, 'm> {
         self.argument(step.head[n].h + self.datum[n], range)
     }
 
-    /// Hold the head of a junction within its limits at both ends of a step, as they apply at
-    /// every moment. Below a single reservoir all flows are held during a step, and so are
-    /// the losses on the way. The head of a junction then moves with the level:
-    ///
-    /// ```text
-    ///   h_junction(τ) = h_junction + level(V(τ)) − h_reservoir
-    /// ```
-    fn keep_junctions(&self, step: &Step<'m>) -> Result<(), Error> {
-        let (problem, t) = (self.problem, step.t);
-        let nodes = problem.data.topology.nodes;
-        for (n, limits) in nodes.junctions().zip(&problem.data.operating.junctions) {
-            let Some(r) = self.held_below(n) else {
-                continue;
+    /// Hold limits that apply at every moment at both ends of a step, where the level of a
+    /// lake is furthest from its mean: those on the head of a junction, and those on the
+    /// power and the discharge of a machine at its head.
+    fn keep_limits(&self, step: &Step<'m>, machines: &[Option<Machine>]) -> Result<(), Error> {
+        for vertex in [step.t, step.t + 1] {
+            let end = End {
+                step,
+                vertex,
+                heads: RefCell::new(vec![None; self.group.len()]),
             };
-            let limits = limits[step.j];
-            let lake = &problem.case().system.reservoirs[r];
-            let (head, mean) = (step.head[n], step.head[r]);
-            for end in [t, t + 1] {
-                let volumes = self.network.vertex_domain[r][end];
-                let [low, high] =
-                    [volumes.min, volumes.max].map(|v| lake.level.trial_level(v) - self.datum[r]);
-                let reach = head.range.add_scaled(1., Bounds::new(low, high));
-                let reach = reach.add_scaled(-1., mean.range);
-                let limits = Bounds::new(limits.min - self.datum[n], limits.max - self.datum[n]);
-                if limits.min <= reach.min && reach.max <= limits.max {
-                    continue;
-                }
-                let volume = self.network.storage[r][end] * (lake.storage.max - lake.storage.min)
-                    + lake.storage.min;
-                let moment = [(volume, volume, 1.)];
-                let level = self.level(r, &moment, volumes, (t, self.drawn(r, t)))?;
-                let unit = self.network.head_unit;
-                let here = (head.h + level.h - mean.h) / unit;
-                if limits.min > reach.min {
-                    constraint!(self.model, here >= limits.min / unit);
-                }
-                if limits.max < reach.max {
-                    constraint!(self.model, here <= limits.max / unit);
+            self.keep_junctions(&end)?;
+            for (g, machine) in machines.iter().enumerate() {
+                if let Some(machine) = machine {
+                    self.keep_machine(&end, g, machine)?;
                 }
             }
         }
         Ok(())
     }
 
-    /// The reservoir above junction `node`, if it is the only supply and holds the flows and
-    /// losses constant during a step. A fixed-speed pump follows the head, and the loss of
-    /// a passage that may run partly full follows the level.
-    fn held_below(&self, node: usize) -> Option<usize> {
-        let topology = &self.problem.data.topology;
-        let r = self.sole_supply(node)?;
-        let inside = |n: usize| self.group[n] == self.group[node];
-        let units = &self.problem.case().system.units;
-        let follows = units.iter().enumerate().any(|(g, unit)| {
-            unit.pump_characteristic.is_some() && topology.plant_of(g).ends.into_iter().any(inside)
+    fn keep_junctions(&self, end: &End<'_, 'm>) -> Result<(), Error> {
+        let nodes = self.problem.data.topology.nodes;
+        for (n, limits) in nodes
+            .junctions()
+            .zip(&self.problem.data.operating.junctions)
+        {
+            let Some(reach) = self.range_at(end, n) else {
+                continue;
+            };
+            let (limits, datum) = (limits[end.step.j], self.datum[n]);
+            let limits = Bounds::new(limits.min - datum, limits.max - datum);
+            if limits.min <= reach.min && reach.max <= limits.max {
+                continue;
+            }
+            let unit = self.network.head_unit;
+            let here = self.head_at(end, n)? / unit;
+            if limits.min > reach.min {
+                constraint!(self.model, here >= limits.min / unit);
+            }
+            if limits.max < reach.max {
+                constraint!(self.model, here <= limits.max / unit);
+            }
+        }
+        Ok(())
+    }
+
+    fn keep_machine(&self, end: &End<'_, 'm>, g: usize, machine: &Machine) -> Result<(), Error> {
+        let step = end.step;
+        let (problem, t, j) = (self.problem, step.t, step.j);
+        let topology = &problem.data.topology;
+        let units = &problem.case().system.units;
+        let p = topology.unit_plants[g];
+        let plant = &topology.plants[p];
+        let [source, target] = plant.ends;
+        let running = problem.unit_discharge_bounds(g, j);
+        // A pump of fixed speed follows the head, and then the outlet does.
+        let follows = |&g: &usize| units[g].pump_characteristic.is_some();
+        let reached = |n: usize| {
+            let domain =
+                self.domains[t][n].add_scaled(-1., Bounds::new(self.datum[n], self.datum[n]));
+            let reach = limits::intersect(self.range_at(end, n)?, domain);
+            (reach.min <= reach.max).then_some(reach)
+        };
+        let (Some(from), Some(to)) = (reached(source), reached(target)) else {
+            return Ok(());
+        };
+        if running.max <= 0. || running.min > running.max || plant.units.iter().any(follows) {
+            return Ok(());
+        }
+        // The loss in an outlet is constant if it depends on the discharge alone.
+        let datum = self.datum[target];
+        let behind = match &plant.outlet {
+            None => to,
+            Some(outlet) if outlet.resistance().is_some() => {
+                let (_, flow) = self.discharge(t, p, |_| self.network.zero);
+                let receiving = Bounds::new(to.min + datum, to.max + datum);
+                let levels = outlet.outlet_levels(flow, receiving);
+                Bounds::new(levels.min - datum, levels.max - datum)
+            }
+            Some(_) => return Ok(()),
+        };
+
+        // Power rises with the discharge and the head.
+        let (power, head) = (
+            problem.data.operating.units[g][j].power,
+            self.gross(g, [from, behind]),
+        );
+        let exceeds = machine.least.value(running.max, head.max) > power.max;
+        let falls_short = machine.least.value(running.min, head.min) < power.min;
+        if !exceeds && !falls_short && machine.discharge.is_empty() {
+            return Ok(());
+        }
+        let heads = [
+            Head {
+                h: self.head_at(end, source)?,
+                range: from,
+            },
+            Head {
+                h: step.behind[p].h + self.head_at(end, target)? - step.head[target].h,
+                range: behind,
+            },
+        ];
+        let (q, on) = (self.network.flow[g][t], self.network.unit_on[g][j]);
+        let price = greatest_price(problem);
+        let hold = |surfaces: &[&Arc<PowerSurface>], limits: &[Arc<DischargeLimit>], most: f64| {
+            self.run((t, j, g), (surfaces, limits), heads, (q, on * most), price)
+        };
+        hold(&[], &machine.discharge, 0.)?;
+        if exceeds {
+            hold(&[&machine.least], &[], power.max)?;
+        }
+        if falls_short {
+            hold(&[&machine.most], &[], power.min)?;
+        }
+        Ok(())
+    }
+
+    /// Range of the head of node `n` at one end of a step, above the datum, or none if the
+    /// flows at the node can change for other reasons than the levels.
+    ///
+    /// The units hold their discharge. If all levels around a pressure network rose by the
+    /// same height, its heads would rise by it and its flows would stay. Every head rises
+    /// with each level, so a junction moves no more than the level that moves most.
+    fn range_at(&self, end: &End<'_, 'm>, n: usize) -> Option<Bounds> {
+        let mean = |n: usize| end.step.head[n].range;
+        if self.is_junction(n) {
+            let nodes = self.problem.data.topology.nodes;
+            let around = nodes.surfaces().filter(|&r| self.group[r] == self.group[n]);
+            let moved = around.map(|r| {
+                let level = self.level_range(r, end);
+                Bounds::new(level.min - mean(r).max, level.max - mean(r).min)
+            });
+            let moved = moved.reduce(Bounds::hull)?;
+            return self
+                .steady(n, end.step.j)
+                .then(|| mean(n).add_scaled(1., moved));
+        }
+        Some(self.level_range(n, end))
+    }
+
+    /// Range of the level of a lake or a boundary at one end of a step, above the datum.
+    fn level_range(&self, n: usize, end: &End<'_, 'm>) -> Bounds {
+        let Some(lake) = self.problem.case().system.reservoirs.get(n) else {
+            return end.step.head[n].range;
+        };
+        let volumes = self.network.vertex_domain[n][end.vertex];
+        let level = |v: f64| lake.level.trial_level(v) - self.datum[n];
+        Bounds::new(level(volumes.min), level(volumes.max))
+    }
+
+    /// Head of node `n` at one end of a step, if that has a `range_at`. Below a single lake
+    /// the flows and losses are those of the whole step, and the head moves with the level:
+    ///
+    /// ```text
+    ///   h_junction(τ) = h_junction + level(V(τ)) − h_lake
+    /// ```
+    fn head_at(&self, end: &End<'_, 'm>, n: usize) -> Result<Expr<'m>, Error> {
+        if let Some(h) = end.heads.borrow()[n] {
+            return Ok(h);
+        }
+        let step = end.step;
+        let h = if self.is_junction(n) {
+            let Some(r) = self.sole_supply(n) else {
+                return self.network_at(end, n);
+            };
+            step.head[n].h + self.head_at(end, r)? - step.head[r].h
+        } else if let Some(lake) = self.problem.case().system.reservoirs.get(n) {
+            let Bounds { min, max } = lake.storage;
+            let volume = self.network.storage[n][end.vertex] * (max - min) + min;
+            let volumes = self.network.vertex_domain[n][end.vertex];
+            let moment = [(volume, volume, 1.)];
+            let through = (step.t, self.drawn(n, step.t));
+            self.level(n, &moment, volumes, through)?.h
+        } else {
+            step.head[n].h
+        };
+        end.heads.borrow_mut()[n] = Some(h);
+        Ok(h)
+    }
+
+    /// Heads of the pressure network of junction `n` at one end of a step, and that of `n`.
+    /// The units draw what they draw during the whole step, but the flows in the tunnels
+    /// belong to the levels at this moment:
+    ///
+    /// ```text
+    ///   tunnel     h_a − h_b = R Q|Q|
+    ///   junction   Σ Q in − Σ Q out = drawn by the units
+    /// ```
+    fn network_at(&self, end: &End<'_, 'm>, n: usize) -> Result<Expr<'m>, Error> {
+        let (topology, step) = (&self.problem.data.topology, end.step);
+        let (unit, t) = (self.network.head_unit, step.t);
+        let junctions = topology.nodes.junctions();
+        let inside: Vec<_> = junctions
+            .filter(|&v| self.group[v] == self.group[n])
+            .collect();
+        for &v in &inside {
+            let range = self.range_at(end, v).expect("a steady network");
+            let range = Bounds::new(range.min / unit, range.max / unit);
+            end.heads.borrow_mut()[v] = Some(column(self.model, range)? * unit);
+        }
+        let mut supplied = vec![self.network.zero; self.group.len()];
+        for (e, tunnel) in topology.tunnels.iter().enumerate() {
+            let Some(link) = tunnel.receiving_link() else {
+                continue;
+            };
+            let [a, b] = link.ends;
+            if !inside.contains(&a) && !inside.contains(&b) {
+                continue;
+            }
+            let operating = &self.problem.data.operating.tunnels[e][step.j];
+            let [from, to] = [a, b].map(|v| self.range_at(end, v).expect("a steady network"));
+            let position = &operating.positions[0];
+            let flow = position.discharge_bounds(from, to, operating.flow(position));
+            let scale = self.master.flow_scale;
+            let bounds = Bounds::new(flow.min / scale, flow.max / scale);
+            let q = column(self.model, bounds)? * scale;
+            supplied[a] = supplied[a] - q;
+            supplied[b] = supplied[b] + q;
+            self.hold(Relation {
+                y: self.form(self.head_at(end, a)? - self.head_at(end, b)?)?,
+                shape: Shape::Curve {
+                    curve: Curve::Friction(Bounds::new(
+                        position.resistance,
+                        position.resistance_max,
+                    )),
+                    x: self.argument(q, flow)?,
+                },
+                chosen: None,
+                scale: unit,
+                worth: self
+                    .form(self.network.tunnel[e][t])?
+                    .scaled(self.worth(t) * unit),
+            });
+        }
+        for &v in &inside {
+            let units = topology.unit_incidence[v].iter();
+            let sum = units.fold(supplied[v], |sum, &(g, sign)| {
+                sum + self.network.flow[g][t] * sign
+            });
+            constraint!(self.model, sum / self.master.flow_scale == 0.);
+        }
+        Ok(end.heads.borrow()[n].expect("a junction of the network"))
+    }
+
+    /// Whether the flows around junction `n` change during a step only with the levels of
+    /// the lakes, by laws that [`Self::network_at`] can state. A pump of fixed speed follows
+    /// the head, and the loss of a passage that may run partly full follows the level. A
+    /// gate with a choice of positions is not covered between several lakes.
+    fn steady(&self, n: usize, j: usize) -> bool {
+        let data = &self.problem.data;
+        let inside = |v: usize| self.group[v] == self.group[n];
+        let units = self.problem.case().system.units.iter().enumerate();
+        let follows = units
+            .filter(|(_, unit)| unit.pump_characteristic.is_some())
+            .any(|(g, _)| data.topology.plant_of(g).ends.into_iter().any(inside));
+        let alone = self.sole_supply(n).is_some();
+        let tunnels = data.topology.tunnels.iter().zip(&data.operating.tunnels);
+        let mut around = tunnels.filter(|(tunnel, _)| inside(tunnel.source()));
+        let held = around.all(|(tunnel, operating)| match tunnel.receiving_link() {
+            Some(link) if link.loss.passage().is_none() => {
+                let positions = &operating[j].positions;
+                alone
+                    || (positions.len() == 1
+                        && positions[0].conducts
+                        && positions[0].range.min > 0.)
+            }
+            Some(_) => false,
+            // A free fall takes water by the level of a lake, or of a junction.
+            None => !self.is_junction(tunnel.source()),
         });
-        let varies = topology.tunnels.iter().any(|tunnel| {
-            let link = tunnel.receiving_link();
-            link.is_some_and(|link| inside(link.ends[0]) && link.loss.passage().is_some())
-        });
-        (topology.nodes.reservoirs().contains(&r) && !follows && !varies).then_some(r)
+        held && !follows
     }
 
     /// Water that unit `g` delivers to a junction arrives with its head.
@@ -1265,26 +1493,17 @@ impl<'a, 'm> Account<'a, 'm> {
         Ok(stored)
     }
 
-    /// Water that enters reservoir `r` in step `t`, and the negative sum of what
-    /// leaves it without pressure.
-    fn arrivals(&self, r: usize, t: usize) -> [LinearForm; 2] {
+    /// Mean rate at which water arrives in reservoir `r` during a step at the level of the
+    /// lake, less the releases and free falls that leave it at that level.
+    fn arrivals(&self, r: usize, t: usize) -> LinearForm {
         let problem = self.problem;
         let (routing, topology) = (&problem.routing, &problem.data.topology);
-        let inflow = problem.data.operating.reservoirs[r].inflow[problem.mesh.interval[t]];
-        let [mut arrivals, mut withdrawals] = [LinearForm::default(), LinearForm::default()];
-        arrivals.constant = inflow + routing.reservoir_net[r][t].constant;
-        for (&k, &a) in &routing.reservoir_net[r][t].coefficients {
-            let form = if routing.discharges.is_withdrawal(k) {
-                &mut withdrawals
-            } else {
-                &mut arrivals
-            };
-            form.add_scaled(&LinearForm::variable(k, a), 1.);
-        }
+        let mut arrivals = routing.reservoir_net[r][t].clone();
+        arrivals.constant += problem.data.operating.reservoirs[r].inflow[problem.mesh.interval[t]];
         for &(e, sign) in &topology.tunnel_incidence[r] {
             if topology.tunnels[e].link().is_none() {
                 let fall = routing.discharges.tunnel(e, t);
-                withdrawals.add_scaled(&LinearForm::variable(fall, sign), 1.);
+                arrivals.add_scaled(&LinearForm::variable(fall, sign), 1.);
             }
         }
         for &(g, sign) in &topology.unit_incidence[r] {
@@ -1293,105 +1512,71 @@ impl<'a, 'm> Account<'a, 'm> {
                 arrivals.add_scaled(&LinearForm::variable(unit, sign), 1.);
             }
         }
-        [arrivals, withdrawals]
+        arrivals
     }
 
-    /// Range of the arrivals at every instant of a step in which they vary.
-    fn arrival_range(&self, r: usize, t: usize) -> Bounds {
-        let problem = self.problem;
-        let (operating, topology) = (&problem.data.operating, &problem.data.topology);
-        let j = problem.mesh.interval[t];
-        let inflow = operating.reservoirs[r].inflow[j];
-        let mut rate = Bounds::new(inflow, inflow);
-        for (i, river) in topology.rivers.iter().enumerate() {
-            if river.target == Some(r) {
-                rate = rate.add_scaled(1., Bounds::new(0., operating.river_capacity[i][j]));
-            }
-        }
-        for &(g, sign) in &topology.unit_incidence[r] {
-            if sign > 0. {
-                rate.max += operating.units[g][j].flow.max.max(0.);
-            }
-        }
-        rate
-    }
-
-    /// Mean of `arrival × head` over a step, above the datum. Withdrawals
-    /// count as negative arrivals. The volume path is straight between
-    /// arrival events, so each piece has a constant rate and its own head.
+    /// Mean of `arrival × head` over a step of length `T`, above the datum. Withdrawals
+    /// count as negative arrivals, and they are constant. Let `I` be the mean rate, `h` the
+    /// mean head and `V` the volume. As `V′` is the rate less a constant, and `h dV = dΨ`,
+    ///
+    /// ```text
+    ///   mean(arrival × head) = I h + mean((arrival − I) (head − h))
+    ///                        = I h + mean(V′ head) − mean(V′) h
+    ///                        = I h + ΔV / T (ΔΨ / ΔV − h)
+    /// ```
+    ///
+    /// Here `ΔΨ / ΔV` is the mean head on a straight path between the same volumes. It
+    /// differs from `h` by no more than the departure of the path from that line can lift
+    /// the level, and not at all if the rate is constant.
     fn arriving_energy(&self, step: &Step<'m>, r: usize) -> Result<Expr<'m>, Error> {
-        let (network, problem, s) = (self.network, self.problem, self.s);
-        let t = step.t;
+        let (network, problem, t) = (self.network, self.problem, step.t);
         let ranges = &self.master.column_bounds;
-        let [arrivals, withdrawals] = self.arrivals(r, t);
-        let released = withdrawals.bounds(ranges);
-        let routing = &problem.routing;
-        let path = &routing.storage_shape[r][t];
-        let seconds = 3600. * problem.mesh.dt[t];
-        let rule = &routing.head_rules[r][t];
-        let terms: Vec<_> = rule.terms(path).collect();
-        // Rate, its range at every instant, mean head and share of the step.
-        let mut pieces: Vec<(LinearForm, Bounds, Head<'m>, f64)> = Vec::new();
-        let mut total = network.zero;
-        if matches!(rule, crate::river::HeadRule::Chords) {
-            for term in &terms {
-                let &(left, right, weight) = term;
-                let mut rate = arrivals.clone();
-                let width = path[right].0 - path[left].0;
-                rate.add_scaled(&path[right].1, 1. / (seconds * width));
-                rate.add_scaled(&path[left].1, -1. / (seconds * width));
-                let bounds = rate.bounds(ranges);
-                let head = if terms.len() > 1 {
-                    let rate = linear_expression(&rate, network.columns, network.zero);
-                    self.lake_head(r, t, &[*term], rate)?
-                } else {
-                    step.head[r]
-                };
-                pieces.push((rate, bounds, head, weight));
-            }
+        let path = &problem.routing.storage_shape[r][t];
+        let level = &problem.case().system.reservoirs[r].level;
+        let domain = network.storage_domain[r][t];
+        let mean = self.arrivals(r, t);
+        let rate = linear_expression(&mean, network.columns, network.zero);
+        let bounds = mean.bounds(ranges);
+        let pad = LINEAR * greatest(bounds).max(1.);
+        let bounds = Bounds::new(bounds.min - pad, bounds.max + pad);
+        let around = step.head[r];
+        let total = if mean.coefficients.is_empty() {
+            around.h * mean.constant
         } else {
-            // The arrival varies within the step, and the unit head is a
-            // quadrature of the level rather than its exact mean. The two
-            // differ by at most the level change during the step.
-            let rate = self.arrival_range(r, t);
-            let pressurized = self.pressurized(r, t);
-            let domain = network.storage_domain[r][t];
-            let swing = (pressurized + greatest(rate) + greatest(released)) * seconds;
-            let error = steepest(&problem.case().system.reservoirs[r].level, domain)
-                * swing.min(domain.max - domain.min);
-            let Head { h, range } = step.head[r];
-            let unit = network.head_unit;
-            let away = column(self.model, Bounds::new(-error / unit, error / unit))?;
-            let head = Head {
-                h: h + away * unit,
-                range: Bounds::new(range.min - error, range.max + error),
-            };
-            total = total + pressurized * error;
-            pieces.push((arrivals, rate, head, 1.));
+            self.carried(t, (rate, bounds), around)?
+        };
+
+        let departures = path.iter().map(|(_, c)| greatest(c.bounds(ranges)));
+        let lift = steepest(level, domain) * departures.fold(0., f64::max);
+        if lift == 0. {
+            return Ok(total);
         }
-        for (form, bounds, head, weight) in
-            pieces.into_iter().flat_map(|(rate, bounds, head, weight)| {
-                [
-                    (rate, bounds, head, weight),
-                    (withdrawals.clone(), released, head, weight),
-                ]
-            })
-        {
-            if form.coefficients.is_empty() {
-                total = total + head.h * (form.constant * weight);
-                continue;
-            }
-            let most = greatest(bounds);
-            let pad = LINEAR * most.max(1.);
-            let bounds = Bounds::new(bounds.min - pad, bounds.max + pad);
-            let q = linear_expression(&form, network.columns, network.zero);
-            let high = greatest(head.range);
-            let span = (most + pad) * high / s;
-            let arriving = column(self.model, Bounds::new(-span, span))?;
-            self.product(t, arriving * s, (q, bounds), head, Side::Below)?;
-            total = total + arriving * (s * weight);
-        }
-        Ok(total)
+        let [start, end] = [0, path.len() - 1].map(|k| network.path_volume(problem, r, t, k));
+        let net = (end - start) / (3600. * problem.mesh.dt[t]);
+        let most = self.pressurized(r, t) + greatest(bounds);
+        let straight = self.level(r, &[(start, end, 1.)], domain, (t, net))?;
+        // Columns of their own, as a difference is known far better than its parts.
+        let own = |x: Expr<'m>, most: f64, unit: f64| -> Result<_, Error> {
+            let value = column(self.model, Bounds::new(-most / unit, most / unit))?;
+            constraint!(self.model, value == x / unit);
+            Ok((value * unit, Bounds::new(-most, most)))
+        };
+        let net = own(net, most, self.master.flow_scale)?;
+        let (h, range) = own(straight.h - around.h, lift, network.head_unit)?;
+        Ok(total + self.carried(t, net, Head { h, range })?)
+    }
+
+    /// No more than the energy that a flow carries at a head.
+    fn carried(
+        &self,
+        t: usize,
+        flow: (Expr<'m>, Bounds),
+        head: Head<'m>,
+    ) -> Result<Expr<'m>, Error> {
+        let span = greatest(flow.1) * greatest(head.range) / self.s;
+        let energy = column(self.model, Bounds::new(-span, span))? * self.s;
+        self.product(t, energy, flow, head, Side::Below)?;
+        Ok(energy)
     }
 
     /// The units that draw all water of tunnel `e`, in interval `j`.
