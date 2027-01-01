@@ -10,8 +10,8 @@
 //!            and planes around the laws over the ranges of the node, as
 //!            long as they lower its bound
 //!   divide   split a decision or, below a complete plan if a gap was asked
-//!            for, halve the range of the volume, flow or head whose laws then
-//!            take the most income from the solution
+//!            for, halve the range of a volume, flow or head of the law that
+//!            errs by most income
 //!   value    a complete plan is worth what nonlinear dispatch, reconstruction
 //!            and replay make of it, never what the relaxation estimates
 //! ```
@@ -22,9 +22,11 @@
 //! best but ends nothing.
 //!
 //! No approximation is refined beyond the requested gap. All laws together may
-//! overstate income by a share of it, and each law by an equal part. A plan
-//! leaves the tree once it breaks no law by more, at once if no gap was asked for
-//! or if another left with a bound as high. Local dispatch does not prove that the
+//! overstate income by a share of it, and each law by an equal part. An error
+//! can be worth more than that through a limit, so if the bound of a plan is still
+//! too high then, its errors are reduced as far as accuracy allows. It leaves the
+//! tree after that, or at once if no gap was asked for or if another left with a
+//! bound as high. Local dispatch does not prove that the
 //! plan has no better flows, so the bound of its node then stays in the reported
 //! upper bound.
 
@@ -54,7 +56,7 @@ use oximo::{
 };
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::BTreeSet,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -125,36 +127,43 @@ impl State {
         self.cost.iter().map(|&(v, c)| c * x(v)).sum::<f64>() + self.cost_offset
     }
 
-    /// The columns of the laws beyond which a node's solution lies by more than
-    /// their part of `budget`, each with these laws.
-    fn undivided(&self, node: &Node, budget: f64) -> BTreeMap<usize, Vec<&Law>> {
-        let mut columns = BTreeMap::<_, Vec<_>>::new();
-        for (law, _) in self.energy.exceeded(&node.region.point, budget) {
-            for i in law.columns() {
-                columns.entry(i).or_default().push(law);
-            }
-        }
-        columns.retain(|&i, _| node.region.width(i) > PHYSICAL);
-        columns
+    /// The laws beyond which a node's solution lies by more than their part of `budget`.
+    fn exceeded<'a>(&'a self, node: &'a Node, budget: f64) -> impl Iterator<Item = &'a dyn Law> {
+        let laws = self.energy.exceeded(&node.region.point, budget);
+        laws.map(|(law, _)| law)
     }
 
-    /// The column whose laws take the most income from a node's solution once its
-    /// range is halved. If none takes any, the one whose laws err by most income.
-    /// `None` if every law is close enough. Ranges halve, so the divisions of a plan
-    /// come to an end.
+    /// The column to divide: one of the law that errs by most income, so that every law
+    /// has its turn. Of its columns we take the one that, once halved around the solution,
+    /// lets the planes of all laws take the most income from it. If none takes more than the
+    /// `budget` that the laws may err by, one halving tells nothing, and we compare two,
+    /// then three. `None` if every law is close enough. Ranges halve, so the divisions of a
+    /// plan come to an end.
     fn division(&self, node: &Node, budget: f64) -> Option<usize> {
-        let mut half = node.region.clone();
-        let gains = self.undivided(node, budget).into_iter().map(|(i, laws)| {
-            let range = half.ranges[i];
-            let [low, high] = halves(range);
-            half.ranges[i] = if half.point[i] < low.max { low } else { high };
-            let taken: f64 = laws.iter().map(|law| law.taken(&half)).sum();
-            half.ranges[i] = range;
-            let error: f64 = laws.iter().map(|law| law.error(&half.point)).sum();
-            (i, [taken, error])
+        let point = &node.region.point;
+        let laws: Vec<_> = self.exceeded(node, budget).collect();
+        let errors = laws.iter().filter_map(|law| {
+            let columns = divisible(node, law.columns());
+            (!columns.is_empty()).then(|| (law.error(point), columns))
         });
-        let most = gains.max_by(|(_, a), (_, b)| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-        most.map(|(i, _)| i)
+        let (_, columns) = errors.max_by(|(a, _), (b, _)| a.total_cmp(b))?;
+        let widest = |&a: &usize, &b: &usize| node.region.width(a).total_cmp(&node.region.width(b));
+        let widest = columns.iter().copied().max_by(widest);
+        let mut parts: Vec<_> = columns.iter().map(|&i| (i, node.region.clone())).collect();
+        loop {
+            parts.retain(|(i, part)| part.width(*i) > PHYSICAL);
+            let gains = parts.iter_mut().map(|(i, part)| {
+                let [low, high] = halves(part.ranges[*i]);
+                part.ranges[*i] = if point[*i] < low.max { low } else { high };
+                let of = laws.iter().filter(|law| law.columns().contains(i));
+                (*i, of.map(|law| law.taken(part)).sum::<f64>())
+            });
+            match gains.max_by(|(_, a), (_, b)| a.total_cmp(b)) {
+                Some((_, gain)) if gain <= budget => (),
+                Some((i, _)) => return Some(i),
+                None => return widest,
+            }
+        }
     }
 
     /// Closer rows around the laws beyond which a node's solution lies, and the
@@ -165,8 +174,9 @@ impl State {
         node: &Node,
         budget: f64,
     ) -> Result<Option<Handled>, SolverError> {
-        let everywhere = self.energy.violated(&node.region.point, budget);
-        node.add(solver, everywhere, self.energy.closer(node, budget))
+        let point = &node.region.point;
+        let (everywhere, here) = self.energy.violated(point, Some(node), budget);
+        node.add(solver, everywhere, here)
     }
 
     /// Take the complete plan of a node out of its subtree and keep its
@@ -193,7 +203,8 @@ impl State {
         node: &Node,
         (budget, target): (f64, f64),
     ) -> Result<Option<Handled>, SolverError> {
-        let columns = self.undivided(node, budget).into_keys();
+        let columns = self.exceeded(node, budget).flat_map(|law| law.columns());
+        let columns = divisible(node, columns).into_iter();
         let income = Inequality {
             terms: self.cost.iter().map(|&(v, c)| (v, -c)).collect(),
             upper: self.cost_offset - target,
@@ -220,7 +231,15 @@ impl State {
         let unit = self.objective.unit;
         let income = best.on_case.map_or(bound * unit, CaseIncome::income);
         let budget = self.goal.gap.budget(income);
-        if (self.cutting).another(node.number(), bound, budget / unit)
+        let least = budget / unit;
+        let undecided = node.decide(self.columns.decisions());
+        // The result is no closer than the bound of a plan that left the tree.
+        let divides = undecided.is_none() && self.goal.tighten && bound > self.removed;
+        // An error can be worth more than its energy, through a limit. Once none exceeds
+        // its part and the bound still does not do, all of them count.
+        let settled = divides && self.exceeded(&node, budget).next().is_none();
+        let budget = if settled { 0. } else { budget };
+        if (self.cutting).another(node.number(), bound, least)
             && let Some(handled) = self.cut(solver, &node, budget)?
         {
             return Ok(handled);
@@ -228,9 +247,16 @@ impl State {
 
         // Plans seen on the way are valued whether or not their node still
         // overstates the stored energy.
-        let undecided = node.decide(self.columns.decisions());
         if undecided.is_none() {
-            self.dispatcher.submit(self.columns.exact(x));
+            let candidate = self.columns.exact(x);
+            // All errors together may not explain why the plan promises more than the best
+            // schedule. Then its last dispatch missed better flows, and these are close.
+            let promises =
+                |target: f64| (bound - target) * unit > self.energy.error(&node.region.point);
+            if target.is_some_and(promises) && self.dispatcher.idle() {
+                self.dispatcher.forget(&candidate.plan);
+            }
+            self.dispatcher.submit(candidate);
         } else if let Some(program) = &self.program
             && self.dispatcher.idle()
         {
@@ -240,7 +266,7 @@ impl State {
         if let Some(target) = target
             && node.is_root()
             && Instant::now() < self.narrow_until
-            && (self.narrowing).another(target, bound, budget / unit)
+            && (self.narrowing).another(target, bound, least)
         {
             self.cutting = Rounds::NONE;
             if let Some(handled) = self.narrow(&solver.context, &node, (budget, target))? {
@@ -250,15 +276,19 @@ impl State {
         if let Some(handled) = undecided {
             return Ok(handled);
         }
-        // The result is no closer than the bound of a plan that left the tree.
-        if self.goal.tighten
-            && bound > self.removed
-            && let Some(column) = self.division(&node, budget)
-        {
+        if divides && let Some(column) = self.division(&node, budget) {
             return node.halve(&mut solver.context, column);
         }
         self.leave(&solver.context, &node, bound)
     }
+}
+
+/// The columns whose range a node can still divide.
+fn divisible(node: &Node, columns: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+    let columns = columns.into_iter();
+    columns
+        .filter(|&i| node.region.width(i) > PHYSICAL)
+        .collect()
 }
 
 struct Physics(Rc<RefCell<State>>);

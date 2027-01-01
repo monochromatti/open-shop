@@ -1340,9 +1340,10 @@ since only that one limits the result.
 + If a gap was requested and a law still errs by more than its part, we halve the
   range of a volume, flow or head below the plan. For each such range we draw the
   planes again on the half that holds the solution. The income by which they cut
-  off the solution, summed over the laws, tells what the division gains at least there,
-  and we take the range with the largest sum. If no division cuts off the solution, we
-  take the range whose laws err by the most income. Otherwise, or if another plan left with
+  off the solution, summed over the laws, tells what the division gains at least there.
+  Among the ranges of the law that errs by most income we take the one with the largest
+  sum. If no sum exceeds what the laws may err by, we compare two halvings of each range, then three,
+  and at last take the widest range. Otherwise, or if another plan left with
   a bound as high, the plan leaves the tree and its bound stays in the reported gap.
 
 An error of a law is counted as income at the highest price. An error in head counts
@@ -1503,6 +1504,10 @@ Several plans are dispatched at once, one on each processor besides the one
 that searches the tree. The starting point of a dispatch is the relaxation's own trajectory, which already respects
 friction and the loss of head as reservoirs empty. Each verified income
 on the time steps of the case raises the value that a node must exceed.
+
+A dispatch is a local search, and its first value of a plan can miss better flows. If the
+relaxation at a node promises more than the best income, the gap and all errors of its laws
+together, we dispatch the same plan again from the flows of that node.
 
 Once division stops, a dispatched plan leaves its subtree. Let $z$ collect the binary decisions
 and $overline(z)$ their values in the plan. The inequality
@@ -3143,9 +3148,52 @@ McCormick planes miss the product by at most
 $ (overline(Q)-underline(Q)) (overline(h)-underline(h)) \/ 4, $
 and the chords and tangents of $Psi$, of the level $Z(V)$ and of the friction
 $R Q abs(Q)$ miss by an amount that falls with the square of the length. The
-error of these laws therefore vanishes as ranges are divided. Laws that are
-bounded over the whole case only, such as the head during delayed arrivals, keep
-their error, so that not every gap closes.
+error of these laws therefore vanishes as ranges are divided.
+
+A lake with a curved level $Z(V)$ has the mean head $macron(h)$ of its path, not the head at
+its mean volume. Let the path consist of straight pieces with ends $V_i, V_(i+1)$ and
+shares $w_i$ of the step. A line $a V + b$ above $Z$ over the range of a piece gives
+
+$ macron(h) <= sum_i w_i (a_i (V_i+V_(i+1))/2 + b_i) $
+
+and a line below it the same with $>=$. Halving the pieces brings the lines closer, until the
+error is that of the ranges of the volumes alone. When the delay of a river depends on its
+flow, the part $q w(q)$ of a release that arrives in given hours is a curve of one flow and
+has chords and tangents in the same way.
+
+Water that a unit delivers to a junction carries $q h$ with the head $h$ there, which takes
+another product. The limits on the head of a junction hold at every moment. Below a single
+lake all flows are constant during a step, and so are the losses on the way. The head at a
+moment $tau$ then differs from its mean by as much as the level of the lake does:
+
+$ h(tau) = macron(h) + Z(V(tau)) - macron(Z). $
+
+We apply the limits to this value at both ends of the step, between which the level moves
+in one direction. Between several lakes the flows in the tunnels change with the levels, while
+the units hold their discharge. For each end of the step we then add the heads $h_a, h_b$ of that
+moment and a flow $Q$ for each tunnel, with
+
+$ h_a - h_b = R Q abs(Q), quad sum Q_"in" - sum Q_"out" = "flow drawn by the units". $
+
+If every level rose by the same height, all heads would rise by it and the flows would
+stay. As each head rises with each level, a junction moves no more than the lake that moves most,
+which gives the ranges of these heads.
+
+Arrivals may also vary within a step, below a river that spreads its water. Let $I$ be their mean and
+$Delta V$ the change of volume in the step. The withdrawals are constant, so
+$dif V \/ dif t$ differs from the arrivals $i$ by a constant, and $h dif V = dif Psi$ gives
+
+$ 1/T integral h i dif t = macron(h) I + (Delta V)/T ((Delta Psi)/(Delta V) - macron(h)). $
+
+The quotient $Delta Psi \/ Delta V$ is the mean head on a straight path between the same volumes. It
+differs from $macron(h)$ by no more than the largest distance of the true path from the
+straight one times the greatest slope of $Z$, and the last term is one more product of a flow and a head.
+
+Three cases keep an error that does not vanish with the ranges, because the bound then limits the
+mean head only: between several lakes, a gate with a choice of positions; a passage that can run
+partly full; and a pump of fixed speed. The response of reserves is checked with the mean
+heads of the steps of the schedule. These may be finer than those of the bound, and the schedule
+then gives up some income that the bound does not see.
 
 === Power limits at the ends of a step
 
@@ -3222,7 +3270,57 @@ $G$ on either side of its minimum cross at or below the minimum. If $G$ meets th
 crossing, the minimum is found. Otherwise the crossing gives a closer line on one side. At
 $alpha=0$ and at the steepest slope between two corners of equal $q$, the search for
 $alpha >= 0$ has its first two lines, and it ends after finitely many pieces. At a node of the
-search the same plane is found for the cells within the node's range of $q$.
+search the same plane is found for the cells within the node's ranges of $q$ and $n$.
+
+=== Power and discharge of a running machine
+<sec:machine-bounds>
+
+The planes above limit what a unit can earn. Pumping, negative prices, limits on power and
+reserves also need the least power of a machine at its discharge $q$ and the head $z$
+between the levels on both sides of it. Here $n=z-k q^2$ for a turbine and $n=z+k q^2$ for a
+pump, which lifts the water by the loss as well. For slopes $a, b$ let $c$ be
+the least Bernstein coefficient of $P - a q - b z$ over all cells. Then
+
+$ P >= a q + b z + c u - (1-u) max_z b z $ <eq:running>
+
+holds for a running and for an idle machine. The limits of a unit on its power, and on its
+discharge at a head, hold at every moment. @eq:running therefore also applies to the heads at both
+ends of a step, with $P^max$ or $P^min$ in place of $P$. The product $q z$ has its closest planes
+parallel to the edges that meet at its least and at its greatest corner. We take $a$ and $b$
+from the same two pairs of edges of $P$. From above, the plane $alpha q z + a q + c$ of the
+last section becomes two planes of this form, as $alpha >= 0$ and
+
+$ q z <= z_0 q + q_0 z - q_0 z_0 quad "for" (q_0,z_0) in {(q_min,z_max),(q_max,z_min)}. $
+
+The power $rho g q n \/ eta$ of a pump is no polynomial. But $1\/eta$ is convex, so for
+$eta in [m, M]$ on a cell and any $eta_0$
+
+$ 2/eta_0 - eta/eta_0^2 <= 1/eta <= 1/m + 1/M - eta/(m M), $
+
+and both ends are polynomials on the cell. The upper one counts at negative prices, where
+a schedule would gain if the pump took more.
+
+The discharge itself can depend on the head. A pump of fixed speed lifts $q = Q(n)$, and a
+turbine table has a least and a greatest discharge for each head. With
+$c = max_n (Q(n)-a n)$, attained at a given head or an end of the range,
+
+$ Q(n) <= a n + c = a z - a k q^2 + c, $
+
+where a chord lies above $-a k q^2$ if it is convex and a tangent if it is concave.
+@eq:running then holds with the discharge in place of the power.
+
+*Outlet.* The level behind the machines is a head of its own, above the receiving level by
+the loss in the outlet. A loss $R Q^2$ and a passage have the laws of a tunnel between the two.
+
+*Reserves.* At the activated operating points of @eq:reservepoints each unit has another
+discharge $q^(plus.minus)$ and the plant another level behind the machines by
+@eq:reservehead, both with the laws above. One side of the power is enough. Suppose that
+every unit could give at least $P^+$ at discharges $q^+ >= q$. Lower the discharge of one
+unit until it gives just $P^+$. As it gives at most $P <= P^+$ at $q$, where the outlet
+carries no less than in the plan, this happens at or above $q$. The level in the outlet
+falls, and the other units can give at least as much as before. Repeated over all units, the
+discharges fall towards limits at which each gives $P^+$, if more head never lowers the
+power. In the same way $P^-$ needs only the least power at $q^- <= q$.
 
 === Listed gate positions
 

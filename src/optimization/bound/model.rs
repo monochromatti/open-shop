@@ -309,8 +309,11 @@ impl Cuts<'_> {
             if !more {
                 break;
             }
-            let allowed = (self.goal.gap).budget(self.found.to_exceed().unwrap_or(bound));
-            let rows = self.energy.violated(&solution.point, allowed);
+            let allowed = self
+                .goal
+                .gap
+                .budget(self.found.to_exceed().unwrap_or(bound));
+            let (rows, _) = self.energy.violated(&solution.point, None, allowed);
             let settled = rows.is_empty() || (last - bound).abs() <= allowed;
             if accuracy <= finest && settled {
                 break;

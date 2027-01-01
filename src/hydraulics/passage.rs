@@ -1383,6 +1383,14 @@ impl PreparedPassage {
     pub fn loses_head(&self) -> bool {
         self.elements.iter().any(|e| !matches!(e, Stage::Sill(_)))
     }
+    /// The factor `R` if the loss is `R Q|Q|` at every level.
+    pub fn resistance(&self) -> Option<f64> {
+        let mut elements = self.elements.iter();
+        elements.try_fold(0., |sum, e| match e {
+            Stage::Fixed(e) => Some(sum + e.resistance()?),
+            _ => None,
+        })
+    }
     /// Whether the loss depends on the receiving level.
     pub fn depends_on_elevation(&self) -> bool {
         self.elements.iter().any(|e| match e {

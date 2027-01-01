@@ -114,6 +114,246 @@ The tree search does not get past its first node on week-long cases: for April
 simplex. The interior-point solver needs 2–7 seconds but cannot warm-start a
 neighbouring node.
 
+### Bounding one time step as a whole
+
+Idea: let the linear program see only what crosses between time steps and pressure networks (volumes, stored energy,
+water, power, on/off states), and bound each network during one step as a whole. Heads, tunnels and turbines would then
+need no rows of their own. To estimate the gain without building it, the multipliers of today's linear program add up the
+rows of a network and step to one inequality `g·x ≤ β`. SCIP then maximized `g·x` under the full equations (`hydraulics.rs`),
+and the bound falls by the sum of `β − max g·x`. Where noted, these inequalities were added to the program and the prices
+found again until little changed. All gaps are before the tree, with the bound alone and a known schedule.
+
+| Case | Gap today | With whole steps | The same, with volumes within 5% of the range around the schedule (no valid bound) |
+| --- | ---: | ---: | ---: |
+| `small-forebay`, 1 day | 0.61% | 0.54%, repeated | 0.09% |
+| `small-forebay`, 7 days | 2.53% | 1.4–1.6%, repeated | 0.75%, one step in 7 |
+| `adjustable-gates`, 1 day | 1.68% | 1.64%, repeated | 1.36%, one step in 2 |
+| `adjustable-gates`, 7 days | 2.34% | about 2.0%, 8 steps only | 1.98%, 12 steps only |
+
+For 15 March 2024, 7 days, SCIP proved nothing within 60 seconds for the network step that joins 11 units through shared
+lakes, and one point that it found broke the inequality, so the export was not exact there. This case says nothing.
+
+- Whole steps alone do not close the gap, and SCIP needs 0.5 to 20 seconds for each.
+- On/off states are not the reason. With all states held as in the best schedule, the gaps of five synthetic cases fell by
+  0.00 to 0.07 points. With all unit flows held as well, 85 to 100% of each gap remained: the program credits up to 2.3% more
+  energy for the same water.
+- The line above stored energy is not the reason either. What it adds is worth at most 7% of a gap.
+- On `small-forebay` the reason is the range of volumes in every step. On `adjustable-gates` it is not, and the
+  reason is unknown.
+- Every step adds its own small error. Halving one range in the tree removes the share of a single step, so exact
+  laws in the limit do not by themselves close a week in reasonable time. Something has to narrow all steps at once.
+
+### What holds up the bound of two Tokke–Vinje weeks
+
+The synthetic cases above do not speak for Tokke–Vinje. We took the best schedule of 120 seconds, the linear program of its
+bound after 220 seconds, and held more and more of the program at the schedule: first the on/off states, then the flows
+of units within 0.3 m³/s, then those of tunnels and releases to rivers as well. HiGHS solved these programs without adding
+new planes. For April it stopped without confirming the optimum, but agrees with our bound within 0.01 points.
+
+| Held at the schedule | 15 April 2020, 7 days | 15 March 2024, 7 days |
+| --- | ---: | ---: |
+| Nothing | 0.87% | 2.72% |
+| On/off states | 0.41% | 2.36% |
+| Unit flows too | 0.27% | 1.26% |
+| All flows | 0.23% | 1.01% |
+
+- In April half of the gap depends on the on/off states. In March it is a seventh, and the timing of water with the same
+  states is the largest part. The test does not tell whether better schedules exist there or the program overstates them.
+- With all flows held, the March program credits energy for 12,800 more than the schedule earns. Vinje has 9,500 and Kjela 2,900 of the
+  15,400 by which plants exceed it; Songa and Lio fall short. Vinje and Kjela draw from networks of several lakes joined
+  by tunnels. In April the surplus is small, and most of it is at Hogga.
+- `objective_bound` with the scope `ScheduleUnitCommitment` returns bounds from 10¹¹ on these two weeks. The linear
+  program has a solution with these states, as HiGHS confirms, so the bound is valid but useless: our interior-point solver does not
+  converge. Scaling flows by the largest unit flow (169 m³/s) instead of the largest river capacity (11,844) did not help.
+
+### No single law: wide lake volumes hold up the Tokke–Vinje weeks
+
+With all flows held, we compared the energy of the networks of Vinje and Kjela in the March program with the schedule, term by term.
+We expected the tunnels between the lakes to be at fault. Instead, products of flow and lake level were: water arriving
+at Førsvatn and Venemo is credited at levels 3–4 m too high, and the level below the Vinje turbines is 0.8 m too
+low. Correcting both by hand lowers that gap only from 1.01% to 0.78%, so they are not the main cause.
+
+Next we drew the whole bound with lake volumes kept within a band around the schedule, as a share of the
+range of each lake, and left all flows and on/off states free (50–75 seconds, one core). This is a test, not a bound, since better schedules may
+lie outside the band.
+
+| Lakes kept in the band | Band | 15 April 2020 | 15 March 2024 |
+| --- | ---: | ---: | ---: |
+| None | | 0.87% | 2.76% |
+| All | ±5% | 0.25% | 1.40% |
+| All | ±1% | 0.13% | 0.95% |
+| Vinjevatn | ±5% | | 2.22% |
+| Totak, Våmarvatn, Venemo | ±5% | | 2.19% |
+| Bordalsvatn, Førsvatn | ±5% | | 2.51% |
+| These six | ±5% | | 1.60% |
+| The other eleven, less Vatjern | ±5% | | 2.57% |
+| Venemo | ±5% | | 2.76% |
+
+The bound already narrows volumes with the multipliers of the income. We asked HiGHS for the least and greatest volume in
+the middle of the week (hour 84) at which the March program still earns more than the schedule. Each answer took 1–2 minutes.
+
+| Lake | Range now | Reachable | Schedule |
+| --- | --- | --- | ---: |
+| Vinjevatn | 0–1 | 0–1 | 0.63 |
+| Venemo | 0–1 | 0.01–0.39 | 0.06 |
+| Totak | 0–0.24 | 0.06–0.19 | 0.13 |
+| Førsvatn | 0–0.23 | 0–0.20 | 0.15 |
+| Våmarvatn | 0–0.24 | 0–0.23 | 0.06 |
+| Bordalsvatn | 0.006–0.026 | 0.006–0.026 | 0.02 |
+
+Better multipliers would therefore help only at Totak and Venemo, and Venemo does not matter for the gap. The rest of the ranges must be divided, as
+a tree does. These tests do not show how many divisions a week needs.
+
+### Splitting a week into blocks of steps with priced volumes
+
+If each cut between two blocks of steps puts a price on the volume of every lake, the blocks can be bounded apart, and the sum of their bounds
+holds for the whole horizon at any prices (weak duality). We tested blocks that start at hour 72 of the two Tokke–Vinje
+weeks. Rivers have no delay there. The prices are those of the linear program of the week, which agree
+on both sides of the cut. Starting volumes were free within the ranges of that program. Initial on/off states were held at the
+schedule, so these numbers are slightly too small for a valid bound.
+
+The excess is the bound less what the schedule of the week earns in the same hours, with the water priced. Per hour, it can be
+compared with the whole March week, whose excess is 272 per hour (2.72%).
+
+| Steps in the block, March | Starting volumes | Seconds | Excess per hour |
+| --- | --- | ---: | ---: |
+| 6 | Free | 300 | 281 |
+| 12 | Free | 300 | 222 |
+| 24 | Free | 300 | 250 |
+| 48 | Free | 50 | 277 |
+| 96 of 15 minutes | Free | 70 | 273 |
+| 12 | Free | 50 | 232 |
+| 12 | Free but Vinjevatn | 50 | 227 |
+| 12 | Free but Totak, Våmarvatn and Venemo | 50 | 166 |
+| 12 | Free but these four, Førsvatn and Bordalsvatn | 50 | 127 |
+| 12 | Fixed | 100 | 59 |
+| 24 | Fixed | 100 | 123 |
+
+- Blocks alone gain at most a fifth on the whole week, and six times the time lowers the excess by only 5–7%. The same 24
+  steps of April had a gap of 0.40% with fixed and 1.85% with free starting volumes after 50 seconds, as shares of the income of the block.
+- We expected free starting volumes to cost much, and they do: four times the excess for 12 steps. We also expected longer
+  blocks to do better, which they did not in this time.
+- Better schedules for the same prices explain little: the best found earn 22 per hour more than the schedule in
+  blocks of 12 and 24 steps, and 91 in blocks of 6. That part cannot close at these prices.
+- Totak, Våmarvatn and Venemo matter most among the starting volumes. Vinjevatn, our first choice to divide, hardly matters.
+- Quarter-hour steps behave like hourly steps over the same hours.
+
+With an end value that is linear in volume, the library values flows, not volumes. A free starting volume
+must therefore be priced at the difference between the prices at the start and the end of the block.
+
+### Laws that stayed open however far the tree divided
+
+Most gaps of the long cases come from ranges that the tree has no time to divide. Small
+cases show the other kind: every law that the bound knows is met and the gap stays. Cases
+of four hours with one plant, and one feature each, were run for five seconds with a target
+of 0.01 %. Predicted from the equations alone, and confirmed:
+
+| Case | Before | After | Missing law |
+| --- | --- | --- | --- |
+| Loss in the outlet of the plant | 53.8 % | 0.01 %, 2.9 s | level behind the machines |
+| Pump | 0.36 % | 0.01 %, 0.1 s | power from below |
+| Pump with a loss in its outlet | 0.69 % | 0.01 %, 0.1 s | both |
+| Pump into a junction | 0.71 % | 0.01 %, 0.2 s | head of water delivered to a junction |
+| Least level at a junction | 0.99 % | 0.01 %, 0.1 s | head at the ends of a step, not only its mean |
+| River delay that depends on flow | 0.92 % | 0.01 %, 6 s | arriving part of a release, mean level, energy of waves within a step |
+| Fixed river delay, small curved lake | 0.021 % | 0.01 %, 0.6 s | mean level of a lake |
+| Capacity reserves | 7.6 % | 0.079 %, 5 s | power at the activated discharges |
+| Capacity reserves and a loss in the outlet | 43.5 % | 0.04 to 6 %, 5 s | the same with its own level behind the machines |
+| Capacity reserves, level of the lake nearly constant | | 0.01 %, 0.5 s | |
+| Pump at negative prices | 1.9 % | 0.01 %, 0.1 s | power from above |
+| Pump of fixed speed | 2.2 % | 0.01 %, 0.2 s | discharge that belongs to the head |
+| Turbine with a greatest discharge for each head | 8.8 % | 0.01 %, 0.1 s | the same, at the ends of a step |
+| Greatest power of the units on a steep small lake | 0.21 % | 0.01 %, 0.5 s | limits at the ends of a step |
+| The same, level of the lake nearly constant | 4.7 % | 0.01 %, 0.1 s | |
+| Least level at a junction of tunnels from two lakes | 1.3 % | 0.01 %, 0.5 s | flows in the tunnels at the ends of a step |
+
+- The level behind the machines is now a head of its own. The outlet links it to the
+  receiving node by the law of a tunnel or passage.
+- The mean level of a curved lake was compared with the level at its mean volume. The two
+  differ while the volume moves, so the tree went on dividing for an error that was none.
+  The law now follows the path of the volume, and its planes meet the mean over the path.
+- Dispatch values each plan once. With a free crest drowned by the lake, it sometimes stopped
+  at 378 where 383 was possible, and the gap stayed at 1.5 % in some runs only. The search now
+  dispatches a plan again, from the flows of the tree, when the errors of all laws together
+  cannot explain the gap. Thirty runs of five outlets then all reached 0.3 %.
+- One law for every outlet, with planes around `N(Q, h)` from halved cells, was simpler but
+  slower: the outlet loss ended at 1.3 % after 5 s instead of closing in 3.8 s. The limits on a
+  cell err to first order in its width, and two dimensions need too many cells.
+- Reserves only had limits on `P ± r` from the capacity of a unit. They now have a discharge
+  of their own in each direction, with the power of a unit as its law. One side of that law
+  is enough: lower each `q⁺` until its unit gives just `P + r`, which also lowers the level
+  in the outlet for the others. What stays in the first case is no law of the bound: the
+  errors of all laws add up to 0.7 and the gap is 2.5. Verification solves the response with
+  the mean heads of its own steps, which are finer, and the lake falls by 0.8 m in an hour.
+  With operating steps of 1, 1/2 and 1/4 h the schedule earns 3178.7, 3179.8 and 3180.4, and
+  the bound stays between 3181.2 and 3181.6. With a nearly constant level the gap closes. A row
+  for the heads at the ends of a step would be wrong, as no schedule has to meet it.
+- The power of a pump was held from below only, on the thought that no one gains by taking
+  more. At negative prices one does. An existing test showed it, which had accepted a gap of
+  6 % for a pump on a small forebay. It now asks for 0.1 %.
+- The limits on power, and on discharge at a head, hold at every moment of a schedule. The bound
+  now has them at both ends of a step as well, in the same planes as the mean. Below two lakes the flows in the
+  tunnels change during a step, so the head of a junction at its end does not follow from its
+  mean. There the bound has separate tunnel flows for the moment, with the law of friction
+  and the balance of each junction. The heads move no further than the lake that moves most,
+  as they all rise with every level. The 55 random cases and the days took as long as before.
+  Not covered are gates with a choice of positions between several lakes, passages that can
+  run partly full, and pumps of fixed speed. There only the mean is limited.
+- Water that arrives in waves meets another level at each moment. The bound added the largest
+  possible error, which no division of a range made smaller, and we first thought that only
+  shorter steps could help. But the energy of the waves follows from the volumes alone:
+  `mean((arrival − I)(head − h)) = ΔV/T · (ΔΨ/ΔV − h)`. This is one product of two small
+  quantities. Exact samples of the polynomials gave the same bound with more code.
+- The product then stayed at 0.019 % for minutes. The tree had halved the head of a unit thousands of
+  times, down to a millionth of a metre, because this cut off a trace of income each time, while the first halving
+  of the discharge cut off nothing and the third much. Now a gain smaller than what
+  the laws may err by does not count, and two halvings are compared, then three. Two more cases with reserves closed
+  sooner, one in 4.7 s that had stayed at 0.018 % for 10 s. Taking the best gain per halving over any
+  number of them closed the same cases, but `adjustable-gates` cases grew worse (1.37 % instead of 1.01 %
+  in 25 s). Counting only the gain beyond that of the undivided node changed nothing.
+- PIQP at `b0e167d` is as fast as before on these cases, within the spread between runs.
+- Four more cases closed without a change: two lakes on one junction, a limit on the level of
+  a lake, a least discharge of a turbine at its head, and a spillway. For the spillway the
+  income of the schedule, on finer steps, lies 2.6 % above the bound, which is for the hourly
+  steps of the case. With steps of 1/8 h both are equal.
+- Computing planes took 80 % of the search with reserves, and solving the linear programs the
+  rest. Every law was tried over the whole case first and then over the ranges of the node,
+  where planes are no further away. With the node first, and the whole only if a plane there
+  is violated, a search visits five times as many nodes in the same time.
+- A first version held power from below with the least of `1/η` over the ranges. Its
+  error shrinks in proportion to the width, and a case with negative prices that had closed
+  in 1.9 s stayed at 0.14 %: the tree had to divide the ranges of many nodes near the
+  optimum. Planes around the power polynomial leave an error that shrinks as the square of
+  the width, and the case closes in 1.9 s again.
+- Dividing the column of the law that errs by most income, instead of the one with the
+  largest gain from a single halving, closed a case in 0.7 s that had stayed at 0.18 %.
+  A law whose ranges are wide gains nothing from one halving and never had its turn.
+- Of 55 random cases of eight steps, those left open after six seconds fell from 12 to 2.
+  The days of `mixed-valley`, `small-forebay`, `adjustable-gates` and Tokke–Vinje take as
+  long as before within the spread between runs.
+- Larger real cases, each started from the same plan, two processors per run:
+
+  | Tokke–Vinje from | Length | Time | Gap before | Gap after |
+  | --- | --- | --- | --- | --- |
+  | 2024, hour 72 | 24 h | 120 s | 1.35 % | 1.16 % |
+  | 2024, hour 72 | 48 h | 120 s | 3.84 % | 3.89 % |
+  | 15 March 2024 | 7 days | 120 s | 2.74 % | 2.72 % |
+  | 15 April 2020 | 7 days | 120 s | 0.89 % | 0.89 % |
+
+  The laws are exact in narrow ranges, and in long cases the tree has no time to make them
+  narrow. Short runs mislead here: twelve hours ended at 0.26 % before and 0.43 % after in
+  30 s, and at 0.29 % and 0.28 % in 120 s. In 30 s the tree visits fewer than 250 nodes, and
+  the result depends on how the time limit is shared between the phases.
+- A test of narrow ranges found that the planes of a passage moved away from its discharge
+  as the ranges of its levels shrank. The slopes come from a sample over the range of the
+  flow, and a node that divides a level leaves that range wide, so that hardly any sampled
+  flow was possible at the levels. The node now takes the flows that its levels allow. The
+  error goes to zero, but no case here changed by more than the spread between runs.
+- Every law may err by an equal part of the allowed gap. Laws with small errors could leave
+  their rest to the others, with the greatest `τ` for which `Σ min(error, τ)` is within the
+  gap. The Tokke–Vinje day closed in 17 s instead of 20 s, but `adjustable-gates` stayed at
+  1.5 % instead of 1.3 % in each of two runs, and the other cases did not change. Dropped.
+
 ### Closing the gap of single days
 
 Every plan near the optimum used to be dispatched long before the time limit, after which

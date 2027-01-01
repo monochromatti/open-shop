@@ -43,13 +43,14 @@
 //! ```
 
 use super::cuts::Inequality;
-use super::local::column_id;
+use super::local::{Argument, Law, column_id};
 use crate::Bounds;
 use crate::hydraulics::passage::{PassageLaw, PreparedPassage};
 use crate::numerics::{
     VariableForm,
     accuracy::{PHYSICAL, linear},
 };
+use crate::operation::limits::intersect;
 use crate::optimization::nlp::quadratic;
 use oximo::expr::VarId;
 use piqp::{CscMatrix, Problem};
@@ -62,37 +63,24 @@ const SAMPLES: usize = 10;
 /// Greatest slope, in ranges of the flow per range of a level.
 const STEEPEST: f64 = 1e3;
 
-/// Elevation at one end of a passage.
-#[derive(Clone)]
-pub(super) struct End {
-    pub level: VariableForm,
-    /// Reachable elevations.
-    pub range: Bounds,
-}
-
-impl End {
-    /// A constant level.
-    pub fn at(level: f64) -> Self {
-        Self {
-            level: VariableForm::constant(level),
-            range: Bounds::new(level, level),
-        }
-    }
-}
-
 /// A passage at one gate position over one hydraulic step.
+#[derive(Clone)]
 pub(super) struct PassageStep {
-    pub t: usize,
     pub flow: VarId,
     pub chosen: Option<VarId>,
     /// Flow at this position, m³/s.
     pub range: Bounds,
     pub openings: Bounds,
-    pub source: End,
-    pub target: End,
+    /// Elevations at both ends.
+    pub source: Argument,
+    pub target: Argument,
     /// Whether water falls freely at the end of the passage.
     pub falls: bool,
     pub passage: Arc<PreparedPassage>,
+    /// Unit of the flow column, m³/s.
+    pub scale: f64,
+    /// Most income from an error of one unit of the flow, in currency.
+    pub worth: f64,
 }
 
 impl PassageStep {
@@ -110,55 +98,82 @@ impl PassageStep {
         [Some(true), both.then_some(false)].into_iter().flatten()
     }
 
-    /// The planes that a point of the master exceeds by more than `tolerance`,
-    /// in m³/s. `scale` is the unit of the flow column.
-    pub fn violated(
-        &self,
-        x: impl Fn(VarId) -> f64,
-        scale: f64,
-        tolerance: f64,
-    ) -> Vec<Inequality> {
-        let share = self.chosen.map_or(1., &x);
-        if share < PHYSICAL {
-            return vec![];
+    /// The same passage with the elevations that a node allows while it is chosen, and the
+    /// flows that the node and these elevations allow. Elevations close together leave a
+    /// small part of the flows, and planes around all others would be far from the law.
+    fn within(&self, node: &[Bounds]) -> Self {
+        let flow = Argument {
+            form: VariableForm::variable(self.flow.index(), self.scale),
+            range: self.range,
+        };
+        let end = |end: &Argument| Argument {
+            form: end.form.clone(),
+            range: end.within(Some(node)),
+        };
+        let (source, target) = (end(&self.source), end(&self.target));
+        let passed = if self.falls {
+            self.passage.fall_range(self.openings, source.range)
+        } else {
+            let (from, to) = (source.range, target.range);
+            self.passage.flow_range(self.openings, from, to)
+        };
+        let allowed = flow.within(Some(node));
+        let range = intersect(allowed, passed);
+        Self {
+            // No flow is left where the node holds no schedule.
+            range: if range.min <= range.max {
+                range
+            } else {
+                allowed
+            },
+            source,
+            target,
+            ..self.clone()
         }
+    }
+
+    /// For each bounded side of the flow: its sign, the side, the flow at a point and
+    /// the levels there.
+    fn sides<T>(
+        &self,
+        point: &[f64],
+        visit: impl Fn(f64, &Side<'_>, f64, [f64; 2]) -> Option<T>,
+    ) -> Vec<T> {
         let (wide, narrow) = self.laws();
-        self.directions(&narrow)
-            .filter_map(|forward| {
-                let side = Side::new(self, &wide, narrow.as_ref().unwrap_or(&wide), forward);
-                let sign = if forward { 1. } else { -1. };
-                let flow = sign * x(self.flow) * scale;
-                let (supplying, receiving) = side.ends;
-                let levels = [supplying, receiving].map(|end| {
-                    let terms = end.level.coefficients.iter();
-                    end.level.constant + terms.map(|(&i, &a)| a * x(column_id(i))).sum::<f64>()
-                });
-                if side.attains(
-                    (flow - tolerance) / share,
-                    side.chosen_levels(levels, share),
-                ) {
-                    return None;
-                }
-                let plane = side.plane(&side.sample(), levels, share, tolerance)?;
-                let row = self.row(&plane, side.ends, sign, scale);
-                (row.excess(&x) * scale > tolerance).then_some(row)
-            })
-            .collect()
+        let directions = self.directions(&narrow);
+        let values = directions.filter_map(|forward| {
+            let side = Side::new(self, &wide, narrow.as_ref().unwrap_or(&wide), forward);
+            let sign = if forward { 1. } else { -1. };
+            let levels = [side.ends.0, side.ends.1].map(|end| end.form.value(point));
+            visit(
+                sign,
+                &side,
+                sign * point[self.flow.index()] * self.scale,
+                levels,
+            )
+        });
+        values.collect()
+    }
+
+    /// The share of the choice at a point, if it has any.
+    fn share(&self, point: &[f64]) -> Option<f64> {
+        let share = self.chosen.map_or(1., |chosen| point[chosen.index()]);
+        (share >= PHYSICAL).then_some(share)
     }
 
     fn row(
         &self,
         plane: &Plane,
-        (supplying, receiving): (&End, &End),
+        (supplying, receiving): (&Argument, &Argument),
         sign: f64,
-        scale: f64,
     ) -> Inequality {
+        let scale = self.scale;
         let mut terms = vec![(self.flow, sign)];
         let mut upper = plane.constant;
         for (slope, end) in [(plane.supply, supplying), (plane.receive, receiving)] {
-            let coefficients = end.level.coefficients.iter();
+            let coefficients = end.form.coefficients.iter();
             terms.extend(coefficients.map(|(&i, &a)| (column_id(i), -slope * a / scale)));
-            upper += slope * end.level.constant;
+            upper += slope * end.form.constant;
         }
         if let Some(chosen) = self.chosen {
             let least = plane.supply * supplying.range.min
@@ -182,6 +197,50 @@ impl PassageStep {
     }
 }
 
+impl Law for PassageStep {
+    fn excess(&self, point: &[f64]) -> f64 {
+        let Some(share) = self.share(point) else {
+            return 0.;
+        };
+        let excess = self.sides(point, |_, side, flow, levels| {
+            let [from, to] = side.chosen_levels(levels, share);
+            Some((flow - share * side.most(from, to)) / self.scale)
+        });
+        excess.into_iter().fold(0., f64::max)
+    }
+
+    fn worth_at(&self, _: &[f64]) -> f64 {
+        self.worth
+    }
+
+    /// None, as the best planes at a point take long to find.
+    fn initial(&self, _: f64) -> Vec<Inequality> {
+        vec![]
+    }
+
+    fn rows(&self, point: &[f64], node: Option<&[Bounds]>, tolerance: f64) -> Vec<Inequality> {
+        let Some(share) = self.share(point) else {
+            return vec![];
+        };
+        let here = node.map_or_else(|| self.clone(), |node| self.within(node));
+        let tolerance = tolerance * self.scale;
+        here.sides(point, |sign, side, flow, levels| {
+            let chosen = side.chosen_levels(levels, share);
+            if side.attains((flow - tolerance) / share, chosen) {
+                return None;
+            }
+            let plane = side.plane(&side.sample(), levels, share, tolerance)?;
+            Some(here.row(&plane, side.ends, sign))
+        })
+    }
+
+    fn columns(&self) -> Vec<usize> {
+        let ends = [&self.source, &self.target].into_iter();
+        let levels = ends.flat_map(|end| end.form.coefficients.keys().copied());
+        levels.chain([self.flow.index()]).collect()
+    }
+}
+
 /// `Q ≤ supply H_s + receive H_r + constant`.
 #[derive(Debug)]
 struct Plane {
@@ -196,7 +255,7 @@ struct Side<'a> {
     narrow: &'a PassageLaw<'a>,
     /// Whether the supplying end is the source.
     forward: bool,
-    ends: (&'a End, &'a End),
+    ends: (&'a Argument, &'a Argument),
     flow: Bounds,
 }
 
@@ -507,9 +566,9 @@ mod tests {
     use super::*;
     use crate::{Element, Passage, Section};
 
-    fn end(range: Bounds) -> End {
-        End {
-            level: VariableForm::constant(0.),
+    fn end(range: Bounds) -> Argument {
+        Argument {
+            form: VariableForm::constant(0.),
             range,
         }
     }
@@ -534,7 +593,6 @@ mod tests {
             (Bounds::new(104., 104.), Bounds::new(101., 101.)),
         ] {
             let step = PassageStep {
-                t: 0,
                 flow: VarId(0),
                 chosen: None,
                 range: passage.flow_range(openings, source, target),
@@ -543,6 +601,8 @@ mod tests {
                 target: end(target),
                 falls: false,
                 passage: Arc::clone(&passage),
+                scale: 1.,
+                worth: 1.,
             };
             let (wide, narrow) = (passage.law(openings.max), passage.law(openings.min));
             let span = (step.range.max - step.range.min).max(step.range.max.abs());
@@ -568,6 +628,69 @@ mod tests {
                     assert!(least < 0.02 * span, "{least} {span}");
                 }
             }
+        }
+    }
+
+    /// Columns: flow, both levels and the choice of the position. The planes hold over the
+    /// ranges of a node and where the position is not chosen, and meet the law as the
+    /// ranges shrink.
+    #[test]
+    fn planes_meet_the_discharge_in_narrow_ranges() {
+        let section = Section::circle(5.).unwrap();
+        let passage = Arc::new(PreparedPassage::new(&Passage::new(vec![Element::reach(
+            100., section, 800., 35.,
+        )])));
+        let opening = Bounds::new(1., 1.);
+        let reach = Bounds::new(98., 109.);
+        let level = |i: usize| Argument {
+            form: VariableForm::variable(i, 1.),
+            range: reach,
+        };
+        let range = passage.flow_range(opening, reach, reach);
+        let law = PassageStep {
+            flow: column_id(0),
+            chosen: Some(column_id(3)),
+            range,
+            openings: opening,
+            source: level(1),
+            target: level(2),
+            falls: false,
+            passage: Arc::clone(&passage),
+            scale: 1.,
+            worth: 1.,
+        };
+        // Partly full, full, and the other way.
+        for levels in [[102.5, 101.2], [108., 106.5], [101.1, 103.]] {
+            let sign = f64::signum(levels[0] - levels[1]);
+            let discharge = |[a, b]: [f64; 2]| {
+                let (from, to) = if sign > 0. { (a, b) } else { (b, a) };
+                sign * passage.law(1.).discharge(from, to)
+            };
+            let mut gaps = vec![];
+            for width in [0.5, 0.05, 0.005] {
+                let around = levels.map(|h| Bounds::new(h - width, h + width));
+                let ranges = [range, around[0], around[1], Bounds::new(0., 1.)];
+                // A plane takes away most of the flow beyond the law, the next one most
+                // of the rest.
+                let mut beyond = [discharge(levels) + sign * 10., levels[0], levels[1], 1.];
+                for _ in 0..6 {
+                    let Some((row, excess)) = law.most_violated(&beyond, Some(&ranges), 1e-6)
+                    else {
+                        break;
+                    };
+                    let excess_at = |x: &[f64]| row.excess(|v| x[v.index()]);
+                    for (i, k) in (0..=6).flat_map(|i| (0..=6).map(move |k| (i, k))) {
+                        let at = |i: i32, r: Bounds| r.min + (r.max - r.min) * f64::from(i) / 6.;
+                        let h = [at(i, around[0]), at(k, around[1])];
+                        assert!(excess_at(&[discharge(h), h[0], h[1], 1.]) <= 1e-9, "{h:?}");
+                        assert!(excess_at(&[0., h[0], h[1], 0.]) <= 1e-9, "not chosen {h:?}");
+                    }
+                    beyond[0] -= sign * excess.max(0.);
+                }
+                gaps.push((beyond[0] - discharge(levels)).abs());
+            }
+            assert!(gaps[1] < gaps[0] / 5., "{levels:?} {gaps:?}");
+            assert!(gaps[2] < 0.01, "{levels:?} {gaps:?}");
         }
     }
 }

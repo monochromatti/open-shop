@@ -8,12 +8,10 @@
 //!   unit        P ≤ α x + a q + c · on                       surface.rs
 //! ```
 
-use super::local::{Law, Region};
-use super::passages::PassageStep;
+use super::local::Law;
 use super::scip::{LocalCut, Node};
-use super::surface::{Plane, PowerSurface, Reach};
 use crate::hydraulics::physics::WATER_WEIGHT;
-use crate::numerics::accuracy::{EQUATION, GAP_SHARE, LINEAR, PHYSICAL};
+use crate::numerics::accuracy::{GAP_SHARE, PHYSICAL};
 use crate::{Bounds, numerics::enclose};
 use oximo::prelude::*;
 
@@ -47,23 +45,6 @@ impl Inequality {
 /// The row that every plan but some obeys. It bounds nothing by itself.
 pub(super) struct Exclusion(pub Inequality);
 
-pub(super) struct UnitStep {
-    pub power: VarId,
-    pub flow: VarId,
-    pub on: VarId,
-    pub energy: VarId,
-    pub reach: Reach,
-    pub limit: f64,
-}
-
-pub(super) struct UnitRows {
-    pub surface: PowerSurface,
-    pub power_scale: f64,
-    /// Lowest outlet head, tailrace loss included, less the datum.
-    pub outlet: Vec<f64>,
-    pub steps: Vec<Option<UnitStep>>,
-}
-
 /// Friction `loss · w² ≥ R|q|³` of the discharge through one gate position,
 /// with `w = 1` where the gate has no choice.
 ///
@@ -79,9 +60,7 @@ pub(super) struct UnitRows {
 /// ```
 ///
 /// For one unit this is `loss ≥ 3 R q² |Q| − 2 R q³ on`.
-pub(super) struct TunnelStep {
-    /// Hydraulic step.
-    pub t: usize,
+pub(super) struct Friction {
     pub flow: VarId,
     pub loss: VarId,
     pub chosen: Option<VarId>,
@@ -89,6 +68,12 @@ pub(super) struct TunnelStep {
     pub range: Bounds,
     /// The units that receive all water of the tunnel, if there are such.
     pub supplied: Option<Supplied>,
+    /// Units of the columns.
+    pub flow_scale: f64,
+    pub energy_scale: f64,
+    pub hours: f64,
+    /// Greatest price, currency per MWh.
+    pub price: f64,
 }
 
 #[derive(Clone)]
@@ -98,255 +83,120 @@ pub(super) struct Supplied {
     pub capacity: Vec<f64>,
 }
 
-/// Columns needed to separate the nonlinear laws.
+/// The physical laws of the energy account.
 pub(super) struct EnergyRows {
-    pub units: Vec<Option<UnitRows>>,
-    pub tunnels: Vec<TunnelStep>,
-    pub passages: Vec<PassageStep>,
-    pub hours: Vec<f64>,
-    /// Highest price, currency per MWh.
-    pub price: f64,
-    pub flow_scale: f64,
+    pub laws: Vec<Box<dyn Law>>,
     pub energy_scale: f64,
-    /// The laws that get closer rows in the tree.
-    pub laws: Vec<Law>,
+    /// Duration of the case.
+    pub hours: f64,
 }
 
 impl EnergyRows {
     /// Income that each law may overstate if all together may overstate it by
     /// `budget`.
     fn part(&self, budget: f64) -> f64 {
-        let units = self.units.iter().flatten().count();
-        let steps = units * self.hours.len();
-        budget / (self.tunnels.len() + self.passages.len() + steps + self.laws.len()).max(1) as f64
+        budget / self.laws.len().max(1) as f64
+    }
+
+    /// Income that all laws together may overstate at a point.
+    pub(super) fn error(&self, point: &[f64]) -> f64 {
+        self.laws.iter().map(|law| law.error(point)).sum()
     }
 
     /// The laws beyond which a point lies by more than their part of `budget`,
     /// each with the excess that is worth its part.
-    pub(super) fn exceeded(&self, point: &[f64], budget: f64) -> Vec<(&Law, f64)> {
+    pub(super) fn exceeded<'a>(
+        &'a self,
+        point: &'a [f64],
+        budget: f64,
+    ) -> impl Iterator<Item = (&'a dyn Law, f64)> {
         let part = self.part(budget);
-        let laws = self
-            .laws
-            .iter()
-            .map(|law| (law, PHYSICAL.max(part / law.worth_at(point))));
+        let laws = self.laws.iter().map(move |law| {
+            let tolerance = PHYSICAL.max(part / law.worth_at(point));
+            (law.as_ref(), tolerance)
+        });
         laws.filter(|(law, tolerance)| law.excess(point) > *tolerance)
-            .collect()
     }
 
     /// Planes around each law before any solution is known. Like the first linear
     /// program they serve a gap of one, here relative to the energy that the greatest
     /// flow yields over the whole drop of the watercourse.
     pub(super) fn initial(&self) -> Vec<Cut> {
-        let most = self.energy_scale * WATER_WEIGHT * self.hours.iter().sum::<f64>();
+        let most = self.energy_scale * WATER_WEIGHT * self.hours;
         let part = self.part(GAP_SHARE * most);
-        let mut rows: Vec<_> = self.laws.iter().flat_map(|law| law.planes(part)).collect();
-        for step in &self.tunnels {
-            let (r, tolerance) = (step.resistance, self.power(step.t, part) / WATER_WEIGHT);
-            // Below this discharge the loss itself is within the tolerance.
-            let least = (tolerance / r).cbrt();
-            for end in [step.range.min, step.range.max] {
-                if end.abs() <= least {
-                    continue;
-                }
-                let range = Bounds::new(least, end.abs());
-                let height = |&q: &f64, x: f64| r * q * q * (2. * q - 3. * x);
-                for q in enclose(range, tolerance, Some, height) {
-                    let q = q.copysign(end);
-                    rows.push(match &step.supplied {
-                        Some(units) if units.on.len() == 1 => self.supply_row(step, units, 0, q),
-                        _ => self.loss_tangent(step, q),
-                    });
-                }
-            }
-        }
-        let planes = |unit: &UnitRows| {
-            let steps = unit.steps.iter().enumerate();
-            let steps = steps.filter_map(|(t, step)| Some((t, step.as_ref()?)));
-            let planes = steps.flat_map(|(t, step)| {
-                let reach = step.above(unit.outlet[t]);
-                let tolerance = self.power(t, part);
-                let head = |q: f64| reach.top(q).max(reach.head.min);
-                let touch = |q: f64| {
-                    let at = [q, head(q)];
-                    unit.surface.touching(&reach, step.limit, at, tolerance)
-                };
-                let height = |p: &Plane, q: f64| (p.energy * head(q) + p.flow) * q + p.on;
-                let planes = enclose(reach.flow, tolerance, touch, height);
-                let planes = planes.into_iter();
-                planes.map(move |p| self.plane_row(unit, step, unit.outlet[t], p))
-            });
-            planes.collect::<Vec<_>>()
-        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let share = self.laws.len().div_ceil(threads).max(1);
         std::thread::scope(|scope| {
-            let units = self.units.iter().flatten();
-            let units: Vec<_> = units.map(|unit| scope.spawn(|| planes(unit))).collect();
-            for unit in units {
-                rows.extend(unit.join().expect("power planes"));
-            }
-        });
-        rows.into_iter().map(Cut).collect()
-    }
-
-    /// Units in the steps in which they may run.
-    fn unit_steps(&self) -> impl Iterator<Item = (&UnitRows, usize, &UnitStep)> {
-        self.units.iter().flatten().flat_map(|unit| {
-            let steps = unit.steps.iter().enumerate();
-            steps.filter_map(move |(t, step)| Some((unit, t, step.as_ref()?)))
+            let shares = self.laws.chunks(share).map(|laws| {
+                scope.spawn(move || -> Vec<_> {
+                    laws.iter().flat_map(|law| law.initial(part)).collect()
+                })
+            });
+            let shares: Vec<_> = shares.collect();
+            let rows = shares.into_iter().map(|rows| rows.join().expect("planes"));
+            rows.flatten().map(Cut).collect()
         })
     }
 
-    /// Power that yields `energy` in step `t`, in MW and MWh, but no less than the error
-    /// of the equations.
-    fn power(&self, t: usize, energy: f64) -> f64 {
-        (energy / self.hours[t]).max(EQUATION * self.energy_scale * WATER_WEIGHT)
-    }
-
     /// Planes that touch the laws near a point of the master and that it violates by
-    /// more than is worth their part of `budget`. They hold for every schedule.
-    pub(super) fn violated(&self, point: &[f64], budget: f64) -> Vec<Cut> {
-        let x = |v: VarId| point[v.index()];
-        let exceeded = self.exceeded(point, budget).into_iter();
-        let touching = exceeded.filter_map(|(law, tolerance)| law.touching(point, tolerance));
-        let mut rows: Vec<_> = touching.collect();
-        let energy = self.part(budget) / self.price;
-        let excess = |t: usize| self.power(t, energy);
-        for step in &self.tunnels {
-            if let Some(units) = &step.supplied {
-                rows.extend(self.violated_supply(step, units, x, excess(step.t)));
-                continue;
-            }
-            let share = step.chosen.map_or(1., &x);
-            if share < PHYSICAL {
-                continue;
-            }
-            let q = x(step.flow) * self.flow_scale / share;
-            let loss = x(step.loss) * self.energy_scale;
-            let law = share * step.resistance * q.abs().powi(3);
-            if loss < law - excess(step.t) / WATER_WEIGHT {
-                rows.push(self.loss_tangent(step, q));
-            }
-        }
-        // One m³/s is worth the energy of a head of ordinary size.
-        let head = self.energy_scale / self.flow_scale;
-        for step in &self.passages {
-            let tolerance = excess(step.t) / WATER_WEIGHT / head;
-            rows.extend(step.violated(x, self.flow_scale, tolerance));
-        }
-        let planes = self.unit_steps();
-        rows.extend(planes.filter_map(|(unit, t, step)| {
-            let reach = step.above(unit.outlet[t]);
-            self.violated_plane(unit, t, reach, point, excess(t))
-        }));
-        rows.into_iter().map(Cut).collect()
-    }
-
-    /// `P ≤ α (x − outlet q) + a q + c · on`, with heads above the outlet.
-    fn plane_row(&self, unit: &UnitRows, step: &UnitStep, outlet: f64, plane: Plane) -> Inequality {
-        let s = unit.power_scale;
-        let slope = plane.flow - plane.energy * outlet;
-        Inequality {
-            terms: vec![
-                (step.power, 1.),
-                (step.energy, -plane.energy * self.energy_scale / s),
-                (step.flow, -slope * self.flow_scale / s),
-                (step.on, -plane.on / s),
-            ],
-            upper: 0.,
-        }
-    }
-
-    /// Planes over the ranges of a node that its solution violates by more than their
-    /// part of `budget`, unless those over the whole case are as close.
-    pub(super) fn closer(&self, node: &Node, budget: f64) -> Vec<LocalCut> {
-        let Region { point, ranges } = &node.region;
-        let laws = self.exceeded(point, budget).into_iter();
-        let laws = laws.filter_map(|(law, tolerance)| law.closer(node, tolerance));
-        let energy = self.part(budget) / self.price;
-        let units = self.unit_steps().filter_map(|(unit, t, step)| {
-            let (reach, tolerance) = (step.above(unit.outlet[t]), self.power(t, energy));
-            let violated = |reach| self.violated_plane(unit, t, reach, point, tolerance);
-            // The flow of a unit that runs, as no other needs a plane.
-            let here = ranges[step.flow.index()];
-            let least = reach.flow.min.max(here.min * self.flow_scale);
-            let most = reach.flow.max.min(here.max * self.flow_scale);
-            let flow = Bounds::new(least, most.max(least));
-            let row = violated(Reach { flow, ..reach })?;
-            violated(reach).is_none().then(|| node.confine(row))
-        });
-        laws.chain(units).collect()
-    }
-
-    /// The plane over `reach` that is lowest at the flow and head of a point of the
-    /// master, if the point violates it.
-    fn violated_plane(
+    /// more than is worth their part of `budget`. Some hold for every schedule, others
+    /// are drawn on the ranges of a node.
+    pub(super) fn violated(
         &self,
-        unit: &UnitRows,
-        t: usize,
-        reach: Reach,
         point: &[f64],
-        tolerance: f64,
-    ) -> Option<Inequality> {
-        let (step, outlet) = (unit.steps[t].as_ref()?, unit.outlet[t]);
-        let x = |v: VarId| point[v.index()];
-        let on = x(step.on);
-        if on < PHYSICAL {
-            return None;
+        node: Option<&Node>,
+        budget: f64,
+    ) -> (Vec<Cut>, Vec<LocalCut>) {
+        let (mut everywhere, mut here) = (vec![], vec![]);
+        for (law, tolerance) in self.exceeded(point, budget) {
+            let (cut, closer) = law.violated(point, node, tolerance);
+            everywhere.extend(cut);
+            here.extend(closer);
         }
-        let power = x(step.power) * unit.power_scale;
-        let flow = x(step.flow) * self.flow_scale;
-        let energy = x(step.energy) * self.energy_scale - outlet * flow;
-        let q = (flow / on).clamp(reach.flow.min, reach.flow.max);
-        let z = (energy / flow.max(LINEAR)).clamp(reach.head.min, reach.top(q).max(reach.head.min));
-        if power <= on * unit.surface.power(q, z, step.limit) + tolerance {
-            return None;
-        }
-        let surface = &unit.surface;
-        let plane = surface.touching(&reach, step.limit, [q, z], tolerance)?;
-        (power > plane.energy * energy + plane.flow * flow + plane.on * on + tolerance)
-            .then(|| self.plane_row(unit, step, outlet, plane))
+        (everywhere, here)
     }
+}
 
-    /// The friction row for units that run for a fraction of the step, if a
-    /// point of the master violates it.
-    fn violated_supply(
-        &self,
-        step: &TunnelStep,
-        units: &Supplied,
-        x: impl Fn(VarId) -> f64,
-        tolerance: f64,
-    ) -> Option<Inequality> {
-        let running: f64 = units.on.iter().map(|&on| x(on)).sum();
-        let flow = x(step.flow) * self.flow_scale;
-        if running < PHYSICAL || flow.abs() < PHYSICAL {
+impl Friction {
+    /// The row that touches the loss at a point, if water flows there.
+    fn touching(&self, point: &[f64]) -> Option<Inequality> {
+        let share = self.chosen.map_or(1., |chosen| point[chosen.index()]);
+        let flow = point[self.flow.index()] * self.flow_scale;
+        if share < PHYSICAL || flow.abs() < PHYSICAL {
             return None;
         }
-        let (k, q) = units.touching(flow.abs(), running);
-        let cut = self.supply_row(step, units, k, q.copysign(flow));
-        (cut.excess(x) * self.energy_scale > tolerance / WATER_WEIGHT).then_some(cut)
+        let Some(units) = &self.supplied else {
+            return Some(self.loss_tangent(flow / share));
+        };
+        let running: f64 = units.on.iter().map(|on| point[on.index()]).sum();
+        (running >= PHYSICAL).then(|| {
+            let (k, q) = units.touching(flow.abs(), running);
+            self.supply_row(units, k, q.copysign(flow))
+        })
     }
 
     /// `loss ≥ a |Q| − c₀ − c₁ Σ on`, the line of `Supplied::friction`.
-    fn supply_row(&self, step: &TunnelStep, units: &Supplied, k: usize, q: f64) -> Inequality {
-        let r = step.resistance / self.energy_scale;
+    fn supply_row(&self, units: &Supplied, k: usize, q: f64) -> Inequality {
+        let r = self.resistance / self.energy_scale;
         let [a, idle, each] = units.friction(r, k, q.abs());
-        let flow = (step.flow, a.copysign(q) * self.flow_scale);
+        let flow = (self.flow, a.copysign(q) * self.flow_scale);
         let on = units.on.iter().map(|&on| (on, -each));
         Inequality {
-            terms: [flow, (step.loss, -1.)].into_iter().chain(on).collect(),
+            terms: [flow, (self.loss, -1.)].into_iter().chain(on).collect(),
             upper: idle,
         }
     }
 
-    fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Inequality {
+    fn loss_tangent(&self, q: f64) -> Inequality {
         // R|Q|³ ≥ 3 R q|q| Q − 2 R |q|³, with equality at Q = q. A gate
         // position not chosen carries no water, which scales the constant.
-        let r = step.resistance / self.energy_scale;
+        let r = self.resistance / self.energy_scale;
         let constant = 2. * r * q.abs().powi(3);
         let mut terms = vec![
-            (step.flow, 3. * r * q * q.abs() * self.flow_scale),
-            (step.loss, -1.),
+            (self.flow, 3. * r * q * q.abs() * self.flow_scale),
+            (self.loss, -1.),
         ];
-        let upper = match step.chosen {
+        let upper = match self.chosen {
             Some(w) => {
                 terms.push((w, -constant));
                 0.
@@ -354,6 +204,44 @@ impl EnergyRows {
             None => constant,
         };
         Inequality { terms, upper }
+    }
+}
+
+/// The loss is convex, so its tangents meet it whatever the ranges.
+impl Law for Friction {
+    fn excess(&self, point: &[f64]) -> f64 {
+        let row = self.touching(point);
+        row.map_or(0., |row| row.excess(|v| point[v.index()]))
+    }
+
+    fn worth_at(&self, _: &[f64]) -> f64 {
+        self.price * self.hours * WATER_WEIGHT * self.energy_scale
+    }
+
+    fn initial(&self, energy: f64) -> Vec<Inequality> {
+        let r = self.resistance;
+        let tolerance = (energy / self.hours / WATER_WEIGHT).max(PHYSICAL * self.energy_scale);
+        // Below this discharge the loss itself is within the tolerance.
+        let least = (tolerance / r).cbrt();
+        let ends = [self.range.min, self.range.max].into_iter();
+        let rows = ends.filter(|end| end.abs() > least).flat_map(|end| {
+            let range = Bounds::new(least, end.abs());
+            let height = |&q: &f64, x: f64| r * q * q * (2. * q - 3. * x);
+            let touched = enclose(range, tolerance, Some, height).into_iter();
+            touched.map(move |q| match &self.supplied {
+                Some(units) if units.on.len() == 1 => self.supply_row(units, 0, q.copysign(end)),
+                _ => self.loss_tangent(q.copysign(end)),
+            })
+        });
+        rows.collect()
+    }
+
+    fn rows(&self, point: &[f64], _: Option<&[Bounds]>, _: f64) -> Vec<Inequality> {
+        self.touching(point).into_iter().collect()
+    }
+
+    fn columns(&self) -> Vec<usize> {
+        vec![]
     }
 }
 
@@ -387,19 +275,37 @@ impl Supplied {
     }
 }
 
-impl UnitStep {
-    /// The reachable heads measured above the outlet.
-    fn above(&self, outlet: f64) -> Reach {
-        Reach {
-            head: Bounds::new(self.reach.head.min - outlet, self.reach.head.max - outlet),
-            ..self.reach
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Columns: flow, loss and the choice of the position. The tangent holds at every flow,
+    /// also if the position is not chosen, and gives the loss at its own.
+    #[test]
+    fn friction_exceeds_its_tangent_and_meets_it() {
+        let law = Friction {
+            flow: VarId(0),
+            loss: VarId(1),
+            chosen: Some(VarId(2)),
+            resistance: 0.02,
+            range: Bounds::new(-12., 15.),
+            supplied: None,
+            flow_scale: 5.,
+            energy_scale: 30.,
+            hours: 1.,
+            price: 50.,
+        };
+        let at = |q: f64| [q / 5., 0.02 * q.abs().powi(3) / 30., 1.];
+        for q in [-11., -2.5, 0.3, 7., 15.] {
+            let row = law.touching(&at(q)).unwrap();
+            let excess = |x: &[f64]| row.excess(|v| x[v.index()]);
+            for other in (-12..=15).map(f64::from) {
+                assert!(excess(&at(other)) <= 1e-12, "{q} {other}");
+            }
+            assert!(excess(&[0., 0., 0.]) <= 1e-12);
+            assert!(excess(&at(q)).abs() <= 1e-12, "{q}");
+        }
+    }
 
     /// Friction stays above the line whichever units run and however much water
     /// they take, and the line gives the loss of units that take turns.

@@ -118,9 +118,6 @@ impl DischargeColumns {
         let g = self.units.iter().position(|r| r.contains(&column))?;
         Some((g, column - self.units[g].start))
     }
-    pub fn is_withdrawal(&self, column: usize) -> bool {
-        self.withdrawals.iter().any(|r| r.contains(&column))
-    }
 
     /// Column values, in m³/s, from the rows of every unit, tunnel and river.
     pub fn values<T: Clone>(
