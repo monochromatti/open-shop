@@ -398,13 +398,17 @@ left on the last day has the seasonal value in all cases. Forecasts were compute
 
 | Value of the pond tonight | Income against nine states |
 | --- | --- |
-| Nine states of price and inflow | 494,802 |
-| One band, which is a mean forecast | -140 ± 135 (0.03%) |
-| Fixed seasonal water value | -2,625 ± 336 (0.53%) |
+| Nine states of price and inflow | 494,808 |
+| One band, which is a mean forecast | -129 ± 134 (0.03%) |
+| Fixed seasonal water value | -2,676 ± 337 (0.54%) |
 
 - The gain over a mean forecast is not resolved, since the gaps alone permit 300 over
   ten days. Prices change slowly in this example and floods are mild. The paper has cases with rarer, larger floods,
   where the mean forecast loses more. Try one band first: it needs a ninth of the schedules.
-- 180 schedules took 19 s on four processors, with two solved at a time. Each search has threads of its own.
+- 180 schedules take 35 s on four processors, with two solved at a time. Each search has threads of
+  its own. Before the upper bound was rewritten in #255 they took 19 s, with the same incomes. Without
+  `value_future`, 27 single days of the same lake and pond to a gap of 0.3% went from 2.5 s to 4.7 s
+  in all between #258 and #260. We have not looked for the cause. Small cases are solved by the
+  hundred here, so they are worth timing when the bound changes.
 - An absolute gap is needed. The objective of a day counts the change of the water value and can be near zero, so a
   relative gap then asks for more than the time steps can resolve.

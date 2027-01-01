@@ -397,7 +397,7 @@ schedule = today.expect({valley.future_income: income}).solve()
   pond that it will reach. Without it, a river keeps its own `water_value`, which is 0 if you
   state none.
 - *Work.* There is one schedule for each day, state and combination of volumes. Four days, nine
-  states and five volumes make 180, which take about 20 seconds on four processors for a lake
+  states and five volumes make 180, which take about 35 seconds on four processors for a lake
   and a pond.
 
 `examples/uncertain_days.py` runs all of this on made-up data. The mathematics is in the section on
