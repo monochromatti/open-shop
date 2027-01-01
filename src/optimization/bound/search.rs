@@ -127,7 +127,7 @@ impl State {
 
     /// The columns of the laws beyond which a node's solution lies by more than
     /// their part of `budget`, each with these laws.
-    fn undivided(&self, node: &Node, budget: f64) -> BTreeMap<usize, Vec<&Law>> {
+    fn undivided<'a>(&'a self, node: &'a Node, budget: f64) -> BTreeMap<usize, Vec<&'a dyn Law>> {
         let mut columns = BTreeMap::<_, Vec<_>>::new();
         for (law, _) in self.energy.exceeded(&node.region.point, budget) {
             for i in law.columns() {
@@ -165,8 +165,9 @@ impl State {
         node: &Node,
         budget: f64,
     ) -> Result<Option<Handled>, SolverError> {
-        let everywhere = self.energy.violated(&node.region.point, budget);
-        node.add(solver, everywhere, self.energy.closer(node, budget))
+        let point = &node.region.point;
+        let (everywhere, here) = self.energy.violated(point, Some(node), budget);
+        node.add(solver, everywhere, here)
     }
 
     /// Take the complete plan of a node out of its subtree and keep its

@@ -1,6 +1,16 @@
-//! Curved laws of the energy account, and the planes around them.
+//! Laws that the linear relaxation approaches with planes.
 //!
-//! Every law holds a quantity `y` on one or both sides of a product or a curve:
+//! A [`Law`] draws planes over any ranges of the columns, for the whole case or for a
+//! node of the tree, and names the columns whose ranges decide how close they are:
+//!
+//! ```text
+//!   product, curve     here
+//!   lost energy        cuts.rs
+//!   unit power         surface.rs
+//!   passage            passages.rs
+//! ```
+//!
+//! A [`Relation`] holds a quantity `y` on one or both sides of a product or a curve:
 //!
 //! ```text
 //!   product     y ≤ q h  or  y ≥ q h     flow times head
@@ -9,14 +19,14 @@
 //!               y = R q|q|               friction, with R in a range
 //! ```
 //!
-//! Over given ranges of its arguments a law lies between planes `y − a·x ∈ [b, c]`:
+//! Over given ranges of its arguments it lies between planes `y − a·x ∈ [b, c]`:
 //! the corner planes of a product (McCormick), and for any slope the extremes of
 //! the curve less that slope. The relaxation starts with the planes over all that
 //! the case allows. A node of the search tree allows less, and closer planes hold
 //! there. They meet the law where the ranges shrink to a point, so dividing them
 //! again and again closes the distance to the physics.
 
-use super::cuts::Inequality;
+use super::cuts::{Cut, Inequality};
 use super::energy::level_lines;
 use super::relaxation::{storage_residual_bounds, tunnel_residual_bounds};
 use super::scip::{LocalCut, Node};
@@ -28,6 +38,73 @@ use crate::numerics::{
 };
 use crate::{Bounds, StorageCurve};
 use oximo::expr::VarId;
+
+/// A physical law and the planes around it.
+pub(super) trait Law: Send + Sync {
+    /// How far a point lies beyond the law, in units of its rows. Not positive if
+    /// the point obeys it.
+    fn excess(&self, point: &[f64]) -> f64;
+
+    /// Most income from an excess of one unit at a point, in currency.
+    fn worth_at(&self, point: &[f64]) -> f64;
+
+    /// Planes over all that the case allows, before any solution, that leave an error
+    /// worth `energy`, in MWh.
+    fn initial(&self, energy: f64) -> Vec<Inequality>;
+
+    /// Planes over the ranges of a node or of the case, the closest at a point to
+    /// within `tolerance` rows.
+    fn rows(&self, point: &[f64], node: Option<&[Bounds]>, tolerance: f64) -> Vec<Inequality>;
+
+    /// The columns whose ranges the planes depend on. The narrower the ranges, the
+    /// closer the planes.
+    fn columns(&self) -> Vec<usize>;
+
+    fn most_violated(
+        &self,
+        point: &[f64],
+        node: Option<&[Bounds]>,
+        tolerance: f64,
+    ) -> Option<(Inequality, f64)> {
+        let rows = self.rows(point, node, tolerance).into_iter().map(|row| {
+            let excess = row.excess(|v| point[v.index()]);
+            (row, excess)
+        });
+        rows.max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Planes that a point violates by more than `tolerance`: one for the whole case, and
+    /// one over the ranges of a node if it is closer.
+    fn violated(
+        &self,
+        point: &[f64],
+        node: Option<&Node>,
+        tolerance: f64,
+    ) -> (Option<Cut>, Option<LocalCut>) {
+        let everywhere = self.most_violated(point, None, tolerance);
+        let reached = everywhere.as_ref().map_or(0., |&(_, excess)| excess);
+        let closer = node.and_then(|node| {
+            let ranges = Some(&node.region.ranges[..]);
+            let (row, excess) = self.most_violated(point, ranges, tolerance)?;
+            (excess > tolerance && excess > reached + LINEAR).then(|| node.confine(row))
+        });
+        let everywhere = everywhere.filter(|&(_, excess)| excess > tolerance);
+        (everywhere.map(|(row, _)| Cut(row)), closer)
+    }
+
+    /// Most income that a plane over some ranges takes from a point of them, in
+    /// currency.
+    fn taken(&self, region: &Region) -> f64 {
+        let Region { point, ranges } = region;
+        let most = self.most_violated(point, Some(ranges), PHYSICAL);
+        most.map_or(0., |(_, excess)| excess.max(0.)) * self.worth_at(point)
+    }
+
+    /// Most income from the error of the law at a point, in currency.
+    fn error(&self, point: &[f64]) -> f64 {
+        self.excess(point).max(0.) * self.worth_at(point)
+    }
+}
 
 /// The ranges of all columns in one part of the tree, and a point there.
 #[derive(Clone)]
@@ -51,9 +128,16 @@ pub(super) struct Argument {
 }
 
 impl Argument {
+    pub fn at(value: f64) -> Self {
+        Self {
+            form: VariableForm::constant(value),
+            range: Bounds::new(value, value),
+        }
+    }
+
     /// The part of the range that a node allows. Ranges that miss each other, by
     /// rounding or in a node about to be cut off, give a point.
-    fn within(&self, node: Option<&[Bounds]>) -> Bounds {
+    pub fn within(&self, node: Option<&[Bounds]>) -> Bounds {
         let Some(ranges) = node else {
             return self.range;
         };
@@ -181,7 +265,7 @@ pub(super) enum Shape {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Law {
+pub(super) struct Relation {
     pub y: VariableForm,
     pub shape: Shape,
     /// Column that is one if the law applies, and the range of `y` if not. The
@@ -194,60 +278,10 @@ pub(super) struct Law {
     pub worth: VariableForm,
 }
 
-impl Law {
-    /// Planes around the law over all that the case allows, before any solution. They
-    /// know stored energy to within `energy`, in MWh. What an error in head is worth
-    /// depends on the flow, which only a solution tells.
-    pub fn planes(&self, energy: f64) -> Vec<Inequality> {
-        let Shape::Curve {
-            curve: curve @ Curve::Stored { .. },
-            x,
-            ..
-        } = &self.shape
-        else {
-            return self.rows(None, None);
-        };
-        let tolerance = (3600. * energy / WATER_WEIGHT).max(PHYSICAL * self.scale);
-        let below = |&(slope, above): &(f64, Bounds), v: f64| -(above.min + slope * v);
-        let tangents = enclose(x.range, tolerance, |v| curve.tangent(v), below);
-        let chord = curve.lines(x.range, x.range.min).pop();
-        self.around(tangents.into_iter().chain(chord).map(|line| x.plane(line)))
-    }
-
-    /// The plane over all that the case allows that a point violates most, if that
-    /// is by more than `tolerance`.
-    pub fn touching(&self, point: &[f64], tolerance: f64) -> Option<Inequality> {
-        let (row, excess) = self.most_violated(point, None)?;
-        (excess > tolerance).then_some(row)
-    }
-
-    /// The same over the ranges of a node, unless the other is as close.
-    pub fn closer(&self, node: &Node, tolerance: f64) -> Option<LocalCut> {
-        let Region { point, ranges } = &node.region;
-        let (_, everywhere) = self.most_violated(point, None)?;
-        let (row, excess) = self.most_violated(point, Some(ranges))?;
-        (excess > tolerance && excess > everywhere + LINEAR).then(|| node.confine(row))
-    }
-
-    /// Most income that a plane over some ranges takes from a point of them, in
-    /// currency.
-    pub fn taken(&self, region: &Region) -> f64 {
-        let most = self.most_violated(&region.point, Some(&region.ranges));
-        let excess = most.map_or(0., |(_, excess)| excess);
-        excess.max(0.) * self.worth_at(&region.point)
-    }
-
-    fn most_violated(&self, point: &[f64], ranges: Option<&[Bounds]>) -> Option<(Inequality, f64)> {
-        let rows = self.rows(Some(point), ranges).into_iter().map(|row| {
-            let excess = row.excess(|v| point[v.index()]);
-            (row, excess)
-        });
-        rows.max_by(|a, b| a.1.total_cmp(&b.1))
-    }
-
+impl Relation {
     /// Planes over the ranges of a node or of the case, close at a point or else in
     /// the middle.
-    fn rows(&self, point: Option<&[f64]>, node: Option<&[Bounds]>) -> Vec<Inequality> {
+    fn planes(&self, point: Option<&[f64]>, node: Option<&[Bounds]>) -> Vec<Inequality> {
         let planes: Vec<(VariableForm, Bounds)> = match &self.shape {
             // y ≤ q c + (h − c) l     (c, l) = (h_min, q_max), (h_max, q_min)
             // y ≥ q c + (h − c) l     (c, l) = (h_min, q_min), (h_max, q_max)
@@ -316,9 +350,16 @@ impl Law {
         }
     }
 
-    /// How far a point lies beyond the law, in units of its rows. Not positive if
-    /// the point obeys it.
-    pub fn excess(&self, point: &[f64]) -> f64 {
+    fn arguments(&self) -> Vec<&Argument> {
+        match &self.shape {
+            Shape::Product { flow, head, .. } => vec![flow, head],
+            Shape::Curve { x, .. } => vec![x],
+        }
+    }
+}
+
+impl Law for Relation {
+    fn excess(&self, point: &[f64]) -> f64 {
         if (self.chosen).is_some_and(|(chosen, _)| point[chosen.index()] < 1. - PHYSICAL) {
             return 0.;
         }
@@ -336,28 +377,36 @@ impl Law {
         (y - allowed.max).max(allowed.min - y) / self.scale
     }
 
-    /// Most income from the error of the law at a point, in currency.
-    pub fn error(&self, point: &[f64]) -> f64 {
-        self.excess(point).max(0.) * self.worth_at(point)
-    }
-
-    /// Most income from an excess of one unit at a point, in currency.
-    pub fn worth_at(&self, point: &[f64]) -> f64 {
+    fn worth_at(&self, point: &[f64]) -> f64 {
         self.worth.value(point).abs()
     }
 
-    /// What the law depends on. The narrower its ranges, the closer the planes.
-    fn arguments(&self) -> Vec<&Argument> {
-        match &self.shape {
-            Shape::Product { flow, head, .. } => vec![flow, head],
-            Shape::Curve { x, .. } => vec![x],
-        }
+    /// Only the planes of stored energy look at `energy`. What an error in head is worth
+    /// depends on the flow, which only a solution tells.
+    fn initial(&self, energy: f64) -> Vec<Inequality> {
+        let Shape::Curve {
+            curve: curve @ Curve::Stored { .. },
+            x,
+            ..
+        } = &self.shape
+        else {
+            return self.planes(None, None);
+        };
+        let tolerance = (3600. * energy / WATER_WEIGHT).max(PHYSICAL * self.scale);
+        let below = |&(slope, above): &(f64, Bounds), v: f64| -(above.min + slope * v);
+        let tangents = enclose(x.range, tolerance, |v| curve.tangent(v), below);
+        let chord = curve.lines(x.range, x.range.min).pop();
+        self.around(tangents.into_iter().chain(chord).map(|line| x.plane(line)))
     }
 
-    /// The columns that the arguments consist of.
-    pub fn columns(&self) -> impl Iterator<Item = usize> {
+    fn rows(&self, point: &[f64], node: Option<&[Bounds]>, _: f64) -> Vec<Inequality> {
+        self.planes(Some(point), node)
+    }
+
+    fn columns(&self) -> Vec<usize> {
         let arguments = self.arguments().into_iter();
-        arguments.flat_map(|x| x.form.coefficients.keys().copied())
+        let columns = arguments.flat_map(|x| x.form.coefficients.keys().copied());
+        columns.collect()
     }
 }
 
@@ -424,7 +473,7 @@ mod tests {
         }
         let mut next = spread();
         for shape in shapes {
-            let law = Law {
+            let law = Relation {
                 y: VariableForm::variable(0, 1.),
                 shape,
                 chosen: None,
@@ -450,7 +499,7 @@ mod tests {
                         ranges,
                     };
                     let row = law
-                        .most_violated(&node.point, Some(&node.ranges))
+                        .most_violated(&node.point, Some(&node.ranges), 0.)
                         .unwrap()
                         .0;
                     let excess = |x: &[f64]| row.excess(|v| x[v.index()]);

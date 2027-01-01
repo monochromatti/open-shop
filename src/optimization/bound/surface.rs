@@ -16,14 +16,27 @@
 //! Multiplying `c` by the on/off variable gives a row of the commitment model
 //! that also holds when the unit is off.
 //!
+//! The cells are cut to the discharges and heads for which a plane is drawn. Over
+//! narrow ranges they become those ranges, where the power is nearly a plane, so the
+//! planes meet the power as the ranges shrink.
+//!
 //! Any slopes give a valid plane. Those that matter make it lowest at a point of the
 //! commitment model, where it then touches the concave envelope of the power at the
 //! corners of the cells.
 
-use super::curves;
-use crate::hydraulics::physics::WATER_WEIGHT;
-use crate::numerics::accuracy::LINEAR;
+use super::{
+    curves,
+    cuts::Inequality,
+    local::{Argument, Law},
+};
+use crate::hydraulics::{passage::PreparedPassage, physics::WATER_WEIGHT};
+use crate::numerics::{
+    accuracy::{LINEAR, PHYSICAL},
+    enclose,
+};
 use crate::{Bounds, Efficiency, ElectricalEfficiency, Unit};
+use oximo::expr::VarId;
+use std::sync::Arc;
 
 /// Rows: powers of the discharge coordinate. Columns: powers of the head
 /// coordinate. Both coordinates run over [0, 1] on a cell.
@@ -107,6 +120,7 @@ impl Corners {
     }
 }
 
+#[derive(Clone)]
 struct Cell {
     flow: Bounds,
     head: Bounds,
@@ -122,19 +136,21 @@ pub(super) struct PowerSurface {
 }
 
 /// The heads `z` a unit can meet, as a function of its own discharge. The
-/// supply tunnels carry at least `q + others`, which lowers the upper end.
+/// supply tunnels carry at least that, which lowers the upper end.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Reach {
     pub flow: Bounds,
+    /// Heads at the intake.
     pub head: Bounds,
+    /// Highest head at the supply, and the resistance from there to the intake.
+    pub supply: f64,
     pub resistance: f64,
-    pub others: f64,
 }
 
 impl Reach {
     /// Highest head at discharge `q`; nonincreasing in `q`.
     pub fn top(&self, q: f64) -> f64 {
-        self.head.max - self.resistance * (q + self.others).powi(2)
+        self.head.max.min(self.supply - self.resistance * q * q)
     }
 }
 
@@ -193,22 +209,34 @@ impl PowerSurface {
         self.unit.trial_power(q, head).min(limit)
     }
 
-    /// The cells that meet `reach`.
-    fn cells(&self, reach: Reach) -> impl Iterator<Item = &Cell> {
-        self.cells.iter().filter(move |cell| {
-            let (flow, head) = (cell.flow, cell.head);
-            let lowest = head.min + self.loss * flow.min * flow.min;
-            let highest = head.max + self.loss * flow.max * flow.max;
-            flow.max >= reach.flow.min
-                && flow.min <= reach.flow.max
-                && highest >= reach.head.min
-                && lowest <= reach.top(flow.min)
-        })
+    /// The parts of the cells within `reach`.
+    fn within(&self, reach: &Reach) -> Vec<Cell> {
+        let cells = self.cells.iter().filter_map(|cell| {
+            let flow = Bounds::new(
+                cell.flow.min.max(reach.flow.min),
+                cell.flow.max.min(reach.flow.max),
+            );
+            let head = Bounds::new(
+                (cell.head.min).max(reach.head.min - self.loss * flow.max * flow.max),
+                (cell.head.max).min(reach.top(flow.min) - self.loss * flow.min * flow.min),
+            );
+            if flow.min > flow.max || head.min > head.max {
+                return None;
+            }
+            let whole = (flow, head) == (cell.flow, cell.head);
+            let power = || power(&self.unit, flow, head);
+            Some(Cell {
+                flow,
+                head,
+                power: if whole { cell.power } else { power() },
+            })
+        });
+        cells.collect()
     }
 
-    fn corners(&self, reach: &Reach, limit: f64) -> Corners {
+    fn corners(&self, cells: &[Cell], limit: f64) -> Corners {
         let mut corners: Vec<(f64, Vec<(f64, f64)>)> = Vec::new();
-        for cell in self.cells(*reach) {
+        for cell in cells {
             for (q, i) in [(cell.flow.min, 0), (cell.flow.max, 4)] {
                 let at = corners.iter().rposition(|c| c.0 == q);
                 let at = at.unwrap_or_else(|| {
@@ -242,7 +270,8 @@ impl PowerSurface {
         [q, z]: [f64; 2],
         tolerance: f64,
     ) -> Option<Plane> {
-        let corners = self.corners(reach, limit);
+        let cells = self.within(reach);
+        let corners = self.corners(&cells, limit);
         if corners.0.is_empty() {
             return None;
         }
@@ -253,7 +282,7 @@ impl PowerSurface {
             let crossing = (level(&low) - level(&high)) / (high.rise - low.rise);
             let new = at(crossing.clamp(low.energy, high.energy));
             if new.value <= low.value + low.rise * (new.energy - low.energy) + tolerance {
-                return self.plane(reach, limit, [new.energy, new.flow]);
+                return self.plane(&cells, limit, [new.energy, new.flow]);
             }
             if new.rise <= 0. {
                 low = new;
@@ -261,14 +290,14 @@ impl PowerSurface {
                 high = new;
             }
         }
-        self.plane(reach, limit, [low.energy, low.flow])
+        self.plane(&cells, limit, [low.energy, low.flow])
     }
 
     /// The plane with the given slopes, or `None` when the unit cannot run.
-    fn plane(&self, reach: &Reach, limit: f64, [energy, slope]: [f64; 2]) -> Option<Plane> {
-        // The largest `min(P, limit) − α q z − a q` on the cells that meet `reach`.
+    fn plane(&self, cells: &[Cell], limit: f64, [energy, slope]: [f64; 2]) -> Option<Plane> {
+        // The largest `min(P, limit) − α q z − a q` on the cells.
         let mut on = f64::NEG_INFINITY;
-        for cell in self.cells(*reach) {
+        for cell in cells {
             let (q0, q1) = (cell.flow.min, cell.flow.max);
             // α q (n + k q²) + a q in the cell coordinates (s, r).
             let (w, n0, d) = (q1 - q0, cell.head.min, cell.head.max - cell.head.min);
@@ -299,6 +328,152 @@ impl PowerSurface {
             flow: slope,
             on: on + LINEAR * limit.max(1.),
         })
+    }
+}
+
+/// The level behind the machines of a plant.
+pub(super) struct Outlet {
+    /// What the water passes before it reaches the receiving node.
+    pub passage: Option<Arc<PreparedPassage>>,
+    /// Elevation at the receiving node.
+    pub receiving: Argument,
+    /// Greatest discharge of the plant.
+    pub flow: f64,
+}
+
+impl Outlet {
+    /// Levels behind the machines that a node or the case allows.
+    fn levels(&self, node: Option<&[Bounds]>) -> Bounds {
+        let receiving = self.receiving.within(node);
+        match &self.passage {
+            Some(passage) => passage.outlet_levels(Bounds::new(0., self.flow), receiving),
+            None => receiving,
+        }
+    }
+}
+
+/// Generated power of one unit in one step: `P ≤ P(q, n)` while it runs, else zero.
+pub(super) struct Power {
+    pub surface: Arc<PowerSurface>,
+    pub power: VarId,
+    pub flow: VarId,
+    pub on: VarId,
+    /// Energy flux above the lowest outlet head.
+    pub energy: VarId,
+    /// Head at the intake, above the datum.
+    pub source: Argument,
+    pub outlet: Outlet,
+    /// The datum, as an elevation.
+    pub datum: f64,
+    /// Discharges of the unit while it runs.
+    pub range: Bounds,
+    /// Highest head at the supply, and the resistance from there to the intake.
+    pub supply: f64,
+    pub resistance: f64,
+    /// Most power, MW.
+    pub limit: f64,
+    /// Units of the columns.
+    pub power_scale: f64,
+    pub flow_scale: f64,
+    pub energy_scale: f64,
+    pub hours: f64,
+    /// Highest price, currency per MWh.
+    pub price: f64,
+}
+
+impl Power {
+    /// The lowest outlet head above the datum. The energy of the unit counts from it.
+    fn lowest(&self) -> f64 {
+        self.outlet.levels(None).min - self.datum
+    }
+
+    /// Discharges, and heads above the lowest outlet.
+    fn reach(&self, node: Option<&[Bounds]>) -> Reach {
+        let (source, behind) = (self.source.within(node), self.outlet.levels(node));
+        let [low, high] = [behind.max, behind.min].map(|level| level - self.datum);
+        let here = node.map_or(self.range, |ranges| {
+            let column = ranges[self.flow.index()];
+            let scaled = Bounds::new(column.min * self.flow_scale, column.max * self.flow_scale);
+            let min = self.range.min.max(scaled.min);
+            Bounds::new(min, self.range.max.min(scaled.max).max(min))
+        });
+        Reach {
+            flow: here,
+            head: Bounds::new(source.min - low, source.max - high),
+            supply: self.supply - high,
+            resistance: self.resistance,
+        }
+    }
+
+    /// Share of the step in which the unit runs, and its discharge, head and energy flux
+    /// above the lowest outlet then. `None` if it does not.
+    fn running(&self, point: &[f64]) -> Option<(f64, [f64; 2])> {
+        let on = point[self.on.index()];
+        if on < PHYSICAL {
+            return None;
+        }
+        let reach = self.reach(None);
+        let flow = point[self.flow.index()] * self.flow_scale;
+        let energy = point[self.energy.index()] * self.energy_scale - self.lowest() * flow;
+        let q = (flow / on).clamp(reach.flow.min, reach.flow.max);
+        let top = reach.top(q).max(reach.head.min);
+        let z = (energy / flow.max(LINEAR)).clamp(reach.head.min, top);
+        Some((on, [q, z]))
+    }
+
+    /// `P ≤ α (x − outlet q) + a q + c · on`.
+    fn row(&self, plane: Plane) -> Inequality {
+        let s = self.power_scale;
+        let slope = plane.flow - plane.energy * self.lowest();
+        Inequality {
+            terms: vec![
+                (self.power, 1.),
+                (self.energy, -plane.energy * self.energy_scale / s),
+                (self.flow, -slope * self.flow_scale / s),
+                (self.on, -plane.on / s),
+            ],
+            upper: 0.,
+        }
+    }
+}
+
+impl Law for Power {
+    fn excess(&self, point: &[f64]) -> f64 {
+        self.running(point).map_or(0., |(on, [q, z])| {
+            let most = on * self.surface.power(q, z, self.limit);
+            point[self.power.index()] - most / self.power_scale
+        })
+    }
+
+    fn worth_at(&self, _: &[f64]) -> f64 {
+        self.price * self.hours * self.power_scale
+    }
+
+    fn initial(&self, energy: f64) -> Vec<Inequality> {
+        let reach = self.reach(None);
+        let tolerance = (energy / self.hours).max(PHYSICAL * self.power_scale);
+        let head = |q: f64| reach.top(q).max(reach.head.min);
+        let touch = |q: f64| {
+            let at = [q, head(q)];
+            self.surface.touching(&reach, self.limit, at, tolerance)
+        };
+        let height = |p: &Plane, q: f64| (p.energy * head(q) + p.flow) * q + p.on;
+        let planes = enclose(reach.flow, tolerance, touch, height);
+        planes.into_iter().map(|plane| self.row(plane)).collect()
+    }
+
+    fn rows(&self, point: &[f64], node: Option<&[Bounds]>, tolerance: f64) -> Vec<Inequality> {
+        let plane = self.running(point).and_then(|(_, at)| {
+            let (reach, tolerance) = (self.reach(node), tolerance.max(PHYSICAL) * self.power_scale);
+            self.surface.touching(&reach, self.limit, at, tolerance)
+        });
+        plane.map(|plane| self.row(plane)).into_iter().collect()
+    }
+
+    fn columns(&self) -> Vec<usize> {
+        let heads = [&self.source, &self.outlet.receiving].into_iter();
+        let heads = heads.flat_map(|x| x.form.coefficients.keys().copied());
+        heads.chain([self.flow.index()]).collect()
     }
 }
 
@@ -442,11 +617,13 @@ mod tests {
         let reach = Reach {
             flow,
             head: Bounds::new(gross, gross),
+            supply: gross,
             resistance: 0.,
-            others: 0.,
         };
         let power = surface.power(20., gross, unit.power.max);
-        let plane = surface.plane(&reach, unit.power.max, [0., 0.]).unwrap();
+        let plane = surface
+            .plane(&surface.within(&reach), unit.power.max, [0., 0.])
+            .unwrap();
         assert!(
             (0. ..1e-6).contains(&(plane.on - power)),
             "{} {power}",
@@ -465,8 +642,8 @@ mod tests {
         let reach = Reach {
             flow: unit.flow,
             head: Bounds::new(70., 128.),
+            supply: 128.,
             resistance: 0.002,
-            others: 3.,
         };
         let points = (0..=6).flat_map(|i| (0..=4).map(move |k| (i, k)));
         let points = points.map(|(i, k)| {
@@ -498,8 +675,8 @@ mod tests {
             let reach = Reach {
                 flow,
                 head: Bounds::new(70., 128.),
+                supply: 128.,
                 resistance: 0.002,
-                others: 3.,
             };
             let power = |q: f64, z: f64| {
                 unit.trial_power(q, z - unit.loss_factor * q * q)
@@ -510,7 +687,7 @@ mod tests {
                 let energy = (power(qc, zc + e) - power(qc, zc - e)) / (2. * e) / qc;
                 let slope = (power(qc + e, zc) - power(qc - e, zc)) / (2. * e) - energy * zc;
                 let plane = surface
-                    .plane(&reach, unit.power.max, [energy, slope])
+                    .plane(&surface.within(&reach), unit.power.max, [energy, slope])
                     .unwrap();
                 let mut nearest = f64::INFINITY;
                 for i in 0..=110 {
@@ -525,7 +702,6 @@ mod tests {
                         nearest = nearest.min(gap);
                     }
                 }
-                // Cells at the edge of the reachable heads extend past it.
                 assert!(nearest < 0.003 * unit.power.max, "{nearest} MW above");
             }
         }

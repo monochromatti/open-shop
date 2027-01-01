@@ -30,12 +30,12 @@
 
 use super::{
     curves::upper_envelope,
-    cuts::{EnergyRows, Supplied, TunnelStep, UnitRows, UnitStep},
+    cuts::{EnergyRows, Friction, Supplied},
     gates::{Branch, Gates, Position},
     hydraulics::Network,
-    local::{Argument, Curve, Law, Shape, Side},
-    passages::{End, PassageStep},
-    surface::{PowerSurface, Reach},
+    local::{Argument, Curve, Law, Relation, Shape, Side},
+    passages::PassageStep,
+    surface::{Outlet, Power, PowerSurface},
 };
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::model::PreparedTunnel;
@@ -49,7 +49,7 @@ use crate::{
     },
 };
 use oximo::prelude::*;
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::Arc};
 
 /// Flow in all open positions of a tunnel together, which may also be closed unless
 /// it is `always` open.
@@ -235,20 +235,18 @@ impl<'m> Network<'_, 'm> {
         variable!(model, tunnel_energy[e in 0..ne, t in 0..nt]);
         variable!(model, tunnel_loss[e in 0..ne, t in 0..nt] >= 0.);
         let stored = account.stored_energy()?;
-        let mut units: Vec<_> = (0..nu).map(|g| account.power_law(g)).collect();
-        let mut tunnels = Vec::new();
-        let mut passages = Vec::new();
+        let units: Vec<_> = (0..nu).map(|g| account.power_surface(g)).collect();
         for (t, &j) in mesh.interval.iter().enumerate() {
             let mut step = account.step(t, j)?;
-            for (g, rows) in units.iter_mut().enumerate() {
+            for (g, surface) in units.iter().enumerate() {
                 let (x, y) = (unit_energy[[g, t]], outlet_energy[[g, t]]);
-                account.draw(&mut step, g, x.into(), y.into(), rows)?;
+                account.draw(&mut step, g, x.into(), y.into(), surface.as_ref())?;
             }
             for e in 0..ne {
                 let (x, loss) = (tunnel_energy[[e, t]], tunnel_loss[[e, t]]);
                 let branches = &mut gates.branches[e][t];
-                passages.extend(account.passage(&step, e, branches, &gates.positions[e][j])?);
-                tunnels.extend(account.convey(&mut step, e, x.into(), loss.into(), branches)?);
+                account.passage(&step, e, branches, &gates.positions[e][j])?;
+                account.convey(&mut step, e, x.into(), loss.into(), branches)?;
             }
             for g in 0..nu {
                 account.deliver(&mut step, g);
@@ -266,14 +264,9 @@ impl<'m> Network<'_, 'm> {
             }
         }
         Ok(EnergyRows {
-            units,
-            tunnels,
-            passages,
-            hours: mesh.dt.clone(),
-            price: highest_price(problem),
-            flow_scale: master.flow_scale,
-            energy_scale: account.s,
             laws: account.laws.take(),
+            energy_scale: account.s,
+            hours: mesh.dt.iter().sum(),
         })
     }
 }
@@ -292,8 +285,7 @@ struct Account<'a, 'm> {
     /// Datum of each node's network.
     datum: Vec<f64>,
     s: f64,
-    /// Laws that get closer rows in the tree.
-    laws: RefCell<Vec<Law>>,
+    laws: RefCell<Vec<Box<dyn Law>>>,
 }
 
 /// The account of one hydraulic step.
@@ -411,8 +403,8 @@ impl<'a, 'm> Account<'a, 'm> {
 
     /// Keep a law. Planes around it are drawn once all laws are known, as they share
     /// the error that they may leave.
-    fn hold(&self, law: Law) {
-        self.laws.borrow_mut().push(law);
+    fn hold(&self, law: impl Law + 'static) {
+        self.laws.borrow_mut().push(Box::new(law));
     }
 
     /// Hold `y` on one side of `q h`.
@@ -424,7 +416,7 @@ impl<'a, 'm> Account<'a, 'm> {
         head: Head<'m>,
         side: Side,
     ) -> Result<(), Error> {
-        self.hold(Law {
+        self.hold(Relation {
             y: self.form(y)?,
             shape: Shape::Product {
                 flow: self.argument(q, flow)?,
@@ -462,9 +454,8 @@ impl<'a, 'm> Account<'a, 'm> {
         constraint!(self.model, y / s >= (q * h.range.min + least) / s);
     }
 
-    /// The power law of a generating unit over all heads and discharges it
-    /// can reach.
-    fn power_law(&self, g: usize) -> Option<UnitRows> {
+    /// The power of a generating unit over all heads and discharges it can reach.
+    fn power_surface(&self, g: usize) -> Option<Arc<PowerSurface>> {
         let problem = self.problem;
         let unit = &problem.case().system.units[g];
         if unit.mode != UnitMode::Generate {
@@ -481,23 +472,18 @@ impl<'a, 'm> Account<'a, 'm> {
                 flow = flow.hull(q);
             }
         }
-        (flow.max > 0.).then(|| UnitRows {
-            surface: PowerSurface::new(unit, flow, head),
-            power_scale: unit.power.max.max(1.),
-            outlet: Vec::with_capacity(problem.mesh.dt.len()),
-            steps: Vec::with_capacity(problem.mesh.dt.len()),
-        })
+        (flow.max > 0.).then(|| Arc::new(PowerSurface::new(unit, flow, head)))
     }
 
     /// Energy drawn by unit `g`: `x` above its lowest outlet and `y` below.
-    /// Without a power law, `x` is the whole flux at the source.
+    /// Without a power surface, `x` is the whole flux at the source.
     fn draw(
         &self,
         step: &mut Step<'m>,
         g: usize,
         drawn: Expr<'m>,
         outlet: Expr<'m>,
-        rows: &mut Option<UnitRows>,
+        surface: Option<&Arc<PowerSurface>>,
     ) -> Result<(), Error> {
         let (problem, model, s) = (self.problem, self.model, self.s);
         let (t, j) = (step.t, step.j);
@@ -508,7 +494,7 @@ impl<'a, 'm> Account<'a, 'm> {
         let q = self.network.flow[g][t];
         let (x, y) = (drawn * s, outlet * s);
         let from = step.head[source];
-        let Some(rows) = rows else {
+        let Some(surface) = surface else {
             model.fix(outlet, 0.)?;
             self.product(t, x, (q, flow), from, Side::Above)?;
             let top = flow.max * from.range.max.max(0.) / s;
@@ -575,29 +561,36 @@ impl<'a, 'm> Account<'a, 'm> {
         step.leaving[source] = step.leaving[source] + x + y;
 
         let discharge = problem.unit_discharge_bounds(g, j);
-        let runs = discharge.max > 0. && discharge.min <= discharge.max;
-        rows.outlet.push(lowest - self.datum[source]);
-        rows.steps.push(runs.then(|| {
-            let highest = self.domains[t][root].max - self.datum[source];
-            UnitStep {
-                power: id(self.master.power[[g, t]].into()),
-                flow: id(self.master.flow[[g, t]].into()),
-                on: id(self.master.on[[g, j]].into()),
-                energy: id(drawn),
-                reach: Reach {
-                    flow: discharge,
-                    head: Bounds::new(from.range.min - (behind.max - lowest), highest),
-                    resistance,
-                    others: 0.,
-                },
-                limit: limits.power.max,
-            }
-        }));
+        if discharge.max <= 0. || discharge.min > discharge.max {
+            return Ok(());
+        }
+        self.hold(Power {
+            surface: Arc::clone(surface),
+            power: id(self.master.power[[g, t]].into()),
+            flow: id(self.master.flow[[g, t]].into()),
+            on: id(self.master.on[[g, j]].into()),
+            energy: id(drawn),
+            source: self.argument(from.h, from.range)?,
+            outlet: Outlet {
+                passage: topology.plants[p].outlet.clone(),
+                receiving: self.elevation(step, target, receiving)?,
+                flow: plant_flow,
+            },
+            datum: self.datum[source],
+            range: discharge,
+            supply: self.domains[t][root].max - self.datum[source],
+            resistance,
+            limit: limits.power.max,
+            power_scale: problem.case().system.units[g].power.max.max(1.),
+            flow_scale: self.master.flow_scale,
+            energy_scale: s,
+            hours: problem.mesh.dt[t],
+            price: highest_price(problem),
+        });
         Ok(())
     }
 
     /// Energy entering tunnel `e` at its source and lost to friction in it.
-    /// Returns the friction law of each open gate position.
     fn convey(
         &self,
         step: &mut Step<'m>,
@@ -605,7 +598,7 @@ impl<'a, 'm> Account<'a, 'm> {
         entering: Expr<'m>,
         lost: Expr<'m>,
         branches: &mut [Branch<'m>],
-    ) -> Result<Vec<TunnelStep>, Error> {
+    ) -> Result<(), Error> {
         let (problem, model, s) = (self.problem, self.model, self.s);
         let t = step.t;
         let topology = &problem.data.topology;
@@ -615,7 +608,7 @@ impl<'a, 'm> Account<'a, 'm> {
             // A free fall leaves a reservoir like a commanded release.
             model.fix(entering, 0.)?;
             model.fix(lost, 0.)?;
-            return Ok(Vec::new());
+            return Ok(());
         }
         let from = step.head[a];
         let q = self.network.tunnel[e][t];
@@ -630,7 +623,7 @@ impl<'a, 'm> Account<'a, 'm> {
             // The water leaves for a river.
             model.fix(lost, 0.)?;
             step.leaving[a] = step.leaving[a] + x;
-            return Ok(Vec::new());
+            return Ok(());
         };
         let b = link.ends[1];
         let to = step.head[b];
@@ -652,8 +645,7 @@ impl<'a, 'm> Account<'a, 'm> {
         self.friction(step, e, (q, flow), lost, branches)
     }
 
-    /// Energy lost to friction in tunnel `e` at a flow. Returns the law of each open
-    /// gate position.
+    /// Energy lost to friction in tunnel `e` at a flow, in each open gate position.
     fn friction(
         &self,
         step: &Step<'m>,
@@ -661,7 +653,7 @@ impl<'a, 'm> Account<'a, 'm> {
         (q, flow): (Expr<'m>, Bounds),
         lost: Expr<'m>,
         branches: &mut [Branch<'m>],
-    ) -> Result<Vec<TunnelStep>, Error> {
+    ) -> Result<(), Error> {
         let (problem, model, s, t) = (self.problem, self.model, self.s, step.t);
         let link = problem.data.topology.tunnels[e].receiving_link();
         let [from, to] = link.expect("a tunnel to a node").ends.map(|n| step.head[n]);
@@ -686,11 +678,10 @@ impl<'a, 'm> Account<'a, 'm> {
         let several = branches.len() > 1;
         let supplied = self.supplied(e, step.j);
         let mut sum = self.network.zero;
-        let mut laws = Vec::new();
         for branch in branches {
             if largest.is_finite() {
                 let unit = self.network.head_unit;
-                self.hold(Law {
+                self.hold(Relation {
                     y: self.form(from.h - to.h)?,
                     shape: Shape::Curve {
                         curve: Curve::Friction(Bounds::new(
@@ -715,21 +706,24 @@ impl<'a, 'm> Account<'a, 'm> {
             sum = sum + share;
             branch.loss = Some(id(share));
             if branch.resistance > 0. {
-                laws.push(TunnelStep {
-                    t,
+                self.hold(Friction {
                     flow: id(branch.flow),
                     loss: id(share),
                     chosen: branch.chosen,
                     resistance: branch.resistance,
                     range: flow,
                     supplied: supplied.clone().filter(|_| branch.chosen.is_none()),
+                    flow_scale: self.master.flow_scale,
+                    energy_scale: s,
+                    hours: problem.mesh.dt[t],
+                    price: highest_price(problem),
                 });
             }
         }
         if several {
             constraint!(model, sum == lost);
         }
-        Ok(laws)
+        Ok(())
     }
 
     /// The open positions of a passage between the heads of this step.
@@ -739,27 +733,26 @@ impl<'a, 'm> Account<'a, 'm> {
         e: usize,
         branches: &mut [Branch<'m>],
         positions: &[Position],
-    ) -> Result<Vec<PassageStep>, Error> {
+    ) -> Result<(), Error> {
         let topology = &self.problem.data.topology;
         let tunnel = &topology.tunnels[e];
         let Some(passage) = tunnel.passage() else {
-            return Ok(vec![]);
+            return Ok(());
         };
         let source = self.end(step, tunnel.source())?;
         let (target, falls) = match tunnel {
             PreparedTunnel::Link(link) => (self.end(step, link.ends[1])?, false),
-            PreparedTunnel::Fall(_) => (End::at(passage.outlet_floor()), true),
+            PreparedTunnel::Fall(_) => (Argument::at(passage.outlet_floor()), true),
         };
         let highest = source.range.max.max(target.range.max);
         let wet = |branch: &&mut Branch<'m>| !falls || branch.range.max > 0.;
-        let result = branches.iter_mut().filter(wet).map(|branch| {
+        for branch in branches.iter_mut().filter(wet) {
             let openings = positions[branch.position].range;
             if !falls {
                 // No level in the passage exceeds those at its ends.
                 branch.resistance = passage.law(openings.max).least_loss(highest);
             }
-            PassageStep {
-                t: step.t,
+            self.hold(PassageStep {
                 flow: id(branch.flow),
                 chosen: branch.chosen,
                 range: branch.range,
@@ -767,14 +760,17 @@ impl<'a, 'm> Account<'a, 'm> {
                 source: source.clone(),
                 target: target.clone(),
                 falls,
-                passage: std::sync::Arc::clone(passage),
-            }
-        });
-        Ok(result.collect())
+                passage: Arc::clone(passage),
+                scale: self.master.flow_scale,
+                // The flow is worth its energy over the whole drop of the watercourse.
+                worth: self.worth(step.t) * self.s,
+            });
+        }
+        Ok(())
     }
 
     /// Elevation of node `n` with its range.
-    fn end(&self, step: &Step<'m>, n: usize) -> Result<End, Error> {
+    fn end(&self, step: &Step<'m>, n: usize) -> Result<Argument, Error> {
         let mut range = self.domains[step.t][n];
         if let Some(level) = self.network.mean_level.get(n) {
             range = Bounds::new(
@@ -790,10 +786,11 @@ impl<'a, 'm> Account<'a, 'm> {
                 )));
             }
         }
-        Ok(End {
-            level: self.form(step.head[n].h + self.datum[n])?,
-            range,
-        })
+        self.elevation(step, n, range)
+    }
+
+    fn elevation(&self, step: &Step<'m>, n: usize, range: Bounds) -> Result<Argument, Error> {
+        self.argument(step.head[n].h + self.datum[n], range)
     }
 
     /// Water that unit `g` delivers to a junction arrives with its head.
@@ -840,7 +837,7 @@ impl<'a, 'm> Account<'a, 'm> {
         corners.sort_unstable();
         corners.dedup();
         let volume = |k: usize| self.form(self.network.path_volume(self.problem, r, t, k));
-        self.hold(Law {
+        self.hold(Relation {
             y: self.form(h)?,
             shape: Shape::Curve {
                 curve: Curve::Level {
@@ -883,7 +880,7 @@ impl<'a, 'm> Account<'a, 'm> {
                     continue;
                 }
                 let v = self.network.storage[r][t] * (volume.max - volume.min) + volume.min;
-                self.hold(Law {
+                self.hold(Relation {
                     y: self.form((e * unit).into())?,
                     shape: Shape::Curve {
                         curve: stored.clone(),
