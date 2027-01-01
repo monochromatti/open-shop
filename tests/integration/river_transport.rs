@@ -255,6 +255,51 @@ fn pointwise_arrival_checks_a_trough_between_wave_knots() {
 }
 
 #[test]
+fn release_history_retains_arrivals_after_the_planning_horizon() {
+    let edges: Vec<_> = (0..=16).map(|i| i as f64 / 8.).collect();
+    let transport = RiverTransport::Distributed {
+        curves: vec![
+            DelayCurve::new(0., edges.clone(), vec![1. / 16.; 16]).unwrap(),
+            DelayCurve::new(40., edges, (1..=16).map(|i| i as f64 / 136.).collect()).unwrap(),
+        ],
+    };
+    let cells = 96;
+    let grid: Vec<_> = (0..=cells).map(|i| i as f64 / 4.).collect();
+    let release = (grid[cells - 1], grid[cells]);
+    let case = ScheduleCase::new(
+        HydroSystem {
+            reservoirs: vec![lake("Lake", flat(100.))],
+            boundaries: vec![sea(0.)],
+            rivers: vec![reach("Tail", "Lake", "Sea", transport.clone())],
+            ..Default::default()
+        },
+        grid,
+        vec![0.; cells],
+    );
+    let mut flow = vec![0.; cells];
+    flow[cells - 1] = 20.;
+    let problem = Problem::new(&case).unwrap();
+    let schedule = problem
+        .reconstruct(&Controls {
+            river_withdrawal: vec![flow],
+            ..Default::default()
+        })
+        .unwrap();
+    let history = problem.river_release_history(&schedule, "Tail").unwrap();
+    for offset in [0., 0.6, 1.5, 2.] {
+        let time = release.1 + offset;
+        let expected = transport
+            .arrival_rate(release, 20., time, TimeSide::Right)
+            .unwrap();
+        let actual = history.arrival_rate(time, TimeSide::Right).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-10,
+            "at {time}: {actual}, {expected}"
+        );
+    }
+}
+
+#[test]
 fn exact_transport_bounded_search_verifies_on_its_own_representation() {
     let (case, _) = unaveraged_step(1400.);
     let problem = Problem::new(&case).unwrap();

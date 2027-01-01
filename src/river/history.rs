@@ -108,7 +108,8 @@ impl PreparedProblem<'_> {
             .windows(2)
             .map(|w| wave.integral(w[0], w[1]).value(&columns) / (w[1] - w[0]))
             .collect();
-        let arrival = problem.routing.paths.arrival[r].values(&columns)?;
+        let law = &self.case().system.rivers[r].transport;
+        let arrival = problem.routing.paths.recorded_arrival(r, law, &columns)?;
         Ok(RiverReleaseHistory {
             grid,
             release,
