@@ -29,18 +29,19 @@
 //! of the master violates the physical law (cuts.rs).
 
 use super::{
-    curves::upper_envelope,
     cuts::{EnergyRows, Friction, Supplied},
     gates::{Branch, Gates, Position},
     hydraulics::Network,
     least_power::LeastPower,
     local::{Argument, Curve, Law, Relation, Shape, Side},
+    mean_level::{MeanLevel, Segment},
     passages::PassageStep,
     surface::{Power, PowerSurface},
 };
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::model::PreparedTunnel;
 use crate::numerics::accuracy::{LINEAR, PHYSICAL};
+use crate::river::TransferEquation;
 use crate::{
     Bounds, Error, PreparedProblem, StorageCurve, UnitMode,
     numerics::{LinearForm, VariableForm},
@@ -100,38 +101,6 @@ pub(super) fn column<'m>(model: &'m Model, range: Bounds) -> Result<Expr<'m>, Er
     variable!(model, auxiliary[k in next..=next]);
     model.set_bounds(auxiliary[[next]], range.min, range.max)?;
     Ok(auxiliary[[next]].into())
-}
-
-/// Lines `(volume, level, slope)` above the level curve on a volume range:
-/// the upper hull of a table, tangents to a concave parabola at the ends and at
-/// `x`, else the chord.
-pub(super) fn level_lines(curve: &StorageCurve, range: Bounds, x: f64) -> Vec<(f64, f64, f64)> {
-    let level = |v: f64| curve.trial_level(v);
-    if range.max <= range.min {
-        return vec![(range.min, level(range.min), 0.)];
-    }
-    if let StorageCurve::Polynomial {
-        reference_volume,
-        slope,
-        curvature,
-        ..
-    } = curve
-        && *curvature < 0.
-    {
-        return [range.min, x, range.max]
-            .map(|v| (v, level(v), slope + 2. * curvature * (v - reference_volume)))
-            .to_vec();
-    }
-    let knots = match curve {
-        StorageCurve::Table(table) => table.coordinates(),
-        StorageCurve::Polynomial { .. } => &[],
-    };
-    let inner = knots.iter().filter(|&&v| range.min < v && v < range.max);
-    let volumes = [range.min].into_iter().chain(inner.copied());
-    upper_envelope(volumes.chain([range.max]).map(|v| (v, level(v))))
-        .windows(2)
-        .map(|w| (w[0].0, w[0].1, (w[1].1 - w[0].1) / (w[1].0 - w[0].0)))
-        .collect()
 }
 
 /// Largest slope of the level curve on a volume range.
@@ -235,6 +204,7 @@ impl<'m> Network<'_, 'm> {
         variable!(model, outlet_energy[g in 0..nu, t in 0..nt] >= 0.);
         variable!(model, tunnel_energy[e in 0..ne, t in 0..nt]);
         variable!(model, tunnel_loss[e in 0..ne, t in 0..nt] >= 0.);
+        account.delayed_arrivals()?;
         let stored = account.stored_energy()?;
         let units: Vec<_> = (0..nu)
             .map(|g| [Side::Below, Side::Above].map(|side| account.power_surface(g, side)))
@@ -411,7 +381,6 @@ impl<'a, 'm> Account<'a, 'm> {
                 shape: Shape::Curve {
                     curve: Curve::Friction(Bounds::new(factor, factor)),
                     x: self.argument(q, flow)?,
-                    path: vec![],
                 },
                 chosen: None,
                 scale: unit,
@@ -774,7 +743,6 @@ impl<'a, 'm> Account<'a, 'm> {
                             branch.resistance_max,
                         )),
                         x: self.argument(branch.flow * branch.flow_scale, branch.range)?,
-                        path: vec![],
                     },
                     chosen: branch.chosen.map(|chosen| (chosen, drop)),
                     scale: unit,
@@ -907,8 +875,8 @@ impl<'a, 'm> Account<'a, 'm> {
                 }
                 let volume = self.network.storage[r][end] * (lake.storage.max - lake.storage.min)
                     + lake.storage.min;
-                let worth = self.form(self.drawn(r, t))?.scaled(self.worth(t));
-                let level = self.level(r, (volume, volumes), vec![], worth)?;
+                let moment = [(volume, volume, 1.)];
+                let level = self.level(r, &moment, volumes, (t, self.drawn(r, t)))?;
                 let unit = self.network.head_unit;
                 let here = (head.h + level.h - mean.h) / unit;
                 if limits.min > reach.min {
@@ -974,29 +942,22 @@ impl<'a, 'm> Account<'a, 'm> {
         terms: &[(usize, usize, f64)],
         through: Expr<'m>,
     ) -> Result<Head<'m>, Error> {
-        let mut corners: Vec<usize> = terms.iter().flat_map(|&(a, b, _)| [a, b]).collect();
-        corners.sort_unstable();
-        corners.dedup();
-        let volume = |k: usize| self.form(self.network.path_volume(self.problem, r, t, k));
-        let path = corners.into_iter().map(volume).collect::<Result<_, _>>()?;
-        let mean = self.network.path_mean(self.problem, r, t, terms);
+        let volume = |k: usize| self.network.path_volume(self.problem, r, t, k);
+        let segments = terms
+            .iter()
+            .map(|&(a, b, weight)| (volume(a), volume(b), weight));
         let volumes = self.network.storage_domain[r][t];
-        self.level(
-            r,
-            (mean, volumes),
-            path,
-            self.form(through)?.scaled(self.worth(t)),
-        )
+        self.level(r, &segments.collect::<Vec<_>>(), volumes, (t, through))
     }
 
-    /// Head of reservoir `r` at a volume, or its mean over a path of volumes. An error of
-    /// one metre is `worth` some income.
+    /// Mean head of reservoir `r` over segments of its volume path, each with its ends and
+    /// weight. An error is worth the energy of the flow that moves at it in a step.
     fn level(
         &self,
         r: usize,
-        (volume, volumes): (Expr<'m>, Bounds),
-        path: Vec<VariableForm>,
-        worth: VariableForm,
+        segments: &[(Expr<'m>, Expr<'m>, f64)],
+        volumes: Bounds,
+        (t, through): (usize, Expr<'m>),
     ) -> Result<Head<'m>, Error> {
         let (unit, zero) = (self.network.head_unit, self.datum[r]);
         let curve = &self.problem.case().system.reservoirs[r].level;
@@ -1006,31 +967,74 @@ impl<'a, 'm> Account<'a, 'm> {
             let h = self.network.zero + range.min;
             return Ok(Head { h, range });
         }
+        let whole: f64 = segments.iter().map(|&(_, _, weight)| weight).sum();
         if let StorageCurve::Polynomial {
             curvature: 0.,
             slope,
             ..
         } = curve
         {
-            let h = (volume - volumes.min) * *slope + range.min;
+            let mean = segments
+                .iter()
+                .fold(self.network.zero, |sum, &(a, b, weight)| {
+                    sum + (a + b) * (weight / whole / 2.)
+                });
+            let h = (mean - volumes.min) * *slope + range.min;
             return Ok(Head { h, range });
         }
         let h = column(self.model, Bounds::new(range.min / unit, range.max / unit))? * unit;
-        self.hold(Relation {
-            y: self.form(h)?,
-            shape: Shape::Curve {
-                curve: Curve::Level {
-                    curve: curve.clone(),
-                    zero,
-                },
-                x: self.argument(volume, volumes)?,
-                path,
-            },
-            chosen: None,
+        let segment = |&(a, b, weight): &(Expr<'m>, Expr<'m>, f64)| {
+            Ok(Segment {
+                ends: [self.form(a)?, self.form(b)?],
+                weight: weight / whole,
+            })
+        };
+        self.hold(MeanLevel {
+            head: self.form(h)?,
+            curve: curve.clone(),
+            zero,
+            volumes,
+            path: segments.iter().map(segment).collect::<Result<_, Error>>()?,
             scale: unit,
-            worth: worth.scaled(unit),
+            worth: self.form(through)?.scaled(self.worth(t) * unit),
         });
         Ok(Head { h, range })
+    }
+
+    /// Flows that arrive of releases into rivers whose delay depends on the flow.
+    fn delayed_arrivals(&self) -> Result<(), Error> {
+        let (problem, scale) = (self.problem, self.master.flow_scale);
+        let routing = &problem.routing;
+        let hours = problem.case().grid.windows(2).map(|t| t[1] - t[0]);
+        // The water is worth its energy over the whole drop of the watercourse.
+        let energy = hours.fold(0., f64::max) * WATER_WEIGHT * self.s;
+        for (k, transfer) in routing.transfers.iter().enumerate() {
+            let TransferEquation::Fraction { flow, fraction, .. } = transfer else {
+                continue;
+            };
+            if fraction.linear_coefficient().is_some() {
+                continue;
+            }
+            let (columns, zero) = (self.network.columns, self.network.zero);
+            let references = &fraction.references;
+            let reached = flow.bounds(&self.master.column_bounds);
+            let least = reached.min.max(references[0]);
+            let most = reached.max.min(references[references.len() - 1]);
+            self.hold(Relation {
+                y: self.form(columns[routing.discharges.len + k])?,
+                shape: Shape::Curve {
+                    curve: Curve::Arriving(Arc::clone(fraction)),
+                    x: self.argument(
+                        linear_expression(flow, columns, zero),
+                        Bounds::new(least, most.max(least)),
+                    )?,
+                },
+                chosen: None,
+                scale,
+                worth: VariableForm::constant(greatest_price(problem) * energy),
+            });
+        }
+        Ok(())
     }
 
     /// `Ψ(V[t]) / s` for each reservoir and hydraulic vertex.
@@ -1064,7 +1068,6 @@ impl<'a, 'm> Account<'a, 'm> {
                     shape: Shape::Curve {
                         curve: stored.clone(),
                         x: self.argument(v, range)?,
-                        path: vec![],
                     },
                     chosen: None,
                     scale: unit,

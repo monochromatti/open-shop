@@ -255,11 +255,15 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
 | Pump with a loss in its outlet | 0.69 % | 0.01 %, 0.1 s | both |
 | Pump into a junction | 0.71 % | 0.01 %, 0.2 s | head of water delivered to a junction |
 | Least level at a junction | 0.99 % | 0.01 %, 0.1 s | head at the ends of a step, not only its mean |
-| River delay that depends on flow | 0.92 % | 0.92 % | open |
+| River delay that depends on flow | 0.92 % | 0.025 %, 5 s | arriving part of a release, mean level |
+| Fixed river delay, small curved lake | 0.021 % | 0.01 %, 0.6 s | mean level of a lake |
 | Capacity reserves | 7.6 % | 7.6 % | open |
 
 - The level behind the machines is now a head of its own. The outlet links it to the
   receiving node by the law of a tunnel or passage.
+- The mean level of a curved lake was compared with the level at its mean volume. The two
+  differ while the volume moves, so the tree went on dividing for an error that was none.
+  The law now follows the path of the volume, and its planes meet the mean over the path.
 - A first version held power from below with the least of `1/η` over the ranges. Its
   error shrinks in proportion to the width, and a case with negative prices that had closed
   in 1.9 s stayed at 0.14 %: the tree had to divide the ranges of many nodes near the

@@ -5,8 +5,9 @@
 //!
 //! ```text
 //!   product, curve     here
+//!   mean level         mean_level.rs
 //!   lost energy        cuts.rs
-//!   unit power         surface.rs
+//!   unit power         surface.rs, least_power.rs
 //!   passage            passages.rs
 //! ```
 //!
@@ -14,9 +15,9 @@
 //!
 //! ```text
 //!   product     y ≤ q h  or  y ≥ q h     flow times head
-//!   curve       y = z(v)                 level of a lake
-//!               y = Ψ(v)                 energy stored in it
+//!   curve       y = Ψ(v)                 energy stored in it
 //!               y = R q|q|               friction, with R in a range
+//!               y = q w(q)               part of a release that arrives in some hours
 //! ```
 //!
 //! Over given ranges of its arguments it lies between planes `y − a·x ∈ [b, c]`:
@@ -27,8 +28,7 @@
 //! again and again closes the distance to the physics.
 
 use super::cuts::{Cut, Inequality};
-use super::energy::level_lines;
-use super::relaxation::{storage_residual_bounds, tunnel_residual_bounds};
+use super::relaxation::tunnel_residual_bounds;
 use super::scip::{LocalCut, Node};
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::{
@@ -36,8 +36,10 @@ use crate::numerics::{
     accuracy::{LINEAR, PHYSICAL, ROUNDING},
     enclose,
 };
+use crate::river::transport::ReleaseFraction;
 use crate::{Bounds, StorageCurve};
 use oximo::expr::VarId;
+use std::sync::Arc;
 
 /// A physical law and the planes around it.
 pub(super) trait Law: Send + Sync {
@@ -161,8 +163,6 @@ pub(super) enum Side {
 
 #[derive(Clone, Debug)]
 pub(super) enum Curve {
-    /// Level above the elevation `zero` at a volume.
-    Level { curve: StorageCurve, zero: f64 },
     /// Energy `∫ (level − zero) dv` from the volume `start`, m³ · m.
     Stored {
         curve: StorageCurve,
@@ -171,16 +171,14 @@ pub(super) enum Curve {
     },
     /// Loss of head at a flow, for a range of resistances.
     Friction(Bounds),
+    /// Flow that arrives of a release, if its delay depends on the flow.
+    Arriving(Arc<ReleaseFraction>),
 }
 
 impl Curve {
     /// Values that `y` may take at `x`.
     pub fn at(&self, x: f64) -> Bounds {
         match self {
-            Self::Level { curve, zero } => {
-                let level = curve.trial_level(x) - zero;
-                Bounds::new(level, level)
-            }
             Self::Stored { curve, zero, start } => {
                 let energy = (x - start) * (curve.trial_mean_level(*start, x) - zero);
                 Bounds::new(energy, energy)
@@ -188,6 +186,10 @@ impl Curve {
             Self::Friction(r) => {
                 let (a, b) = (r.min * x * x.abs(), r.max * x * x.abs());
                 Bounds::new(a.min(b), a.max(b))
+            }
+            Self::Arriving(part) => {
+                let flow = part.data(x).value;
+                Bounds::new(flow, flow)
             }
         }
     }
@@ -208,20 +210,6 @@ impl Curve {
         let Bounds { min, max } = range;
         let secant = |a: f64, b: f64| if max > min { (b - a) / (max - min) } else { 0. };
         match self {
-            Self::Level { curve, zero } => {
-                let (low, high) = (curve.trial_level(min), curve.trial_level(max));
-                let slope = secant(low, high);
-                let error = storage_residual_bounds(curve, range, min, low, slope);
-                let least = error.min + low - zero - slope * min;
-                let above = level_lines(curve, range, x)
-                    .into_iter()
-                    .map(|(v, h, slope)| {
-                        let most = h - zero - slope * v;
-                        (slope, Bounds::new(f64::NEG_INFINITY, most))
-                    });
-                let below = (slope, Bounds::new(least, f64::INFINITY));
-                above.chain([below]).collect()
-            }
             // Tangents, and last the chord.
             Self::Stored { .. } => {
                 let (a, b) = (self.at(min).max, self.at(max).max);
@@ -230,6 +218,16 @@ impl Curve {
                 let chord = Bounds::new(f64::NEG_INFINITY, a - slope * min + pad);
                 let tangents = [min, x, max].into_iter().filter_map(|v| self.tangent(v));
                 tangents.chain([(slope, chord)]).collect()
+            }
+            Self::Arriving(part) => {
+                let pad = LINEAR * max.max(1.);
+                let tangents = [min, x, max].map(|q| part.data(q).gradient[0]);
+                let secant = secant(part.data(min).value, part.data(max).value);
+                let lines = tangents.into_iter().chain([secant]).map(|slope| {
+                    let range = part.affine_residual_bounds_on(slope, range);
+                    (slope, Bounds::new(range.min - pad, range.max + pad))
+                });
+                lines.collect()
             }
             // The secant, and tangents at `x` and where a tangent passes through
             // the curve at the far end `q` of the range: at `(1 − √2) q`.
@@ -259,8 +257,6 @@ pub(super) enum Shape {
     Curve {
         curve: Curve,
         x: Argument,
-        /// What `x` passes through if it is a mean over a straight path.
-        path: Vec<VariableForm>,
     },
 }
 
@@ -302,13 +298,8 @@ impl Relation {
                 };
                 corners.map(plane).into()
             }
-            Shape::Curve { curve, x, path } => {
-                let corners = path.iter().map(|form| {
-                    let (form, range) = (form.clone(), x.range);
-                    Argument { form, range }.within(node)
-                });
-                let hull = corners.reduce(Bounds::hull);
-                let range = hull.unwrap_or_else(|| x.within(node));
+            Shape::Curve { curve, x } => {
+                let range = x.within(node);
                 let middle = (range.min + range.max) / 2.;
                 let at = point.map_or(middle, |point| x.form.value(point));
                 let lines = curve.lines(range, at.clamp(range.min, range.max));
@@ -384,6 +375,14 @@ impl Law for Relation {
     /// Only the planes of stored energy look at `energy`. What an error in head is worth
     /// depends on the flow, which only a solution tells.
     fn initial(&self, energy: f64) -> Vec<Inequality> {
+        if let Shape::Curve {
+            curve: Curve::Arriving(_),
+            ..
+        } = self.shape
+        {
+            // The water balance holds these planes.
+            return vec![];
+        }
         let Shape::Curve {
             curve: curve @ Curve::Stored { .. },
             x,
@@ -451,7 +450,6 @@ mod tests {
         let curve = |curve, min, max| Shape::Curve {
             curve,
             x: argument(1, min, max),
-            path: vec![],
         };
         let mut shapes = vec![
             product(Side::Below),
@@ -460,16 +458,12 @@ mod tests {
         ];
         for lake in [table, bent] {
             let (zero, start) = (45., 20.);
-            let level = Curve::Level {
-                curve: lake.clone(),
-                zero,
-            };
             let stored = Curve::Stored {
                 curve: lake,
                 zero,
                 start,
             };
-            shapes.extend([curve(level, 0., 100.), curve(stored, 0., 100.)]);
+            shapes.push(curve(stored, 0., 100.));
         }
         let mut next = spread();
         for shape in shapes {
