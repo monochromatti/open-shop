@@ -706,4 +706,32 @@ mod tests {
             }
         }
     }
+
+    /// Around any operating point the lowest plane approaches the power as the
+    /// discharges and heads for which it is drawn shrink.
+    #[test]
+    fn planes_meet_the_power_in_narrow_ranges() {
+        for generator in [false, true] {
+            let unit = table_unit(generator);
+            let surface = PowerSurface::new(&unit, unit.flow, Bounds::new(60., 130.));
+            let limit = 40.;
+            for (q, z) in [(9.3, 75.), (15.1, 101.7), (22., 100.), (28.4, 118.)] {
+                let mut last = f64::INFINITY;
+                for width in [1., 1e-1, 1e-2, 1e-3] {
+                    let reach = Reach {
+                        flow: Bounds::new(q - width, q + width),
+                        head: Bounds::new(z - width, z + width),
+                        supply: z + width,
+                        resistance: 0.,
+                    };
+                    let plane = surface.touching(&reach, limit, [q, z], 1e-9).unwrap();
+                    let above = (plane.energy * z + plane.flow) * q + plane.on;
+                    let gap = above - surface.power(q, z, limit);
+                    assert!(gap >= 0. && gap <= last, "{q} {z} {width}: {gap} {last}");
+                    last = gap;
+                }
+                assert!(last < 1e-4, "{q} {z}: {last} MW");
+            }
+        }
+    }
 }

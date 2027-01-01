@@ -22,9 +22,11 @@
 //! best but ends nothing.
 //!
 //! No approximation is refined beyond the requested gap. All laws together may
-//! overstate income by a share of it, and each law by an equal part. A plan
-//! leaves the tree once it breaks no law by more, at once if no gap was asked for
-//! or if another left with a bound as high. Local dispatch does not prove that the
+//! overstate income by a share of it, and each law by an equal part. An error
+//! can be worth more than that through a limit, so if the bound of a plan is still
+//! too high then, its errors are reduced as far as accuracy allows. It leaves the
+//! tree after that, or at once if no gap was asked for or if another left with a
+//! bound as high. Local dispatch does not prove that the
 //! plan has no better flows, so the bound of its node then stays in the reported
 //! upper bound.
 
@@ -222,7 +224,15 @@ impl State {
         let unit = self.objective.unit;
         let income = best.on_case.map_or(bound * unit, CaseIncome::income);
         let budget = budget(self.goal.gap, income);
-        if (self.cutting).another(node.number(), bound, budget / unit)
+        let least = budget / unit;
+        let undecided = node.decide(self.columns.decisions());
+        // The result is no closer than the bound of a plan that left the tree.
+        let divides = undecided.is_none() && self.goal.tighten && bound > self.removed;
+        // An error can be worth more than its energy, through a limit. Once none exceeds
+        // its part and the bound still does not do, all of them count.
+        let settled = divides && self.exceeded(&node, budget).next().is_none();
+        let budget = if settled { 0. } else { budget };
+        if (self.cutting).another(node.number(), bound, least)
             && let Some(handled) = self.cut(solver, &node, budget)?
         {
             return Ok(handled);
@@ -230,7 +240,6 @@ impl State {
 
         // Plans seen on the way are valued whether or not their node still
         // overstates the stored energy.
-        let undecided = node.decide(self.columns.decisions());
         if undecided.is_none() {
             self.dispatcher.submit(self.columns.exact(x));
         } else if let Some(program) = &self.program
@@ -242,7 +251,7 @@ impl State {
         if let Some(target) = target
             && node.is_root()
             && Instant::now() < self.narrow_until
-            && (self.narrowing).another(target, bound, budget / unit)
+            && (self.narrowing).another(target, bound, least)
         {
             self.cutting = Rounds::NONE;
             if let Some(handled) = self.narrow(&solver.context, &node, (budget, target))? {
@@ -252,11 +261,7 @@ impl State {
         if let Some(handled) = undecided {
             return Ok(handled);
         }
-        // The result is no closer than the bound of a plan that left the tree.
-        if self.goal.tighten
-            && bound > self.removed
-            && let Some(column) = self.division(&node, budget)
-        {
+        if divides && let Some(column) = self.division(&node, budget) {
             return node.halve(&mut solver.context, column);
         }
         self.leave(&solver.context, &node, bound)
