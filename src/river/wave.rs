@@ -3,6 +3,8 @@
 use super::order_times;
 use crate::{Error, RiverTransport, TimeSide, numerics::LinearForm};
 
+mod held;
+
 /// A piecewise-polynomial river flow in m³/s, zero outside its time support.
 /// Knots are in hours. Between knots, the polynomial is stored in the
 /// Bernstein basis on that interval: this permits restricting and integrating

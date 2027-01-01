@@ -61,8 +61,8 @@ impl ReleaseSeries {
 }
 
 pub(crate) enum TransferEquation {
-    /// An affine intermediate river flow (m³/s) shared across downstream reaches or transfers.
-    Linear { flow: LinearForm },
+    /// An affine intermediate rate or change in rate (m³/s), shared by several rows.
+    Linear { flow: LinearForm, nonnegative: bool },
     /// A reference-flow share of a dispersed release, in upstream-to-downstream order.
     Fraction {
         flow: LinearForm,
@@ -341,7 +341,7 @@ impl Routing {
         assert_eq!(columns.len(), self.discharges.len);
         for e in &self.transfers {
             let value = match e {
-                TransferEquation::Linear { flow } => flow.value(&columns),
+                TransferEquation::Linear { flow, .. } => flow.value(&columns),
                 TransferEquation::Fraction { flow, fraction, .. } => {
                     fraction.data(flow.value(&columns)).value
                 }
@@ -378,7 +378,10 @@ fn reference_fluxes(
             // and the remainder flux does not re-expand upstream terms.
             if references.len() > 1 && q.coefficients.len() > 2 {
                 let index = discharges + transfers.len();
-                transfers.push(TransferEquation::Linear { flow: q.clone() });
+                transfers.push(TransferEquation::Linear {
+                    flow: q.clone(),
+                    nonnegative: true,
+                });
                 *q = LinearForm::variable(index, 1.);
             }
             let mut columns = Vec::new();

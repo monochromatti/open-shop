@@ -309,7 +309,7 @@ fn restrict_flow<'a>(
                 known
             } else {
                 let (flow, fraction) = match &routing.transfers[i - routing.discharges.len] {
-                    TransferEquation::Linear { flow } => (flow, None),
+                    TransferEquation::Linear { flow, .. } => (flow, None),
                     TransferEquation::Fraction { flow, fraction, .. } => (flow, Some(&**fraction)),
                 };
                 let q = restrict_flow(

@@ -122,6 +122,10 @@ pub(super) fn build(
             emitted,
             &reach.transport,
             &layout.river_arrival(i).grid,
+            !topology
+                .rivers
+                .iter()
+                .any(|next| next.upstream.contains(&i)),
             columns.len,
             &mut transfers,
             deadline,
@@ -242,6 +246,7 @@ fn route(
     emitted: RiverWave,
     law: &RiverTransport,
     observations: &[f64],
+    terminal: bool,
     primary: usize,
     transfers: &mut Vec<super::TransferEquation>,
     deadline: Deadline,
@@ -259,6 +264,17 @@ fn route(
         };
         let flux = super::reference_fluxes(law, &mut series, primary, transfers);
         let mut transit = vec![LinearForm::default(); observations.len()];
+        // Only use lifted blocks where the wave will not be projected into a
+        // later reach: a change of affine coordinates at a block seam is not
+        // a jump in the physical arrival rate.
+        let share = terminal
+            && flux.len() >= 96
+            && curves
+                .iter()
+                .map(|curve| curve.weights().len())
+                .sum::<usize>()
+                >= 32;
+        let mut tagged = Vec::new();
         let mut arrivals = Vec::new();
         for (k, curve) in curves.iter().enumerate() {
             deadline.check()?;
@@ -269,13 +285,32 @@ fn route(
                 &series.grid,
                 flux.iter().map(|row| row[k].clone()),
             )?;
-            arrivals.push(wave.routed(&kernel)?);
             for (v, &t) in transit.iter_mut().zip(observations) {
                 v.add_scaled(&wave.inventory(t, &kernel), 1.);
             }
+            if share {
+                tagged.push((wave, curve));
+            } else {
+                arrivals.push(wave.routed(&kernel)?);
+            }
         }
         let release = RiverWave::from_affine_releases(&series.grid, series.rates)?;
-        let arrival = RiverWave::sum(&arrivals.iter().map(|w| (1., w)).collect::<Vec<_>>())?;
+        let arrival = if share {
+            let span = [observations[0], *observations.last().unwrap()];
+            RiverWave::routed_held(&tagged, span, deadline, |flow| {
+                if flow.coefficients.len() < 3 {
+                    return flow;
+                }
+                let index = primary + transfers.len();
+                transfers.push(super::TransferEquation::Linear {
+                    flow,
+                    nonnegative: false,
+                });
+                LinearForm::variable(index, 1.)
+            })?
+        } else {
+            RiverWave::sum(&arrivals.iter().map(|w| (1., w)).collect::<Vec<_>>())?
+        };
         Ok((release, arrival, transit))
     } else {
         let arrival = emitted.routed(law)?;
