@@ -204,6 +204,43 @@ the middle of the week (hour 84) at which the March program still earns more tha
 Better multipliers would therefore help only at Totak and Venemo, and Venemo does not matter for the gap. The rest of the ranges must be divided, as
 a tree does. These tests do not show how many divisions a week needs.
 
+### Splitting a week into blocks of steps with priced volumes
+
+If each cut between two blocks of steps puts a price on the volume of every lake, the blocks can be bounded apart, and the sum of their bounds
+holds for the whole horizon at any prices (weak duality). We tested blocks that start at hour 72 of the two Tokke–Vinje
+weeks. Rivers have no delay there. The prices are those of the linear program of the week, which agree
+on both sides of the cut. Starting volumes were free within the ranges of that program. Initial on/off states were held at the
+schedule, so these numbers are slightly too small for a valid bound.
+
+The excess is the bound less what the schedule of the week earns in the same hours, with the water priced. Per hour, it can be
+compared with the whole March week, whose excess is 272 per hour (2.72%).
+
+| Steps in the block, March | Starting volumes | Seconds | Excess per hour |
+| --- | --- | ---: | ---: |
+| 6 | Free | 300 | 281 |
+| 12 | Free | 300 | 222 |
+| 24 | Free | 300 | 250 |
+| 48 | Free | 50 | 277 |
+| 96 of 15 minutes | Free | 70 | 273 |
+| 12 | Free | 50 | 232 |
+| 12 | Free but Vinjevatn | 50 | 227 |
+| 12 | Free but Totak, Våmarvatn and Venemo | 50 | 166 |
+| 12 | Free but these four, Førsvatn and Bordalsvatn | 50 | 127 |
+| 12 | Fixed | 100 | 59 |
+| 24 | Fixed | 100 | 123 |
+
+- Blocks alone gain at most a fifth on the whole week, and six times the time lowers the excess by only 5–7%. The same 24
+  steps of April had a gap of 0.40% with fixed and 1.85% with free starting volumes after 50 seconds, as shares of the income of the block.
+- We expected free starting volumes to cost much, and they do: four times the excess for 12 steps. We also expected longer
+  blocks to do better, which they did not in this time.
+- Better schedules for the same prices explain little: the best found earn 22 per hour more than the schedule in
+  blocks of 12 and 24 steps, and 91 in blocks of 6. That part cannot close at these prices.
+- Totak, Våmarvatn and Venemo matter most among the starting volumes. Vinjevatn, our first choice to divide, hardly matters.
+- Quarter-hour steps behave like hourly steps over the same hours.
+
+With an end value that is linear in volume, the library values flows, not volumes. A free starting volume
+must therefore be priced at the difference between the prices at the start and the end of the block.
+
 ### Closing the gap of single days
 
 Every plan near the optimum used to be dispatched long before the time limit, after which
