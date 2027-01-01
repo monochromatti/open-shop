@@ -112,11 +112,12 @@ impl<'m> Master<'m> {
             self.zero,
             |r| {
                 let lake = &problem.case().system.reservoirs[r];
-                (self.storage[[r, end]] * (lake.storage.max - lake.storage.min)
-                    + (lake.storage.min - lake.initial_storage))
-                    .into()
+                let change = self.storage[[r, end]] * (lake.storage.max - lake.storage.min)
+                    + (lake.storage.min - lake.initial_storage);
+                linear_expression(&problem.river_water(r, true), &self.columns, change.into())
             },
             |_| 0.,
+            |r| problem.river_water(r, false).constant,
         )?;
         Ok(scalar + income)
     }

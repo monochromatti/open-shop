@@ -43,8 +43,23 @@ pub(crate) const ROUNDING: f64 = 64. * f64::EPSILON;
 /// Share of the requested gap that one kind of approximation may use.
 pub(crate) const GAP_SHARE: f64 = 0.1;
 
-/// Income that one kind of approximation may overstate. It cannot be
-/// resolved below the accuracy of the limits.
-pub(crate) fn budget(gap: f64, income: f64) -> f64 {
-    (GAP_SHARE * gap).max(PHYSICAL) * income.abs()
+/// Distance between bound and income at which a search may stop: the larger of a share
+/// of the income and an amount.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GapTarget {
+    pub relative: f64,
+    /// In the case currency.
+    pub absolute: f64,
+}
+
+impl GapTarget {
+    pub fn allowed(self, income: f64) -> f64 {
+        (self.relative * income.abs()).max(self.absolute)
+    }
+
+    /// Income that one kind of approximation may overstate. It cannot be
+    /// resolved below the accuracy of the limits.
+    pub fn budget(self, income: f64) -> f64 {
+        ((GAP_SHARE * self.relative).max(PHYSICAL) * income.abs()).max(GAP_SHARE * self.absolute)
+    }
 }

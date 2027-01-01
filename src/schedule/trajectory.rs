@@ -370,21 +370,35 @@ fn objective_components(
         }
     }
     for r in 0..case.system.rivers.len() {
-        result.transit_value += terminal.transit[r]
-            * (*schedule.river_storage[r].last().unwrap() - schedule.river_storage[r][0]);
+        if terminal.river_is_grouped(r) {
+            continue;
+        }
+        let end = *schedule.river_storage[r].last().unwrap();
+        result.transit_value += terminal.transit[r] * (end - schedule.river_storage[r][0]);
+        result.remaining_water_value += terminal.transit[r] * end;
     }
     for (r, reservoir) in case.system.reservoirs.iter().enumerate() {
         if terminal.grouped[r] {
             continue;
         }
-        result.reservoir_value += reservoir.water_value
-            * (values.storage[r][case.intervals()] - reservoir.initial_storage);
+        let end = values.storage[r][case.intervals()];
+        result.reservoir_value += reservoir.water_value * (end - reservoir.initial_storage);
+        result.remaining_water_value += reservoir.water_value * end;
     }
-    result.terminal_income = terminal.evaluate(|r| {
-        values.storage[r][case.intervals()] - case.system.reservoirs[r].initial_storage
-    });
+    let river_water = |r: usize, row: fn(&[f64]) -> f64| -> f64 {
+        let arriving = terminal.arriving(r);
+        arriving.map(|e| row(&schedule.river_storage[e])).sum()
+    };
+    result.terminal_income = terminal.evaluate(
+        |r| {
+            values.storage[r][case.intervals()] - case.system.reservoirs[r].initial_storage
+                + river_water(r, |water| water[water.len() - 1])
+        },
+        |r| river_water(r, |water| water[0]),
+    );
     for group in &result.terminal_income {
         result.reservoir_value += group.change;
+        result.remaining_water_value += group.end_value;
     }
     result
 }

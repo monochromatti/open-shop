@@ -47,13 +47,17 @@ pub fn volume_water_value(
 /// revenue. Inventory values measure changes over the scheduling horizon.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ObjectiveComponents {
-    /// The changes for these groups are included in reservoir_value.
+    /// The changes for these groups are included in reservoir_value, also those of
+    /// river water that the groups value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_income: Vec<crate::TerminalIncome>,
     /// Generation revenue less the cost of electricity used for pumping.
     pub energy_revenue: f64,
     pub reservoir_value: f64,
     pub transit_value: f64,
+    /// Value of all water left at the end, and not its change. Cuts state it with
+    /// their constants. Constant water values count from an empty reservoir or river.
+    pub remaining_water_value: f64,
     pub reserve_revenue: f64,
     pub reserve_shortfall_cost: f64,
     /// Costs of starting and of stopping units, plants and rivers.
@@ -72,6 +76,16 @@ impl ObjectiveComponents {
             - self.gate_adjustment_cost
             - self.limit_cost
             - self.reserve_shortfall_cost
+    }
+
+    /// Income during the horizon plus the value of all water left at its end.
+    ///
+    /// `total` counts the change in the value of water. Its optima from different
+    /// initial volumes or cut tables therefore have different zeros, while these
+    /// incomes can be compared and averaged, as
+    /// [`crate::StorageSamples::value`] needs.
+    pub fn income_to_go(&self) -> f64 {
+        self.total() - self.reservoir_value - self.transit_value + self.remaining_water_value
     }
 }
 

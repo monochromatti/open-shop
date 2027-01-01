@@ -281,6 +281,24 @@ def test_cut_table_states_marginal_values() -> None:
     }
 
 
+def test_sampled_incomes_become_cuts() -> None:
+    # The slope rises after 2 hm³, so the line from 1 to 4 hm³ passes 5,000 above.
+    found = op.cuts_from_incomes(lake.storage, {4e6: 70e3, 1e6: 40e3, 2e6: 45e3})
+    assert found.excess == {1e6: 0.0, 2e6: pytest.approx(5e3), 4e6: 0.0}
+    (group,) = lowered(valued(found.value, upper_value=0.0))["terminal_values"]
+    (cut,) = group["slices"][0]["cuts"]
+    assert cut["rhs"] == pytest.approx(30e3)
+    assert cut["storage"]["Lake"]["value_per_mm3"] == pytest.approx(10e3)
+    with pytest.raises(op.InputError, match="at least two volumes"):
+        op.cuts_from_incomes(lake.storage, {1e6: 40e3})
+
+
+def test_a_constant_is_part_of_the_income_to_go() -> None:
+    stated = lowered(valued(500.0 + 0.03 * lake.storage, upper_value=0.0))
+    (group,) = stated["terminal_values"]
+    assert group["slices"][0]["cuts"][0]["rhs"] == 500.0
+
+
 def _plain(value: Any) -> Any:
     """Without order of objects, defaults of the core and rounding."""
     if isinstance(value, dict):

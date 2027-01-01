@@ -10,6 +10,15 @@ mod terminal;
 pub use terminal::{
     BindingCut, PriceSlice, StorageCoefficient, TerminalIncome, TerminalValueGroup, WaterValueCut,
 };
+mod future;
+pub use future::{
+    FutureError, FutureValue,
+    chain::Outlook,
+    cuts::{SampledIncome, StorageSamples},
+    forecast::DayForecast,
+    persistence::{Morning, Persistence, Reliability},
+    value_future,
+};
 mod hydraulics;
 mod model;
 mod numerics;
@@ -141,6 +150,10 @@ pub struct SolveOptions {
     /// ends outside the gap still returns its schedule, so check
     /// [`Solution::bound`].
     pub max_relative_gap: Option<f64>,
+    /// Stop once the bound is within this amount, in the case currency. With both
+    /// gaps, either is enough. An amount suits solves whose incomes are averaged,
+    /// because the objective of a single day can be near zero.
+    pub max_absolute_gap: Option<f64>,
     /// Whether the search may change unit on/off states (`Case`) or holds the
     /// starting schedule's unit commitment fixed (`ScheduleUnitCommitment`).
     pub scope: BoundScope,
@@ -154,6 +167,7 @@ impl Default for SolveOptions {
         Self {
             time_limit: 60.0,
             max_relative_gap: None,
+            max_absolute_gap: None,
             scope: BoundScope::Case,
             max_iterations: 1000,
             tolerance: numerics::accuracy::EQUATION,
@@ -165,12 +179,9 @@ impl Default for SolveOptions {
 impl SolveOptions {
     fn validate(&self) -> Result<(), Error> {
         self.time_accuracy.validate()?;
-        if let Some(gap) = self.max_relative_gap
-            && (!gap.is_finite() || gap < 0.0)
-        {
-            return Err(Error::Input(
-                "relative gap must be finite and nonnegative".into(),
-            ));
+        let gaps = [self.max_relative_gap, self.max_absolute_gap];
+        if (gaps.iter().flatten()).any(|gap| !gap.is_finite() || *gap < 0.0) {
+            return Err(Error::Input("gaps must be finite and nonnegative".into()));
         }
         if !self.time_limit.is_finite()
             || self.time_limit <= 0.0

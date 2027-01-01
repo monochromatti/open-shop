@@ -58,14 +58,8 @@ pub(super) fn build(
         deadline.check()?;
         let reach = &system.rivers[i];
         let river = &topology.rivers[i];
-        let duration = match &reach.transport {
-            RiverTransport::Fixed { delay } => *delay,
-            RiverTransport::Distributed { curves } => curves
-                .iter()
-                .map(|curve| *curve.edges().last().unwrap())
-                .fold(0., f64::max),
-        };
-        delay[i] = duration + river.upstream.iter().map(|&j| delay[j]).fold(0., f64::max);
+        delay[i] = reach.transport.longest_delay()
+            + river.upstream.iter().map(|&j| delay[j]).fold(0., f64::max);
         let base = &layout.river_emission(i).grid;
         let local = RiverWave::from_affine_releases(
             base,

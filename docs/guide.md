@@ -165,6 +165,8 @@ match solution.bound.as_ref().map(|bound| bound.gap) {
 }
 ```
 
+`max_absolute_gap` asks for an amount in the case currency instead. With both, either is enough.
+
 The gap is `(upper_bound - value) / max(1, abs(value))`, where `value` is
 `gap.objective`, the income of the schedule's controls on the time steps of the
 case. The solution holds the best verified schedule even outside the gap, and the
@@ -284,12 +286,15 @@ partition, and machine energy uses the intersections of its endpoint cells.
 Automatic refinement operates on these local partitions; all water volumes
 and operating decisions remain coupled in one nonlinear optimization.
 
-## Economic accounting
+## Plan before uncertain days
 
-`problem.objective_components(&schedule)?` recomputes energy revenue, inventory
-value and each cost from the schedule arrays and prepared operating inputs.
-Its `total()` gives the objective in the case's currency. Reconstruction and
-finer replay are separate physical checks.
+`value_future` finds what the water left tonight will earn from forecasts of the days ahead. See
+[uncertain days ahead](watercourse.md#uncertain-days-ahead).
+
+`remaining_water_value` is the value of all water left at the end, and `income_to_go()`
+the income of the horizon plus that value. The total counts changes in the value of water,
+so it cannot be compared between solves that start from different volumes. The income to
+go can. [Cuts from sampled incomes](watercourse.md#cuts-from-sampled-incomes) needs it.
 
 `energy_conversion_factor(head, efficiency)?` gives MWh per m³ at a supplied
 reference head and combined efficiency. `volume_water_value(price, factor,

@@ -12,7 +12,7 @@ use super::{
     program::Program,
     search::{order_equal_units, search},
 };
-use crate::numerics::accuracy::{GAP_SHARE, LINEAR, budget};
+use crate::numerics::accuracy::{GAP_SHARE, LINEAR};
 use crate::optimization::{commitment, master::Master};
 use crate::{Controls, Error, PreparedProblem, deadline::Deadline};
 use oximo::{ScipOptions, prelude::*, solvers::Scip};
@@ -240,6 +240,12 @@ impl Cuts<'_> {
         }
     }
 
+    /// Relative accuracy of the last linear programs.
+    pub fn finest(&self) -> f64 {
+        let income = self.found.to_exceed().map_or(0., f64::abs);
+        self.goal.finest(income.max(self.income.unit))
+    }
+
     /// The bound whose prices narrow the volumes. Another round pays if the last one
     /// lowered the bound by more than a share of its distance to the income to
     /// exceed. The narrower relaxation needs time as well, so this takes at most half.
@@ -271,7 +277,7 @@ impl Cuts<'_> {
         // A linear program between cuts only shows where to cut and which
         // plan to try, so each is solved ten times as accurately as the one
         // before. Successive bounds are compared to a share of the gap.
-        let finest = self.goal.finest();
+        let finest = self.finest();
         let mut accuracy = GAP_SHARE * GAP_SHARE;
         while limit.check().is_ok() {
             let program = Program::new(self.model, self.implied_upper, accuracy.max(finest));
@@ -303,7 +309,10 @@ impl Cuts<'_> {
             if !more {
                 break;
             }
-            let allowed = budget(self.goal.gap, self.found.to_exceed().unwrap_or(bound));
+            let allowed = self
+                .goal
+                .gap
+                .budget(self.found.to_exceed().unwrap_or(bound));
             let (rows, _) = self.energy.violated(&solution.point, None, allowed);
             let settled = rows.is_empty() || (last - bound).abs() <= allowed;
             if accuracy <= finest && settled {

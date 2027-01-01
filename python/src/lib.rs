@@ -9,8 +9,9 @@ use pyo3::prelude::*;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::mpsc, thread, time::Duration};
 use straum::{
-    BoundScope, Controls, Error, FailedSearch, Limit, ObjectiveBound, Problem, Schedule,
-    ScheduleCase, SearchEvent, SearchLog, SearchStep, SolveError, SolveOptions, TimeAccuracy,
+    BoundScope, Controls, DayForecast, Error, FailedSearch, FutureError, Limit, Morning,
+    ObjectiveBound, Problem, SampledIncome, Schedule, ScheduleCase, SearchEvent, SearchLog,
+    SearchStep, SolveError, SolveOptions, TimeAccuracy,
 };
 
 pyo3::import_exception!(straum._errors, InputError);
@@ -88,20 +89,20 @@ fn interruptible<T: Send + 'static>(
     py: Python<'_>,
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> PyResult<T> {
-    watched(py, |_| work(), |_| Ok(()))?.map_err(raise)
+    watched(py, |_| work(), |_: Event| Ok(()))?.map_err(raise)
 }
 
 /// What the thread of a computation sends.
-enum Message<T> {
-    Event(Event),
+enum Message<T, E = Event> {
+    Event(E),
     Result(T),
 }
 
 /// Like `interruptible`, and pass on the events that `work` sends to `hear`.
-fn watched<T: Send + 'static>(
+fn watched<T: Send + 'static, E: Send + 'static>(
     py: Python<'_>,
-    work: impl FnOnce(&mpsc::Sender<Message<T>>) -> T + Send + 'static,
-    hear: impl Fn(Event) -> PyResult<()>,
+    work: impl FnOnce(&mpsc::Sender<Message<T, E>>) -> T + Send + 'static,
+    hear: impl Fn(E) -> PyResult<()>,
 ) -> PyResult<T> {
     let (sender, receiver) = mpsc::channel();
     thread::Builder::new()
@@ -141,6 +142,9 @@ struct Solution {
     bound: Result<ObjectiveBound, String>,
     log: SearchLog,
 }
+
+/// Upper bound, with the relative and the absolute gap.
+type FoundBound = (f64, Option<(f64, f64)>);
 
 /// Name, hour, first hour, distance, unit and relative distance.
 type Violation = (String, f64, f64, f64, &'static str, f64);
@@ -208,18 +212,17 @@ impl Solution {
         .to_string())
     }
 
-    /// Upper bound and relative gap on the time steps of the schedule. None without
+    /// Upper bound and gaps on the time steps of the schedule. None without
     /// a finite bound in time.
-    fn find_bound(
-        slf: Py<Self>,
-        py: Python<'_>,
-        seconds: f64,
-    ) -> PyResult<Option<(f64, Option<f64>)>> {
+    fn find_bound(slf: Py<Self>, py: Python<'_>, seconds: f64) -> PyResult<Option<FoundBound>> {
         interruptible(py, move || {
             let solution = slf.get();
             let problem = solution.problem.with_steps_of(&solution.schedule)?;
             match problem.objective_bound(&solution.schedule, BoundScope::Case, seconds) {
-                Ok(bound) => Ok(Some((bound.upper_bound, bound.gap.map(|g| g.relative)))),
+                Ok(bound) => Ok(Some((
+                    bound.upper_bound,
+                    bound.gap.map(|g| (g.relative, g.absolute)),
+                ))),
                 Err(Error::TimeLimit | Error::NoSolution(_)) => Ok(None),
                 Err(error) => Err(error),
             }
@@ -236,34 +239,44 @@ impl Solution {
     }
 }
 
+fn options(
+    seconds: f64,
+    gap: Option<f64>,
+    absolute_gap: Option<f64>,
+    accuracy: Option<&str>,
+) -> PyResult<SolveOptions> {
+    let time_accuracy: Option<TimeAccuracy> = accuracy
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(malformed)?;
+    Ok(SolveOptions {
+        time_limit: seconds,
+        max_relative_gap: gap,
+        max_absolute_gap: absolute_gap,
+        time_accuracy: time_accuracy.unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
 /// Solve a case. A starting schedule, whose times map by `t_case = t_start + shift`
 /// (`shift = origin_start - origin_case`), supplies controls where the horizons overlap.
 /// `progress` is called with each step of the search as it finishes.
 #[pyfunction]
-#[pyo3(signature = (case, *, seconds, gap=None, accuracy=None, start=None, shift=0.0, progress=None))]
+#[pyo3(signature = (case, *, seconds, gap=None, absolute_gap=None, accuracy=None, start=None, shift=0.0, progress=None))]
 #[allow(clippy::too_many_arguments)]
 fn solve(
     py: Python<'_>,
     case: &str,
     seconds: f64,
     gap: Option<f64>,
+    absolute_gap: Option<f64>,
     accuracy: Option<&str>,
     start: Option<&Bound<'_, Solution>>,
     shift: f64,
     progress: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Solution> {
     let case: ScheduleCase = serde_json::from_str(case).map_err(malformed)?;
-    let time_accuracy: TimeAccuracy = accuracy
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(malformed)?
-        .unwrap_or_default();
-    let options = SolveOptions {
-        time_limit: seconds,
-        max_relative_gap: gap,
-        time_accuracy,
-        ..Default::default()
-    };
+    let options = options(seconds, gap, absolute_gap, accuracy)?;
     let start = start.map(|s| {
         let earlier = s.get();
         (earlier.problem).start_for(&earlier.schedule, &case, shift)
@@ -303,6 +316,229 @@ fn check(py: Python<'_>, case: &str) -> PyResult<()> {
         .map_err(raise)
 }
 
+/// Income at some volumes, and the volume and the value of a m³ of each reservoir.
+type Cut = (f64, Vec<(f64, f64)>);
+/// Cuts, and how far each sample lies below them.
+type Cuts = (Vec<Cut>, Vec<f64>);
+
+/// Volumes of some reservoirs at which incomes are computed.
+#[pyclass(frozen, module = "straum._native")]
+struct StorageSamples {
+    samples: straum::StorageSamples,
+    reservoirs: Vec<String>,
+}
+
+#[pymethods]
+impl StorageSamples {
+    #[new]
+    fn new(
+        reservoirs: Vec<String>,
+        volumes: Vec<Vec<f64>>,
+        transit_to: BTreeMap<String, String>,
+    ) -> PyResult<Self> {
+        let samples = straum::StorageSamples::new(reservoirs.clone(), volumes, transit_to);
+        Ok(Self {
+            samples: samples.map_err(raise)?,
+            reservoirs,
+        })
+    }
+
+    /// Cuts through an income for each sample.
+    fn value(&self, incomes: Vec<f64>) -> PyResult<Cuts> {
+        let found = self.samples.value(&incomes).map_err(raise)?;
+        Ok(self.plain(&found))
+    }
+}
+
+impl StorageSamples {
+    fn plain(&self, found: &SampledIncome) -> Cuts {
+        let cuts = found.value.slices.iter().flat_map(|s| &s.cuts).map(|cut| {
+            let slopes = (self.reservoirs.iter()).map(|name| cut.storage[name].in_cubic_metres());
+            (cut.rhs, slopes.collect())
+        });
+        (cuts.collect(), found.excess.clone())
+    }
+}
+
+/// The forecast of a quantity for one day.
+#[pyclass(frozen, from_py_object, module = "straum._native")]
+#[derive(Clone)]
+struct Forecast(DayForecast);
+
+#[pymethods]
+impl Forecast {
+    /// A course for each probability in `levels`.
+    #[staticmethod]
+    fn percentiles(levels: Vec<f64>, courses: Vec<Vec<f64>>) -> PyResult<Self> {
+        let found = DayForecast::percentiles(&levels, &courses);
+        found.map(Self).map_err(raise)
+    }
+
+    /// Equally probable courses.
+    #[staticmethod]
+    fn ensemble(members: Vec<Vec<f64>>) -> PyResult<Self> {
+        DayForecast::ensemble(members).map(Self).map_err(raise)
+    }
+
+    fn intervals(&self) -> usize {
+        self.0.intervals()
+    }
+}
+
+type Matrix = Vec<Vec<f64>>;
+/// For each day ahead, a forecast and the outcome.
+type DaysAhead = Vec<(Forecast, Vec<f64>)>;
+/// Mean error, its standard error and the spread of the scores.
+type Reliability = (f64, f64, f64);
+
+/// Correlations of scores within each day and from each day to the next.
+#[pyclass(frozen, module = "straum._native")]
+struct Persistence(straum::Persistence);
+
+#[pymethods]
+impl Persistence {
+    #[staticmethod]
+    fn constant(next_day: Vec<f64>, same_day: Matrix) -> PyResult<Self> {
+        let found = straum::Persistence::constant(&next_day, same_day);
+        found.map(Self).map_err(raise)
+    }
+
+    /// From forecasts and outcomes by morning, quantity and day ahead. Returns also the
+    /// reliability by quantity and day ahead.
+    #[staticmethod]
+    fn from_archive(archive: Vec<Vec<DaysAhead>>) -> PyResult<(Self, Vec<Vec<Reliability>>)> {
+        let plain = |(forecast, outcome): (Forecast, _)| (forecast.0, outcome);
+        let mornings: Vec<Morning> = (archive.into_iter())
+            .map(|morning| {
+                let quantities = morning.into_iter();
+                quantities
+                    .map(|q| q.into_iter().map(plain).collect())
+                    .collect()
+            })
+            .collect();
+        let (found, reliability) = straum::Persistence::from_archive(&mornings).map_err(raise)?;
+        let reliability = (reliability.iter())
+            .map(|days| {
+                let days = days.iter();
+                days.map(|d| (d.error, d.standard_error, d.spread))
+                    .collect()
+            })
+            .collect();
+        Ok((Self(found), reliability))
+    }
+}
+
+/// States of the days ahead and the probabilities between them.
+#[pyclass(frozen, module = "straum._native")]
+struct Outlook(straum::Outlook);
+
+#[pymethods]
+impl Outlook {
+    /// `forecasts` by day and quantity.
+    #[new]
+    fn new(
+        forecasts: Vec<Vec<Forecast>>,
+        bands: Vec<Vec<f64>>,
+        persistence: &Bound<'_, Persistence>,
+    ) -> PyResult<Self> {
+        let forecasts: Vec<Vec<_>> = (forecasts.into_iter())
+            .map(|day| day.into_iter().map(|f| f.0).collect())
+            .collect();
+        let found = straum::Outlook::new(&forecasts, &bands, &persistence.get().0);
+        found.map(Self).map_err(raise)
+    }
+
+    fn states(&self) -> usize {
+        self.0.states()
+    }
+
+    fn probabilities(&self, day: usize) -> Vec<f64> {
+        self.0.probabilities(day)
+    }
+
+    fn transitions(&self) -> Vec<Matrix> {
+        self.0.transitions().to_vec()
+    }
+
+    /// Values of each quantity over a day in a state.
+    fn courses(&self, day: usize, state: usize) -> Vec<Vec<f64>> {
+        let courses = self.0.courses(day, state);
+        courses.into_iter().map(<[f64]>::to_vec).collect()
+    }
+}
+
+fn raise_future(error: FutureError) -> PyErr {
+    let message = error.to_string();
+    let evidence = |search: &FailedSearch| {
+        let nearest: Option<Solution> = None;
+        let steps = events(&search.log);
+        (
+            message.clone(),
+            nearest,
+            search.upper_bound,
+            search.out_of_time,
+            steps,
+        )
+    };
+    match &error {
+        FutureError::Input(message) => InputError::new_err(message.clone()),
+        FutureError::Failed(_) | FutureError::Stopped => NumericalError::new_err(message),
+        FutureError::Solve { error, .. } => match error {
+            SolveError::Input(_) => InputError::new_err(message),
+            SolveError::Infeasible { search, .. } => InfeasibleError::new_err(evidence(search)),
+            SolveError::NoSolution(search) => NoSolutionError::new_err(evidence(search)),
+            SolveError::Failed { search, .. } => NumericalError::new_err(evidence(search)),
+        },
+    }
+}
+
+/// Cuts for tonight; cuts after each later day, by state; incomes by day, state and
+/// sample; the largest gap; and the number of schedules without one.
+type Future = (Cuts, Vec<Vec<Cuts>>, Vec<Matrix>, f64, usize);
+
+/// Value of the water before the days of an outlook. `cases` are JSON by day and state.
+/// `progress` receives the numbers of finished and of all schedules.
+#[pyfunction]
+#[pyo3(signature = (cases, outlook, samples, *, seconds, absolute_gap=None, accuracy=None,
+    progress=None))]
+#[allow(clippy::too_many_arguments)]
+fn value_future(
+    py: Python<'_>,
+    cases: Vec<Vec<String>>,
+    outlook: &Bound<'_, Outlook>,
+    samples: &Bound<'_, StorageSamples>,
+    seconds: f64,
+    absolute_gap: Option<f64>,
+    accuracy: Option<&str>,
+    progress: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Future> {
+    let options = options(seconds, None, absolute_gap, accuracy)?;
+    let outlook = outlook.get().0.clone();
+    let samples = samples.get();
+    let volumes = samples.samples.clone();
+    let work = move |sender: &mpsc::Sender<Message<_, (usize, usize)>>| {
+        let case_of = |day: usize, state: usize| {
+            serde_json::from_str::<ScheduleCase>(&cases[day][state])
+                .map_err(|e| Error::Input(e.to_string()))
+        };
+        // Without a listener after an interrupt, the remaining days are not solved.
+        let heard = |done, all| sender.send(Message::Event((done, all))).is_ok();
+        straum::value_future(&outlook, case_of, &volumes, &options, &heard)
+    };
+    let hear = |step| progress.map_or(Ok(()), |f| f.call1(step).map(drop));
+    let found = watched(py, work, hear)?.map_err(raise_future)?;
+    let later = found.later.iter();
+    Ok((
+        samples.plain(&found.tonight),
+        later
+            .map(|day| day.iter().map(|v| samples.plain(v)).collect())
+            .collect(),
+        found.incomes,
+        found.largest_gap,
+        found.unknown_gaps,
+    ))
+}
+
 /// Simulate prescribed controls without optimizing.
 #[pyfunction]
 fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
@@ -331,5 +567,8 @@ fn circle(diameter: f64) -> PyResult<String> {
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::{Solution, check, circle, simulate, solve};
+    use super::{
+        Forecast, Outlook, Persistence, Solution, StorageSamples, check, circle, simulate, solve,
+        value_future,
+    };
 }

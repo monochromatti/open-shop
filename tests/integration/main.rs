@@ -6,6 +6,7 @@ mod commitment_search;
 mod finer_steps;
 mod flow_costs;
 mod flow_limits;
+mod future;
 mod gate_interlocks;
 mod head_limits;
 mod hydraulics;

@@ -127,7 +127,7 @@ fn reject_overlapping_groups_and_invalid_unused_slices() {
 }
 
 #[test]
-fn a_delayed_release_uses_the_initial_cut_and_short_week_scaling() {
+fn a_delayed_release_counts_with_the_lake_that_it_will_reach() {
     let mut case = case();
     let mut upper = case.system.reservoirs[0].clone();
     upper.name = "Upper".into();
@@ -150,12 +150,13 @@ fn a_delayed_release_uses_the_initial_cut_and_short_week_scaling() {
     let problem = Problem::new(&case).unwrap();
     let schedule = problem.reconstruct(&c).unwrap();
     let parts = problem.objective_components(&schedule).unwrap();
-    // Natural inflow moves the lake past the cut intersection. Water still
-    // travelling receives the original slope, independent of the final cut.
+    // With 18,000 m³ on its way and 3,600 m³ of inflow, 521,600 m³ will reach the lake,
+    // 20,600 beyond the intersection of the cuts.
     assert_eq!(schedule.terminal_income[0].binding[0].index, 1);
-    assert!((schedule.terminal_income[0].end_value - 617.8).abs() < 1e-7);
-    assert!((parts.transit_value - 360.).abs() < 1e-7);
-    assert!((parts.reservoir_value - 33.).abs() < 1e-7);
+    assert!((schedule.terminal_income[0].end_value - (604.8 + 103.)).abs() < 1e-7);
+    assert!((parts.reservoir_value - (20. + 103.)).abs() < 1e-7);
+    assert_eq!(parts.transit_value, 0.);
+    assert!((parts.remaining_water_value - 707.8).abs() < 1e-7);
 }
 
 #[test]
@@ -205,4 +206,126 @@ fn neighboring_prices_can_bind_at_different_storage_breakpoints() {
     assert_eq!(result.schedule.terminal_income[0].binding.len(), 2);
     let result = problem.solve(&SolveOptions::default()).unwrap().schedule;
     assert!((result.objective - 261.45).abs() < 0.02);
+}
+
+#[test]
+fn one_hour_with_cuts_from_the_next_hour_earns_as_much_as_both_together() {
+    // Water earns 0.0318825 per m³ in the first hour and 0.04905 in the second, which
+    // can use 36,000 m³. What is left after that is worth 0.03.
+    let hour = |price: f64, volume: f64| {
+        let mut case = case();
+        case.prices = price.into();
+        case.system.reservoirs[0].initial_storage = volume;
+        case.system.reservoirs[0].water_value = 0.03;
+        case
+    };
+    let income = |case: &ScheduleCase| {
+        let problem = Problem::new(case).unwrap();
+        let schedule = problem
+            .solve(&with_gap(1e-4))
+            .unwrap()
+            .reached(1e-4)
+            .schedule;
+        problem
+            .objective_components(&schedule)
+            .unwrap()
+            .income_to_go()
+    };
+    let volumes = [0., 36_000., 1e6];
+    let incomes = volumes.map(|v| income(&hour(200., v)));
+    let volumes = volumes.map(|v| vec![v]).to_vec();
+    let samples = StorageSamples::new(vec!["Lake".into()], volumes, Default::default()).unwrap();
+    let next = samples.value(&incomes).unwrap().value;
+    assert_eq!(next.slices[0].cuts.len(), 2);
+
+    let mut first = hour(130., 40_000.);
+    first.terminal_values = vec![next];
+    let mut both = hour(130., 40_000.);
+    both.grid = vec![0., 1., 2.];
+    both.prices = Series::on_grid(&both.grid, vec![130., 200.]);
+    let expected = 4_000. * 0.0318825 + 36_000. * 0.04905;
+    for found in [income(&first), income(&both)] {
+        assert!((found - expected).abs() < 0.2, "{found} against {expected}");
+    }
+}
+
+#[test]
+fn releases_stop_where_lake_and_river_water_together_reach_the_bend() {
+    let mut case = case();
+    case.prices = 0_f64.into();
+    let mut upper = case.system.reservoirs[0].clone();
+    upper.name = "Upper".into();
+    upper.water_value = 0.01;
+    case.system.reservoirs.push(upper);
+    case.system.rivers.push(
+        serde_json::from_value(json!({
+            "name":"reach","source":"Upper","target":"Lake","capacity":5.,
+            "transport":{"kind":"fixed","delay":1.},
+            "history":{"times":[-1.,0.],"values":[1.]}
+        }))
+        .unwrap(),
+    );
+    // Water below 509,000 m³ is worth 0.02 and above it 0.005. From the start 3,600 m³ are
+    // on their way, so 5,400 m³ more gain 0.02 − 0.01 each.
+    case.terminal_values = serde_json::from_value(json!([{
+        "name":"valley","transit_to":{"reach":"Lake"},"slices":[{"cuts":[
+            {"rhs":0.,"storage":{"Lake":{"reference_mm3":0.509,"value_per_mm3":20000.}}},
+            {"rhs":0.,"storage":{"Lake":{"reference_mm3":0.509,"value_per_mm3":5000.}}}
+        ]}]
+    }]))
+    .unwrap();
+    let options = SolveOptions {
+        max_absolute_gap: Some(0.01),
+        ..Default::default()
+    };
+    let problem = Problem::new(&case).unwrap();
+    let found = problem.solve(&options).unwrap();
+    assert!((found.schedule.objective - 54.).abs() < 0.02);
+    assert!((found.schedule.river_withdrawal[0][0] - 1.5).abs() < 1e-3);
+    let gap = found.bound.unwrap().gap.unwrap();
+    assert!(gap.absolute <= 0.01, "{gap:?}");
+}
+
+#[test]
+fn releases_from_before_the_start_can_outlast_the_horizon() {
+    // At the end, 180,000 m³ is still on its way after ten hours of 5 m³/s, although the
+    // horizon is an hour. The history may also exceed the capacity.
+    for (rate, slopes, expected) in [
+        (5., [2e4, 1e4], 342.),
+        (5., [-2e4, -1e4], 180.),
+        (50., [2e4, 1e4], 342.),
+    ] {
+        let mut case = case();
+        case.prices = 0_f64.into();
+        case.system.reservoirs[0].storage = Bounds::new(0., 2e5);
+        case.system.reservoirs[0].initial_storage = 0.;
+        let mut upper = lake("Upper", flat(200.));
+        upper.water_value = 0.001;
+        case.system.reservoirs.push(upper);
+        let reach = json!({"name":"reach","source":"Upper","target":"Lake","capacity":5.,
+            "transport":{"kind":"fixed","delay":10.},
+            "history":{"times":[-10.,0.],"values":[rate]}});
+        case.system
+            .rivers
+            .push(serde_json::from_value(reach).unwrap());
+        let cuts = slopes.map(|slope| {
+            json!({"rhs":0.,"storage":{"Lake":{"reference_mm3":0.06 * rate,"value_per_mm3":slope}}})
+        });
+        case.terminal_values = serde_json::from_value(json!([{
+            "name":"valley","transit_to":{"reach":"Lake"},"slices":[{"cuts":cuts}]
+        }]))
+        .unwrap();
+        let problem = Problem::new(&case).unwrap();
+        let options = SolveOptions {
+            max_absolute_gap: Some(0.01),
+            ..Default::default()
+        };
+        let found = problem.solve(&options).unwrap();
+        let objective = found.schedule.objective;
+        assert!(
+            (objective - expected).abs() < 0.02,
+            "{objective} {expected}"
+        );
+        assert!(found.bound.unwrap().gap.unwrap().absolute <= 0.01);
+    }
 }

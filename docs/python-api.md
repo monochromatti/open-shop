@@ -313,6 +313,84 @@ A reservoir with both is an error. `last_week` and `transit` follow the core, se
 [terminal water values](watercourse.md#terminal-water-values). All amounts
 are in m³, not million m³. `examples/market.py` uses both reserves and prices.
 
+### Cuts from the next day
+
+`schedule.income.total` counts changes in the value of water. `schedule.income.to_go` counts
+all water that is left, so it can be averaged over what tomorrow may bring and compared
+between volumes. `cuts_from_incomes` turns such averages into a value for tonight:
+
+```python
+incomes = {
+    volume: math.fsum(
+        chance * tomorrow(volume, outcome).solve().income.to_go for outcome, chance in odds.items()
+    )
+    for volume in (0.0, 2e5, 4e5, 8e5)
+}
+tonight = op.cuts_from_incomes(pond.storage, incomes)
+today = case.expect({valley.future_income: tonight.value})
+```
+
+`tonight.excess` says how far each sample lies below the cuts. For several reservoirs, give
+a tuple of storages and tuples of volumes. See
+[cuts from sampled incomes](watercourse.md#cuts-from-sampled-incomes) for what to sample.
+
+### Uncertain days ahead
+
+`value_future` does this for several days from forecasts and an archive of earlier ones. How it
+works, and how to choose bands and volumes, is in
+[the guide to watercourses](watercourse.md#uncertain-days-ahead).
+
+```python
+# By quantity, for each day ahead: the forecast of that morning, and what came.
+archive = [
+    {
+        valley.price: [(op.Percentiles({10: low, 50: middle, 90: high}), outcome), ...],
+        pond.inflow: [(op.Ensemble(members), outcome), ...],
+    },
+    ...,
+]
+persistence = op.Persistence.from_archive(archive)
+outlook = op.Outlook(
+    {valley.price: price_forecasts, pond.inflow: inflow_forecasts},  # One for each day.
+    persistence,
+    bands={valley.price: (0, 33, 67, 100), pond.inflow: (0, 70, 90, 100)},
+)
+
+
+def day_case(start):
+    return (
+        valley.case(start, start + timedelta(days=1), every="1h")
+        .observe({lake.level: 312.0, pond.level: 151.0})
+        .expect(
+            {
+                lake.inflow: 12.0,
+                valley.future_income: 0.029 * lake.storage + 0.0105 * pond.storage,
+            }
+        )
+    )
+
+
+later = [day_case(tomorrow + timedelta(days=k)) for k in range(outlook.days)]
+samples = {pond.storage: [0, 0.5e6, 1e6, 1.5e6, 2e6]}
+future = op.value_future(outlook, later, samples, absolute_gap=30)
+income = 0.029 * lake.storage + future.tonight.value
+schedule = today.expect({valley.future_income: income}).solve()
+```
+
+- Each course has one value for each interval of the day: 24 in hourly cases, and 23 or 25 when
+  the clock changes. Percentiles and ensembles can be used side by side.
+- Inflows that rise together are one key, `(upper.inflow, lower.inflow)`, and their courses
+  one list, `[*of_upper, *of_lower]`.
+- `persistence.reliability` compares the forecasts with what came. Without an archive, assume
+  `op.Persistence.constant({valley.price: 0.6, pond.inflow: 0.9})`.
+- Sampled reservoirs need no observed level on later days, and no `water_value` today.
+- With `transit={river.storage: pond.storage}`, water on its way counts with the pond that it
+  will reach.
+- Four days, nine states and five volumes make 180 schedules, which take about 35 seconds on
+  four processors for a lake and a pond.
+
+`examples/uncertain_days.py` runs all of this on made-up data.
+
 ## Known limits
 
 - After Ctrl-C the `KeyboardInterrupt` comes at once, but the solver thread runs
@@ -331,8 +409,8 @@ are in m³, not million m³. `examples/market.py` uses both reserves and prices.
 ## Design
 
 The Python layer is plain Python without dependencies. It writes a `ScheduleCase` as
-JSON and reads trajectories by name. The Rust module `_native` has four functions,
-`solve`, `simulate`, `check` and `circle`, and one class, `Solution`. The interpreter
+JSON and reads trajectories by name. The Rust module `_native` has functions such as
+`solve` and `value_future`, and classes such as `Solution` and `Outlook`. The interpreter
 lock is released during a solve, so threads can solve in parallel.
 
 Inside the package, as for a user, a quantity such as `unit.flow` is the name of a thing: it

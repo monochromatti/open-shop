@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import functools
 import operator
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from numbers import Real
 from typing import TYPE_CHECKING, Literal, cast, overload
 
+from . import _native
 from ._clock import Duration, Time
 from ._errors import InputError
 from ._limits import (
@@ -650,9 +651,100 @@ def minimum(*cuts: WaterValue, transit: Transits | None = None) -> LeastValue:
 
     Args:
         transit: `{river.storage: lake.storage}` values water on its way like water in
-            the reservoir that it will reach, at the slope of the initial state.
+            the reservoir that it will reach.
     """
     return LeastValue(cuts, tuple((transit or {}).items()))
+
+
+type Volumes = tuple[float, ...]
+"""The volume of each of several reservoirs, m³."""
+
+
+@dataclass(frozen=True)
+class SampledIncome[V]:
+    """Cuts through samples of the income to go."""
+
+    value: LeastValue
+    """To be expected as `future_income`."""
+    excess: Mapping[V, float]
+    """How far each sample lies below the cuts, by volume. A large excess means that the
+    income is not concave there, and that cuts cannot represent it."""
+
+
+@overload
+def cuts_from_incomes(
+    storage: Storage, incomes: Mapping[float, float], *, transit: Transits | None = None
+) -> SampledIncome[float]: ...
+@overload
+def cuts_from_incomes[V: Volumes](
+    storage: Sequence[Storage], incomes: Mapping[V, float], *, transit: Transits | None = None
+) -> SampledIncome[V]: ...
+def cuts_from_incomes[V: Volumes](
+    storage: Storage | Sequence[Storage],
+    incomes: Mapping[float, float] | Mapping[V, float],
+    *,
+    transit: Transits | None = None,
+) -> SampledIncome[float] | SampledIncome[V]:
+    """The least concave function of the storage that is nowhere below the sampled incomes.
+
+    ```python
+    # The income to go tomorrow from each volume, averaged over what tomorrow may bring.
+    tonight = op.cuts_from_incomes(pond.storage, {0.0: 9_000, 4e5: 21_000, 8e5: 24_000})
+    case.expect({valley.future_income: tonight.value})
+    ```
+
+    For several reservoirs, give their storages as a tuple, and tuples of volumes. The
+    cuts continue linearly beyond the samples, so sample the whole range that can be
+    reached. A volume without a feasible schedule must not be left out.
+
+    Args:
+        incomes: Such as averages of `schedule.income.to_go`, by volume in m³.
+        transit: As in `minimum`. The volumes must then include the water on its way.
+    """
+    if isinstance(storage, Storage):
+        alone = cast(Mapping[float, float], incomes)
+        found = _sampled((storage,), {(v,): income for v, income in alone.items()}, transit)
+        return SampledIncome(found.value, {v: excess for (v,), excess in found.excess.items()})
+    return _sampled(tuple(storage), cast(Mapping[V, float], incomes), transit)
+
+
+def _sampled[V: Volumes](
+    storages: Sequence[Storage], incomes: Mapping[V, float], transit: Transits | None
+) -> SampledIncome[V]:
+    volumes = sorted(incomes)
+    found = samples_of(storages, volumes, transit).value([incomes[v] for v in volumes])
+    return from_native(found, storages, volumes, transit)
+
+
+def samples_of(
+    storages: Sequence[Storage], volumes: Sequence[Volumes], transit: Transits | None
+) -> _native.StorageSamples:
+    if not all(isinstance(s, Storage) for s in storages):
+        raise InputError("sample the storage of reservoirs, such as pond.storage")
+    for river, lake in (transit or {}).items():
+        if not isinstance(river, Transit) or not isinstance(lake, Storage):
+            raise InputError("transit: write {river.storage: pond.storage}")
+    towards = {river._part.name: _name(lake) for river, lake in (transit or {}).items()}
+    return _native.StorageSamples([*map(_name, storages)], [[*v] for v in volumes], towards)
+
+
+def _name(storage: Storage) -> str:
+    return storage._subject.parts[0].name
+
+
+def from_native[V: Volumes](
+    found: _native.Cuts,
+    storages: Sequence[Storage],
+    volumes: Sequence[V],
+    transit: Transits | None,
+) -> SampledIncome[V]:
+    cuts, excess = found
+    planes = (
+        sum(slope * (s - volume) for s, (volume, slope) in zip(storages, at, strict=True)) + income
+        for income, at in cuts
+    )
+    value = minimum(*planes, transit=transit)
+    return SampledIncome(value, dict(zip(volumes, excess, strict=True)))
 
 
 def by_price(

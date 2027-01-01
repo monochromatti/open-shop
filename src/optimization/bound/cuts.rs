@@ -11,7 +11,7 @@
 use super::local::Law;
 use super::scip::{LocalCut, Node};
 use crate::hydraulics::physics::WATER_WEIGHT;
-use crate::numerics::accuracy::{PHYSICAL, budget};
+use crate::numerics::accuracy::{GAP_SHARE, PHYSICAL};
 use crate::{Bounds, numerics::enclose};
 use oximo::prelude::*;
 
@@ -118,7 +118,7 @@ impl EnergyRows {
     /// flow yields over the whole drop of the watercourse.
     pub(super) fn initial(&self) -> Vec<Cut> {
         let most = self.energy_scale * WATER_WEIGHT * self.hours;
-        let part = self.part(budget(1., most));
+        let part = self.part(GAP_SHARE * most);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let share = self.laws.len().div_ceil(threads).max(1);
         std::thread::scope(|scope| {
