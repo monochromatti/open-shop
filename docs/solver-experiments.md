@@ -143,6 +143,29 @@ lakes, and one point that it found broke the inequality, so the export was not e
 - Every step adds its own small error. Halving one range in the tree removes the share of a single step, so exact
   laws in the limit do not by themselves close a week in reasonable time. Something has to narrow all steps at once.
 
+### What holds up the bound of two Tokke–Vinje weeks
+
+The synthetic cases above do not speak for Tokke–Vinje. We took the best schedule of 120 seconds, the linear program of its
+bound after 220 seconds, and held more and more of the program at the schedule: first the on/off states, then the flows
+of units within 0.3 m³/s, then those of tunnels and releases to rivers as well. HiGHS solved these programs without adding
+new planes. For April it stopped without confirming the optimum, but agrees with our bound within 0.01 points.
+
+| Held at the schedule | 15 April 2020, 7 days | 15 March 2024, 7 days |
+| --- | ---: | ---: |
+| Nothing | 0.87% | 2.72% |
+| On/off states | 0.41% | 2.36% |
+| Unit flows too | 0.27% | 1.26% |
+| All flows | 0.23% | 1.01% |
+
+- In April half of the gap depends on the on/off states. In March it is a seventh, and the timing of water with the same
+  states is the largest part. The test does not tell whether better schedules exist there or the program overstates them.
+- With all flows held, the March program credits energy for 12,800 more than the schedule earns. Vinje has 9,500 and Kjela 2,900 of the
+  15,400 by which plants exceed it; Songa and Lio fall short. Vinje and Kjela draw from networks of several lakes joined
+  by tunnels. In April the surplus is small, and most of it is at Hogga.
+- `objective_bound` with the scope `ScheduleUnitCommitment` returns bounds from 10¹¹ on these two weeks. The linear
+  program has a solution with these states, as HiGHS confirms, so the bound is valid but useless: our interior-point solver does not
+  converge. Scaling flows by the largest unit flow (169 m³/s) instead of the largest river capacity (11,844) did not help.
+
 ### Closing the gap of single days
 
 Every plan near the optimum used to be dispatched long before the time limit, after which
