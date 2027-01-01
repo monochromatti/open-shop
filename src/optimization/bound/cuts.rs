@@ -98,6 +98,11 @@ impl EnergyRows {
         budget / self.laws.len().max(1) as f64
     }
 
+    /// Income that all laws together may overstate at a point.
+    pub(super) fn error(&self, point: &[f64]) -> f64 {
+        self.laws.iter().map(|law| law.error(point)).sum()
+    }
+
     /// The laws beyond which a point lies by more than their part of `budget`,
     /// each with the excess that is worth its part.
     pub(super) fn exceeded<'a>(

@@ -241,7 +241,15 @@ impl State {
         // Plans seen on the way are valued whether or not their node still
         // overstates the stored energy.
         if undecided.is_none() {
-            self.dispatcher.submit(self.columns.exact(x));
+            let candidate = self.columns.exact(x);
+            // All errors together may not explain why the plan promises more than the best
+            // schedule. Then its last dispatch missed better flows, and these are close.
+            let promises =
+                |target: f64| (bound - target) * unit > self.energy.error(&node.region.point);
+            if target.is_some_and(promises) && self.dispatcher.idle() {
+                self.dispatcher.forget(&candidate.plan);
+            }
+            self.dispatcher.submit(candidate);
         } else if let Some(program) = &self.program
             && self.dispatcher.idle()
         {

@@ -264,6 +264,13 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
 - The mean level of a curved lake was compared with the level at its mean volume. The two
   differ while the volume moves, so the tree went on dividing for an error that was none.
   The law now follows the path of the volume, and its planes meet the mean over the path.
+- Dispatch values each plan once. With a free crest drowned by the lake, it sometimes stopped
+  at 378 where 383 was possible, and the gap stayed at 1.5 % in some runs only. The search now
+  dispatches a plan again, from the flows of the tree, when the errors of all laws together
+  cannot explain the gap. Thirty runs of five outlets then all reached 0.3 %.
+- One law for every outlet, with planes around `N(Q, h)` from halved cells, was simpler but
+  slower: the outlet loss ended at 1.3 % after 5 s instead of closing in 3.8 s. The limits on a
+  cell err to first order in its width, and two dimensions need too many cells.
 - A first version held power from below with the least of `1/η` over the ranges. Its
   error shrinks in proportion to the width, and a case with negative prices that had closed
   in 1.9 s stayed at 0.14 %: the tree had to divide the ranges of many nodes near the

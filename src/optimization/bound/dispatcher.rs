@@ -337,6 +337,11 @@ impl Dispatcher {
         self.work.update(|queue| queue.values.push(candidate));
     }
 
+    /// Value a plan again when it comes next, from other flows.
+    pub fn forget(&self, plan: &DiscreteControls) {
+        self.work.lock().dispatched.remove(plan);
+    }
+
     /// Queue a point of the master, near which to find plans.
     pub fn plan_near(&self, start: Start) {
         self.work.update(|queue| queue.rounds.push(start));
