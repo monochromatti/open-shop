@@ -66,6 +66,17 @@ from .components import (
     Turbine,
 )
 from .expected import Column, Data, Expected, Values
+from .future import (
+    Ensemble,
+    Forecast,
+    FutureValue,
+    Morning,
+    Outlook,
+    Percentiles,
+    Persistence,
+    Reliability,
+    value_future,
+)
 from .hydraulics import (
     Channel,
     Curve,
@@ -85,7 +96,15 @@ from .hydraulics import (
     Spread,
     Strickler,
 )
-from .quantities import TerminalValue, by_price, last_week, minimum, sum
+from .quantities import (
+    SampledIncome,
+    TerminalValue,
+    by_price,
+    cuts_from_incomes,
+    last_week,
+    minimum,
+    sum,
+)
 from .schedule import Bound, Income, Outcome, Readable, Schedule, Violation
 from .tables import Series, Table
 from .watercourse import Watercourse
@@ -104,8 +123,11 @@ __all__ = [
     "Decision",
     "Delay",
     "Duration",
+    "Ensemble",
     "Expectable",
     "Expected",
+    "Forecast",
+    "FutureValue",
     "GapNotReachedError",
     "Gate",
     "Hill",
@@ -116,13 +138,17 @@ __all__ = [
     "Limit",
     "Loss",
     "Machine",
+    "Morning",
     "NoSolutionError",
     "NumericalError",
     "OperatingLimit",
     "Orifice",
     "Outcome",
+    "Outlook",
     "Passage",
     "Past",
+    "Percentiles",
+    "Persistence",
     "Plant",
     "Polynomial",
     "PriceableLimit",
@@ -132,11 +158,13 @@ __all__ = [
     "Rating",
     "Reach",
     "Readable",
+    "Reliability",
     "Reserve",
     "Reservoir",
     "River",
     "RiverJunction",
     "Rule",
+    "SampledIncome",
     "Schedule",
     "SearchError",
     "SearchEvent",
@@ -156,9 +184,11 @@ __all__ = [
     "Watercourse",
     "at_most_one",
     "by_price",
+    "cuts_from_incomes",
     "last_week",
     "minimum",
     "quantities",
     "sum",
+    "value_future",
     "wait_after_closing",
 ]

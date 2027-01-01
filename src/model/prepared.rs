@@ -98,6 +98,18 @@ impl<'a> PreparedProblem<'a> {
         )
     }
 
+    /// Water on its way to a reservoir with cuts that value it there, m³, at the start
+    /// or the end. At the start it follows from past releases and is a constant.
+    pub(crate) fn river_water(&self, reservoir: usize, at_end: bool) -> LinearForm {
+        let mut water = LinearForm::default();
+        for river in self.data.terminal.arriving(reservoir) {
+            let inventory = &self.routing.inventory[river];
+            let vertex = if at_end { inventory.len() - 1 } else { 0 };
+            water.add_scaled(&inventory[vertex], 1.);
+        }
+        water
+    }
+
     pub fn case(&self) -> &ScheduleCase {
         &self.data.case
     }

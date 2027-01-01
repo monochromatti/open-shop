@@ -39,7 +39,7 @@ use super::{
     program::Program,
     scip::{Handled, Node, halves, narrow, set_cutoff},
 };
-use crate::numerics::accuracy::{LINEAR, PHYSICAL, budget};
+use crate::numerics::accuracy::{LINEAR, PHYSICAL};
 use crate::{Error, deadline::Deadline};
 use oximo::{
     ScipOptions, ScipSetting,
@@ -219,7 +219,7 @@ impl State {
         // than the laws may overstate it.
         let unit = self.objective.unit;
         let income = best.on_case.map_or(bound * unit, CaseIncome::income);
-        let budget = budget(self.goal.gap, income);
+        let budget = self.goal.gap.budget(income);
         if (self.cutting).another(node.number(), bound, budget / unit)
             && let Some(handled) = self.cut(solver, &node, budget)?
         {
@@ -308,6 +308,7 @@ pub(super) fn search(
     upper: Option<UpperBound>,
     deadline: Deadline,
 ) -> Result<UpperBound, Error> {
+    let finest = cuts.finest();
     let Cuts {
         model,
         implied_upper,
@@ -316,7 +317,7 @@ pub(super) fn search(
         goal,
         ..
     } = cuts;
-    let program = Program::new(model, implied_upper, goal.finest());
+    let program = Program::new(model, implied_upper, finest);
     let (cost, cost_offset) = {
         let arena = model.arena();
         let income = model

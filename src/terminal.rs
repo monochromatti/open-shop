@@ -1,6 +1,8 @@
 //! Concave terminal income in the joint storage of a group of reservoirs.
 //! External cut tables use Mm³. Prepared slopes and hydraulic states use m³.
-use crate::{Error, ScheduleCase, operation::data::OperatingData};
+use crate::{
+    Error, HydroSystem, River, ScheduleCase, operation::data::OperatingData, river::extrema,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,8 +16,9 @@ pub struct TerminalValueGroup {
     pub name: String,
     /// One price-independent slice or strictly increasing price levels.
     pub slices: Vec<PriceSlice>,
-    /// River name to eventual reservoir. Use its initial binding cut slopes
-    /// for water in transit. Omit a river to retain its own water value.
+    /// River name to the reservoir that its water will reach. The cuts then value the
+    /// water still in the river together with the water in that reservoir. Omit a river
+    /// to retain its own water value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub transit_to: BTreeMap<String, String>,
 }
@@ -51,6 +54,24 @@ pub struct StorageCoefficient {
     pub value_per_mm3: f64,
 }
 
+impl StorageCoefficient {
+    /// From a volume in m³ and the value of a m³.
+    pub fn per_cubic_metre(reference: f64, value: f64) -> Self {
+        Self {
+            reference_mm3: reference / CUBIC_METRES_PER_MM3,
+            value_per_mm3: value * CUBIC_METRES_PER_MM3,
+        }
+    }
+
+    /// The reference volume in m³ and the value of a m³.
+    pub fn in_cubic_metres(self) -> (f64, f64) {
+        (
+            CUBIC_METRES_PER_MM3 * self.reference_mm3,
+            self.value_per_mm3 / CUBIC_METRES_PER_MM3,
+        )
+    }
+}
+
 /// Absolute income and active cuts. Only the change enters the objective.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TerminalIncome {
@@ -72,7 +93,10 @@ pub(crate) struct TerminalValues {
     pub grouped: Vec<bool>,
     /// Per-reservoir coefficient carried by the conserved-flux objective.
     pub linear: Vec<f64>,
+    /// The same by river.
     pub transit: Vec<f64>,
+    /// The grouped reservoir that receives the water of each river.
+    destination: Vec<Option<usize>>,
     groups: Vec<Group>,
 }
 
@@ -90,7 +114,7 @@ struct Slice {
 }
 
 struct Plane {
-    /// Difference from the minimum at initial storage.
+    /// Difference from the minimum at initial storage, without river water.
     offset: f64,
     slopes: Vec<(usize, f64)>,
 }
@@ -98,6 +122,7 @@ struct Plane {
 struct ReservoirData {
     index: usize,
     initial: f64,
+    /// Greatest change of the storage and the river water that it will receive, m³.
     range: f64,
     weekly_inflow: f64,
 }
@@ -130,8 +155,8 @@ impl Slice {
             let mut variation = 0.;
             for (name, coefficient) in &cut.storage {
                 let lake = &lakes[name.as_str()];
-                let m = coefficient.value_per_mm3 / CUBIC_METRES_PER_MM3;
-                offset += m * (lake.initial - CUBIC_METRES_PER_MM3 * coefficient.reference_mm3);
+                let (reference, m) = coefficient.in_cubic_metres();
+                offset += m * (lake.initial - reference);
                 variation += m.abs() * lake.range;
                 slopes.push((lake.index, m));
             }
@@ -189,13 +214,14 @@ impl TerminalValues {
             .iter()
             .map(|river| river.water_value)
             .collect();
-        let mut assigned = BTreeSet::new();
+        let mut destination = vec![None; transit.len()];
         if case.terminal_values.is_empty() {
             return Ok(Self {
                 grouped,
                 linear,
                 groups,
                 transit,
+                destination,
             });
         }
         let end = *case.grid.last().unwrap();
@@ -209,7 +235,7 @@ impl TerminalValues {
                 / (end - start)
         };
         let price = mean(&operating.prices);
-        let lakes: BTreeMap<_, _> = reservoirs
+        let mut lakes: BTreeMap<_, _> = reservoirs
             .iter()
             .enumerate()
             .map(|(index, r)| {
@@ -262,6 +288,30 @@ impl TerminalValues {
                     "expected nonempty cuts and increasing finite price levels",
                 ));
             }
+            let mut arriving = Vec::new();
+            for (river, lake) in &group.transit_to {
+                let edge = (case.system.rivers.iter())
+                    .position(|r| &r.name == river)
+                    .ok_or_else(|| invalid("unknown river for transit valuation"))?;
+                if destination[edge].is_some() || !first.storage.contains_key(lake) {
+                    return Err(invalid(
+                        "duplicate river or transit destination outside group",
+                    ));
+                }
+                let reach = &case.system.rivers[edge];
+                if !flows_to(&case.system, reach, lake) {
+                    return Err(invalid(&format!("{river} does not lead to {lake}")));
+                }
+                // Releases from before the start can still be in the river at the end, and
+                // were not bound by the present capacity.
+                let past = reach.history.values.iter().flat_map(|row| extrema(row));
+                let rate = past.map(|(_, rate)| rate).fold(reach.capacity, f64::max);
+                let target = lakes.get_mut(lake.as_str()).unwrap();
+                target.range += 3600. * rate * reach.transport.longest_delay();
+                destination[edge] = Some(target.index);
+                transit[edge] = 0.;
+                arriving.push((edge, target.index));
+            }
             let mut selected = Vec::new();
             for (i, slice) in slices.iter().enumerate() {
                 let weight = weight(slices, i, price);
@@ -272,37 +322,13 @@ impl TerminalValues {
                     if let [plane] = prepared.planes.as_slice() {
                         for &(r, m) in &plane.slopes {
                             linear[r] += weight * m;
+                            for &(edge, _) in arriving.iter().filter(|a| a.1 == r) {
+                                transit[edge] += weight * m;
+                            }
                         }
                     }
                     selected.push(prepared);
                 }
-            }
-            for (river, lake) in &group.transit_to {
-                if !assigned.insert(river) || !first.storage.contains_key(lake) {
-                    return Err(invalid(
-                        "duplicate river or transit destination outside group",
-                    ));
-                }
-                let edge = case
-                    .system
-                    .rivers
-                    .iter()
-                    .position(|r| &r.name == river)
-                    .ok_or_else(|| invalid("unknown river for transit valuation"))?;
-                let r = lakes[lake.as_str()].index;
-                transit[edge] = selected
-                    .iter()
-                    .map(|s| {
-                        let (active, _) = s.minimum(&|_| 0.);
-                        let slope = s.planes[active]
-                            .slopes
-                            .iter()
-                            .find(|(i, _)| *i == r)
-                            .unwrap()
-                            .1;
-                        s.weight * slope
-                    })
-                    .sum();
             }
             groups.push(Group {
                 name: group.name.clone(),
@@ -314,10 +340,26 @@ impl TerminalValues {
             linear,
             groups,
             transit,
+            destination,
         })
     }
 
-    pub fn evaluate(&self, change: impl Fn(usize) -> f64) -> Vec<TerminalIncome> {
+    /// Rivers whose water is valued by cuts together with this reservoir.
+    pub fn arriving(&self, reservoir: usize) -> impl Iterator<Item = usize> {
+        (0..self.destination.len()).filter(move |e| self.destination[*e] == Some(reservoir))
+    }
+
+    pub fn river_is_grouped(&self, river: usize) -> bool {
+        self.destination[river].is_some()
+    }
+
+    /// Income of each group. `change` is the final storage less the initial one, plus the
+    /// river water that will arrive, by reservoir, and `before` the river water at the start.
+    pub fn evaluate(
+        &self,
+        change: impl Fn(usize) -> f64,
+        before: impl Fn(usize) -> f64,
+    ) -> Vec<TerminalIncome> {
         self.groups
             .iter()
             .map(|g| {
@@ -327,7 +369,7 @@ impl TerminalValues {
                 for slice in &g.slices {
                     let (index, value) = slice.minimum(&change);
                     end_value += slice.weight * (slice.initial + value);
-                    delta += slice.weight * value;
+                    delta += slice.weight * (value - slice.minimum(&before).1);
                     binding.push(BindingCut {
                         price: slice.price,
                         weight: slice.weight,
@@ -356,13 +398,15 @@ impl TerminalValues {
     }
 
     /// Maximize a separate income variable under each selected lower envelope.
-    /// A single plane needs no auxiliary variable or constraint.
+    /// A single plane needs no auxiliary variable or constraint. `change` and `before`
+    /// are as in `evaluate`, and `initial` is a guess of the change.
     pub fn income<'m>(
         &self,
         model: &'m oximo::Model,
         zero: oximo::expr::Expr<'m>,
         change: impl Fn(usize) -> oximo::expr::Expr<'m>,
         initial: impl Fn(usize) -> f64,
+        before: impl Fn(usize) -> f64,
     ) -> Result<oximo::expr::Expr<'m>, Error> {
         use oximo::prelude::*;
         let mut total = zero;
@@ -376,16 +420,38 @@ impl TerminalValues {
                     .fold(zero + plane.offset, |sum, &(r, m)| sum + change(r) * m)
             };
             // The minimum of affine functions varies by at most the largest
-            // variation of a constituent plane over the storage box.
+            // variation of a constituent plane over the storage and river water.
+            let start = slice.minimum(&before).1;
             let y = terminal_income[[k]];
             model.set_initial(y, (slice.minimum(&initial).1 / slice.scale).clamp(-1., 1.))?;
             for plane in &slice.planes {
                 constraint!(model, y <= affine(plane) / slice.scale);
             }
-            total = total + y * (slice.weight * slice.scale);
+            total = total + y * (slice.weight * slice.scale) - slice.weight * start;
         }
         Ok(total)
     }
+}
+
+/// Whether water of a river can reach a reservoir before any other.
+fn flows_to(system: &HydroSystem, river: &River, lake: &str) -> bool {
+    let mut reached = vec![river.target.as_str()];
+    let mut next = 0;
+    while let Some(&place) = reached.get(next) {
+        next += 1;
+        if place == lake {
+            return true;
+        }
+        if system.reservoirs.iter().any(|r| r.name == place) {
+            continue;
+        }
+        for onward in system.rivers.iter().filter(|r| r.source == place) {
+            if !reached.contains(&onward.target.as_str()) {
+                reached.push(&onward.target);
+            }
+        }
+    }
+    false
 }
 
 /// Hat functions on the price grid with constant continuation at either end.

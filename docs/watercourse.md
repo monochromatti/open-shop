@@ -488,9 +488,9 @@ natural inflow volume for the final week. A shorter horizon is scaled to
 assign its coefficient to each connected reservoir. Include any inflow
 reference adjustment in `rhs`.
 
-Add `"transit_to": {"Reach": "Lake"}` to a group to value changes in the
-reach's inventory using the price-weighted slope for Lake at initial storage.
-This replaces the reach's scalar value. Supply the eventual destination
+Add `"transit_to": {"Reach": "Lake"}` to a group to count the water in the reach
+with the water in Lake. Every cut then applies to their sum, so the reach has no
+separate `transit_value`. This replaces the reach's scalar value. Supply the eventual destination
 explicitly, including for multi-reach paths. Unlisted rivers retain their
 own `water_value` in currency/m³.
 
@@ -499,6 +499,61 @@ initial state, and each selected slice's price, weight and zero-based binding
 cut index. Ties use the first minimum. Only the change enters
 `reservoir_value` and the optimization gap. A common additive income offset
 therefore leaves both the schedule objective and gap unchanged.
+
+### Cuts from sampled incomes
+
+`StorageSamples::new(reservoirs, volumes, transit_to)?` states volumes in m³ at which the
+income to go is known, with one for every reservoir in each sample. Its `value(&incomes)?` gives
+cuts for `terminal_values`. For example, solve tomorrow from each sample for everything that it
+may bring, average `income_to_go()` by probability, and use the cuts today.
+[`value_future`](#uncertain-days-ahead) does so for several days.
+
+The cuts form the least concave function that is nowhere below a sample. `excess` says how
+far each sample lies below it. Start costs and spillage can make the income nonconcave, and
+there the cuts value water wrongly. Sample the whole range that can be reached, also above a
+spillway crest, since cuts continue linearly beyond the samples. If no schedule exists from a
+volume, do not leave it out, but give the limit that stands in the way a price. The cuts are an
+approximation, not a bound.
+
+### Uncertain days ahead
+
+`value_future` computes what water is worth tonight when the prices and inflows of later days
+are known only from forecasts. The day itself is then an ordinary case.
+
+1. `DayForecast::percentiles(&levels, &courses)?` or `DayForecast::ensemble(members)?` holds the
+   courses of a quantity over a day.
+2. `Persistence::from_archive(&mornings)?` learns how much of a deviation from the forecast lasts
+   to the next day, and returns also how reliable the forecasts were. `Persistence::constant`
+   assumes the persistence instead.
+3. `Outlook::new(&forecasts, &bands, &persistence)?` divides each forecast into bands, such as
+   `[0., 0.7, 0.9, 1.]` for an inflow with rare floods. A state is one band of each quantity.
+   The outlook has the course of every quantity in each state and the probabilities of moving from
+   one state to another.
+4. `value_future(&outlook, case_of, &samples, &options, &progress)?` solves the case
+   `case_of(day, state)` from every sample, backward from the last day. `tonight.value` of
+   the result goes into the `terminal_values` of today.
+
+Each case states what water is worth after the last day. On earlier days the computed value
+takes its place for the sampled reservoirs, and other reservoirs keep theirs. So sample the
+reservoirs that can fill or empty within the days ahead, and give a seasonal lake its own water
+value. A group that values sampled and other reservoirs together is refused. Water in a river of
+`transit_to` counts with its lake throughout, so the river cannot have another water value.
+
+Choose bands with the work in mind. More of them follow the forecast more closely, but each
+state adds schedules. The single band `[0., 1.]` is a mean forecast, which is quick to compare
+with. Correct a forecast if its mean error in the archive is several times the standard error.
+`value_future` does not do so, because a correction learned from a short archive makes good
+forecasts worse.
+
+The work is one schedule for each day, state and sample. Set `SolveOptions::max_absolute_gap`, an
+amount well below the differences between samples. The result reports the `largest_gap`, the
+`excess` of the samples below the cuts, and every income. An income counts the sampled water with
+its full value and other water by its change. Input errors of any day are found before the first
+schedule. If a day has no schedule from some sample, the call fails and names it.
+
+Only volumes and the state connect the days: which units run at midnight is as each case says.
+The bands keep the mean of a forecast but not all of its spread, and an error in the forecast
+mean costs more than one in the probabilities.
 
 ## Tunnels
 

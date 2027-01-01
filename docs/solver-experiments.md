@@ -348,3 +348,108 @@ One known weakness remains. A dispatch can end where every small change raises
 the violation, although a schedule exists elsewhere, for example for a lake whose
 level falls 50 m over 18,000 m³ within an hour, where only the lowest flows obey
 the power limit.
+
+## Water values before uncertain days
+
+The method is in the paper under "Planning under uncertain prices and inflows". All prices and
+floods below are invented. Errors are one standard error of a paired difference.
+
+### One day with cuts against longer plans
+
+A lake of 400 million m³ has a fixed water value, above a pond that spills when it is full. Each
+morning shows the price level of the day (32, 48 or 64) and whether a flood of two days has
+begun, with a probability of 12% a day. Income over 80 paths of 20 days, measured before #238:
+
+| Value of the pond tonight | Pond of 2.2 days | Pond of 0.6 days |
+| --- | ---: | ---: |
+| Mean forecast, common end, income | 936,297 | 904,431 |
+| Mean forecast, own 14 days | −17,303 ± 1,263 | −6 ± 17 |
+| Day by day, common end | +3,087 ± 813 | +922 ± 504 |
+| Twelve sampled futures, common end | +2,485 ± 596 | +310 ± 279 |
+| Day by day, half the flood probability | +1,034 ± 170 | −506 ± 133 |
+| Day by day, twice the flood probability | +1,311 ± 1,017 | −276 ± 877 |
+| Mean forecast, half the flood probability | −25,944 ± 1,709 | −1,274 ± 242 |
+| Mean forecast, twice the flood probability | −647 ± 251 | +470 ± 704 |
+
+"Common end" looks five days ahead to one end value, from a recursion over 14 more days. It also
+values the water left on day 20 for all, which favours the methods that use it. The last four
+rows look ten days ahead.
+
+- Most of the gain comes from an end value that knows about floods. A mean forecast on twice
+  the true flood probability recovers it too, but the right amount must be found by simulation.
+- One day with cuts earns as much as a plan for the whole week, and solves ten times faster.
+  Constant water values lost 0.2 to 0.3% in a week whose pond empties within a day.
+- Sampled futures took 12 to 17 times as long to value as the recursion and were no better.
+- Solves of two to four days often left gaps of 20 to 120 after 4 to 8 s, and those of one day
+  about 10 after 0.15 s. So work backwards one day at a time.
+- Place samples above the crest and near the bend. Without one above it, the cuts
+  overvalued water there by up to 2,129.
+- Value the water left after the last day by something that knows about floods. A constant end
+  value rewarded the mean forecast for ending with a full pond, and cut the measured gain from
+  10,219 to 2,795.
+- Weight paths by their probabilities if floods are over-represented. Without weights the gains
+  looked up to twice as large or changed sign.
+
+### Probabilities from one day to the next
+
+A small exact dynamic program, not Straum, measured what the assumed chain loses in a world that
+does not obey it. An archive of 365 days, reservoirs that empty in two and six days:
+
+| Forecast | As given, 2 days | Corrected, 2 days | As given, 6 days | Corrected, 6 days |
+| --- | ---: | ---: | ---: | ---: |
+| Reliable, full distribution | 0.08% | 0.42% | 0.04% | 0.33% |
+| Percentiles 1 to 99 | 0.04% | 0.30% | 0.02% | 0.24% |
+| Percentiles 10 to 90 | 0.09% | 1.39% | 0.17% | 0.92% |
+| Ensemble of 50 | 0.30% | 0.36% | 0.19% | 0.23% |
+| Ensemble of 10 | 1.09% | 1.09% | 0.66% | 0.70% |
+| Spread 30% too narrow | 0.17% | 0.74% | 0.19% | 0.53% |
+| Price 8% high, floods 30% low | 2.71% | 0.42% | 2.05% | 0.33% |
+
+The correction maps each forecast value to the archived outcome of the same rank. Independent days
+lost 0.21% and 0.10%, and 500 sampled futures 0.61% and 0.19%.
+
+- An error of 0.1 in a day-to-day correlation of 0.8 cost at most 0.3%. Independent days
+  cost up to 4.7% at a true correlation of 0.95, with floods seen only on the day.
+- Tomorrow's forecast in the state changed the loss by −0.05 to +0.12 percentage points.
+  Where floods last one day and nine of ten are announced the evening before, it reduced it from
+  0.45% to 0.16% for the smaller reservoir, and not for the larger one.
+- Its parameters are hard to estimate. The size of forecast updates against the surprise of the
+  day gave noise on 60 days, and the variance of the surprise, taken as what the other terms
+  leave of one, was negative for up to 29% of the archives.
+- With Straum on the lake and ponds above, over 60 paths of 14 days, nine bands earned 533 ± 258
+  (0.05%) less than the true probabilities with the slow pond, and a mean forecast 3,094 ± 890
+  less.
+
+### The implemented `value_future`
+
+The walk over the sides of the convex hull failed for some regular grids, such as 3 × 13 and 4 ×
+5 samples. The first side was accepted when no sample lay more than 1e-10 above it. That is 1%
+of the amount by which incomes are moved to separate samples in a common plane, so the first
+side could miss the hull, and then the walk never closed. Accepting only rounding, 1e-13, finds
+one to three cuts for all tested grids with flat, linear and capped incomes. Strictly concave
+incomes need more steps: over 20,000 for 4 volumes of each of five reservoirs, so the limit is
+now 100,000.
+
+We ran `python/examples/uncertain_days.py` day by day: 60 paired paths of 10 days, four days
+ahead, a pond that its station empties in about a day, and an absolute gap of 30 for each
+schedule. Water left on the last day has the seasonal value in all cases. Forecasts were
+computed for the nearest of 25 states of the made-up world. Errors are one standard error of the
+paired difference.
+
+| Value of the pond tonight | Income against nine states |
+| --- | --- |
+| Nine states of price and inflow | 494,808 |
+| One band, which is a mean forecast | -129 ± 134 (0.03%) |
+| Fixed seasonal water value | -2,676 ± 337 (0.54%) |
+
+- The gain over a mean forecast is not resolved, since the gaps alone permit 300 over ten days.
+  Prices change slowly in this example and floods are mild. The paper has cases with rarer,
+  larger floods, where the mean forecast loses more. Try one band first: it needs a ninth of the
+  schedules.
+- 180 schedules take 35 s on four processors, with two solved at a time. Each search has threads
+  of its own. Before the upper bound was rewritten in #255 they took 19 s, with the same
+  incomes. Without `value_future`, 27 single days of the same lake and pond to a gap of 0.3%
+  went from 2.5 s to 4.7 s in all between #258 and #260. We have not looked for the cause. Small
+  cases are solved by the hundred here, so they are worth timing when the bound changes.
+- An absolute gap is needed. The objective of a day counts the change of the water value and can
+  be near zero, so a relative gap then asks for more than the time steps can resolve.

@@ -906,8 +906,8 @@ fn an_income_on_finer_steps_does_not_end_the_search() {
             Search::Improve(known, BoundScope::Case),
             Deadline::after(std::time::Instant::now(), 20.),
             Goal {
-                gap: 1e-3,
                 tighten: false,
+                ..Goal::within(1e-3)
             },
             &|candidate| {
                 plans.lock().unwrap().insert(candidate.plan.clone());

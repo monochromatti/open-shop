@@ -56,13 +56,26 @@ class Income:
     gate_movements: float
     limits: float
     """Cost of what lies outside the priced limits."""
+    remaining_water: float
+    """Value of all water left at the end, and not its change. It is no part of `total`.
+    `future_income` states it, and a `water_value` counts from an empty reservoir or river."""
 
     @property
     def total(self) -> float:
+        """The objective, which counts changes in the value of water."""
         costs = (
             self.reserve_shortfall + self.starts + self.stops + self.gate_movements + self.limits
         )
         return self.energy + self.reservoirs + self.rivers + self.reserves - costs
+
+    @property
+    def to_go(self) -> float:
+        """Income in the case plus the value of all water left at its end.
+
+        Unlike `total`, it can be compared and averaged between different initial
+        volumes and values of water, as `cuts_from_incomes` needs.
+        """
+        return self.total - self.reservoirs - self.rivers + self.remaining_water
 
 
 @dataclass(frozen=True)
@@ -73,6 +86,8 @@ class Bound:
     gap: float | None
     """Distance to the bound, relative to the income on these time steps. None if the
     schedule breaks a limit on these time steps, so that the bound does not concern it."""
+    absolute_gap: float | None
+    """The same distance in the currency."""
 
 
 @dataclass(frozen=True)
@@ -129,10 +144,12 @@ class _Components(TypedDict):
     shutdown_cost: float
     gate_adjustment_cost: float
     limit_cost: float
+    remaining_water_value: float
 
 
 class _Gap(TypedDict):
     relative: float
+    absolute: float
 
 
 class _Bound(TypedDict):
@@ -232,6 +249,7 @@ class Schedule[T: Time = datetime]:
             stops=parts["shutdown_cost"],
             gate_movements=parts["gate_adjustment_cost"],
             limits=parts["limit_cost"],
+            remaining_water=parts["remaining_water_value"],
         )
 
     @property
@@ -244,7 +262,8 @@ class Schedule[T: Time = datetime]:
         if bound is None:
             return None
         gap = bound["gap"]
-        return Bound(bound["upper_bound"], gap["relative"] if gap else None)
+        relative, absolute = (gap["relative"], gap["absolute"]) if gap else (None, None)
+        return Bound(bound["upper_bound"], relative, absolute)
 
     def find_bound(self, *, time_limit: Duration = "30s") -> Bound | None:
         """Calculate what any schedule on the time steps of this one can earn at most.
@@ -257,7 +276,7 @@ class Schedule[T: Time = datetime]:
             InputError: The schedule breaks a limit, as a simulation can.
         """
         found = self._solution.find_bound(seconds(time_limit))
-        return Bound(*found) if found else None
+        return Bound(found[0], *(found[1] or (None, None))) if found else None
 
     @property
     def _bound_failure(self) -> str | None:

@@ -13,7 +13,7 @@ use super::passages::PassageStep;
 use super::scip::{LocalCut, Node};
 use super::surface::{Plane, PowerSurface, Reach};
 use crate::hydraulics::physics::WATER_WEIGHT;
-use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL, budget};
+use crate::numerics::accuracy::{EQUATION, GAP_SHARE, LINEAR, PHYSICAL};
 use crate::{Bounds, numerics::enclose};
 use oximo::prelude::*;
 
@@ -138,7 +138,7 @@ impl EnergyRows {
     /// flow yields over the whole drop of the watercourse.
     pub(super) fn initial(&self) -> Vec<Cut> {
         let most = self.energy_scale * WATER_WEIGHT * self.hours.iter().sum::<f64>();
-        let part = self.part(budget(1., most));
+        let part = self.part(GAP_SHARE * most);
         let mut rows: Vec<_> = self.laws.iter().flat_map(|law| law.planes(part)).collect();
         for step in &self.tunnels {
             let (r, tolerance) = (step.resistance, self.power(step.t, part) / WATER_WEIGHT);
