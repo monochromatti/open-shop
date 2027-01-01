@@ -322,6 +322,11 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
   narrow. Short runs mislead here: twelve hours ended at 0.26 % before and 0.43 % after in
   30 s, and at 0.29 % and 0.28 % in 120 s. In 30 s the tree visits fewer than 250 nodes, and
   the result depends on how the time limit is shared between the phases.
+- A test of narrow ranges found that the planes of a passage moved away from its discharge
+  as the ranges of its levels shrank. The slopes come from a sample over the range of the
+  flow, and a node that divides a level leaves that range wide, so that hardly any sampled
+  flow was possible at the levels. The node now takes the flows that its levels allow. The
+  error goes to zero, but no case here changed by more than the spread between runs.
 - Every law may err by an equal part of the allowed gap. Laws with small errors could leave
   their rest to the others, with the greatest `τ` for which `Σ min(error, τ)` is within the
   gap. The Tokke–Vinje day closed in 17 s instead of 20 s, but `adjustable-gates` stayed at

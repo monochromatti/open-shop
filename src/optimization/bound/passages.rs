@@ -50,6 +50,7 @@ use crate::numerics::{
     VariableForm,
     accuracy::{PHYSICAL, linear},
 };
+use crate::operation::limits::intersect;
 use crate::optimization::nlp::quadratic;
 use oximo::expr::VarId;
 use piqp::{CscMatrix, Problem};
@@ -97,8 +98,9 @@ impl PassageStep {
         [Some(true), both.then_some(false)].into_iter().flatten()
     }
 
-    /// The same passage with the flows and elevations that a node allows while it is
-    /// chosen.
+    /// The same passage with the elevations that a node allows while it is chosen, and the
+    /// flows that the node and these elevations allow. Elevations close together leave a
+    /// small part of the flows, and planes around all others would be far from the law.
     fn within(&self, node: &[Bounds]) -> Self {
         let flow = Argument {
             form: VariableForm::variable(self.flow.index(), self.scale),
@@ -108,10 +110,24 @@ impl PassageStep {
             form: end.form.clone(),
             range: end.within(Some(node)),
         };
+        let (source, target) = (end(&self.source), end(&self.target));
+        let passed = if self.falls {
+            self.passage.fall_range(self.openings, source.range)
+        } else {
+            let (from, to) = (source.range, target.range);
+            self.passage.flow_range(self.openings, from, to)
+        };
+        let allowed = flow.within(Some(node));
+        let range = intersect(allowed, passed);
         Self {
-            range: flow.within(Some(node)),
-            source: end(&self.source),
-            target: end(&self.target),
+            // No flow is left where the node holds no schedule.
+            range: if range.min <= range.max {
+                range
+            } else {
+                allowed
+            },
+            source,
+            target,
             ..self.clone()
         }
     }
@@ -612,6 +628,69 @@ mod tests {
                     assert!(least < 0.02 * span, "{least} {span}");
                 }
             }
+        }
+    }
+
+    /// Columns: flow, both levels and the choice of the position. The planes hold over the
+    /// ranges of a node and where the position is not chosen, and meet the law as the
+    /// ranges shrink.
+    #[test]
+    fn planes_meet_the_discharge_in_narrow_ranges() {
+        let section = Section::circle(5.).unwrap();
+        let passage = Arc::new(PreparedPassage::new(&Passage::new(vec![Element::reach(
+            100., section, 800., 35.,
+        )])));
+        let opening = Bounds::new(1., 1.);
+        let reach = Bounds::new(98., 109.);
+        let level = |i: usize| Argument {
+            form: VariableForm::variable(i, 1.),
+            range: reach,
+        };
+        let range = passage.flow_range(opening, reach, reach);
+        let law = PassageStep {
+            flow: column_id(0),
+            chosen: Some(column_id(3)),
+            range,
+            openings: opening,
+            source: level(1),
+            target: level(2),
+            falls: false,
+            passage: Arc::clone(&passage),
+            scale: 1.,
+            worth: 1.,
+        };
+        // Partly full, full, and the other way.
+        for levels in [[102.5, 101.2], [108., 106.5], [101.1, 103.]] {
+            let sign = f64::signum(levels[0] - levels[1]);
+            let discharge = |[a, b]: [f64; 2]| {
+                let (from, to) = if sign > 0. { (a, b) } else { (b, a) };
+                sign * passage.law(1.).discharge(from, to)
+            };
+            let mut gaps = vec![];
+            for width in [0.5, 0.05, 0.005] {
+                let around = levels.map(|h| Bounds::new(h - width, h + width));
+                let ranges = [range, around[0], around[1], Bounds::new(0., 1.)];
+                // A plane takes away most of the flow beyond the law, the next one most
+                // of the rest.
+                let mut beyond = [discharge(levels) + sign * 10., levels[0], levels[1], 1.];
+                for _ in 0..6 {
+                    let Some((row, excess)) = law.most_violated(&beyond, Some(&ranges), 1e-6)
+                    else {
+                        break;
+                    };
+                    let excess_at = |x: &[f64]| row.excess(|v| x[v.index()]);
+                    for (i, k) in (0..=6).flat_map(|i| (0..=6).map(move |k| (i, k))) {
+                        let at = |i: i32, r: Bounds| r.min + (r.max - r.min) * f64::from(i) / 6.;
+                        let h = [at(i, around[0]), at(k, around[1])];
+                        assert!(excess_at(&[discharge(h), h[0], h[1], 1.]) <= 1e-9, "{h:?}");
+                        assert!(excess_at(&[0., h[0], h[1], 0.]) <= 1e-9, "not chosen {h:?}");
+                    }
+                    beyond[0] -= sign * excess.max(0.);
+                }
+                gaps.push((beyond[0] - discharge(levels)).abs());
+            }
+            assert!(gaps[1] < gaps[0] / 5., "{levels:?} {gaps:?}");
+            assert!(gaps[2] < 0.01, "{levels:?} {gaps:?}");
         }
     }
 }

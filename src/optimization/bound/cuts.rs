@@ -279,6 +279,34 @@ impl Supplied {
 mod tests {
     use super::*;
 
+    /// Columns: flow, loss and the choice of the position. The tangent holds at every flow,
+    /// also if the position is not chosen, and gives the loss at its own.
+    #[test]
+    fn friction_exceeds_its_tangent_and_meets_it() {
+        let law = Friction {
+            flow: VarId(0),
+            loss: VarId(1),
+            chosen: Some(VarId(2)),
+            resistance: 0.02,
+            range: Bounds::new(-12., 15.),
+            supplied: None,
+            flow_scale: 5.,
+            energy_scale: 30.,
+            hours: 1.,
+            price: 50.,
+        };
+        let at = |q: f64| [q / 5., 0.02 * q.abs().powi(3) / 30., 1.];
+        for q in [-11., -2.5, 0.3, 7., 15.] {
+            let row = law.touching(&at(q)).unwrap();
+            let excess = |x: &[f64]| row.excess(|v| x[v.index()]);
+            for other in (-12..=15).map(f64::from) {
+                assert!(excess(&at(other)) <= 1e-12, "{q} {other}");
+            }
+            assert!(excess(&[0., 0., 0.]) <= 1e-12);
+            assert!(excess(&at(q)).abs() <= 1e-12, "{q}");
+        }
+    }
+
     /// Friction stays above the line whichever units run and however much water
     /// they take, and the line gives the loss of units that take turns.
     #[test]
