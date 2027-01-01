@@ -95,6 +95,13 @@ fn a_pump_takes_the_power_that_lifts_the_water() {
 }
 
 #[test]
+fn a_pump_takes_no_more_power_when_it_is_paid_to() {
+    let mut case = pumped_storage();
+    case["prices"]["values"] = json!([-60., 40., -30., 60.]);
+    closes(case);
+}
+
+#[test]
 fn a_pump_lifts_water_to_the_head_of_a_junction() {
     let mut case = pumped_storage();
     let system = &mut case["system"];
@@ -114,14 +121,44 @@ fn a_least_level_at_a_junction_limits_the_discharge() {
     closes(case);
 }
 
-/// The schedule keeps a margin for the heads within a step. The level of a large lake
-/// hardly changes, so none is needed here.
+#[test]
+fn a_pump_of_fixed_speed_lifts_the_discharge_of_its_head() {
+    let mut case = pumped_storage();
+    case["system"]["reservoirs"][0]["level"]["slope"] = json!(2e-5);
+    case["system"]["units"][2]["pump_characteristic"] = json!({
+        "heads": [20., 135., 170., 250.], "discharge": [20., 15., 10., 5.],
+        "efficiency": [0.84, 0.9, 0.82, 0.7]
+    });
+    closes(case);
+}
+
+/// A lake whose level hardly changes. Otherwise the schedule keeps a margin for the heads
+/// within a step where a limit depends on them.
+fn steady_lake() -> Value {
+    storage("High", 1.2e6, 2e6, [311.9, 1e-7], 0.008)
+}
+
+#[test]
+fn a_turbine_passes_more_at_a_greater_head() {
+    let mut case = plant_behind_a_tunnel();
+    let system = &mut case["system"];
+    system["reservoirs"][0] = steady_lake();
+    let curve = json!({ "x": [5., 15., 24., 34.], "y": [0.74, 0.87, 0.91, 0.86] });
+    let flow =
+        [[8., 14.], [10., 22.], [12., 30.]].map(|[min, max]| json!({ "min": min, "max": max }));
+    system["units"][0]["efficiency"] = json!({
+        "kind": "table", "heads": [110., 130., 150.], "curves": [curve, curve, curve],
+        "flow": flow
+    });
+    system["units"][0]["head"] = json!({ "min": 110., "max": 150. });
+    closes(case);
+}
+
 #[test]
 fn reserves_are_the_power_of_other_discharges() {
     for [up, down] in [[18., 9.], [40., 0.], [0., 30.]] {
         let mut case = plant_behind_a_tunnel();
-        let lake = &mut case["system"]["reservoirs"][0];
-        *lake = storage("High", 1.2e6, 2e6, [311.9, 1e-7], 0.008);
+        case["system"]["reservoirs"][0] = steady_lake();
         case["reserve_groups"] = json!([{
             "name": "Spinning", "units": ["Large", "Small"], "response_hours": 0.25,
             "up_price": up, "down_price": down, "up_max": 20., "down_max": 20.

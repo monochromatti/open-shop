@@ -32,6 +32,12 @@
 //!   1/η ≥ 2/η₀ − η/η₀²
 //! ```
 //!
+//! and, for efficiencies between `m` and `M` on the cell, from above
+//!
+//! ```text
+//!   1/η ≤ 1/m + 1/M − η/(m M)
+//! ```
+//!
 //! Any slopes give a valid plane. Above, those that matter make it lowest at a point of the
 //! commitment model, where it then touches the concave envelope of the power at the
 //! corners of the cells.
@@ -40,6 +46,7 @@ use super::{
     curves,
     cuts::Inequality,
     local::{Argument, Law, Side},
+    machine::{self, Surface},
 };
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::{
@@ -224,15 +231,18 @@ impl PowerSurface {
         }
     }
 
-    /// The side of the power on which the planes lie.
-    pub fn side(&self) -> Side {
-        self.side
-    }
-
     /// Power at discharge `q` and head `z` between both sides, up to `limit`.
     pub fn power(&self, q: f64, z: f64, limit: f64) -> f64 {
         let head = (z - self.loss * q * q).max(1e-3);
         self.unit.trial_power(q, head).min(limit)
+    }
+
+    /// Most power that counts while the power is held below the surface.
+    fn limit(&self) -> f64 {
+        match self.side {
+            Side::Above => f64::INFINITY,
+            Side::Below => self.unit.power.max,
+        }
     }
 
     /// The parts of the cells within `reach`.
@@ -381,6 +391,60 @@ impl PowerSurface {
             }
         }
         least.is_finite().then_some(least - ROUNDING * size)
+    }
+}
+
+/// For a product `q z` the closest planes below are parallel to the edges that meet at its
+/// least and at its greatest corner (McCormick). Here we take the same two pairs of edges.
+/// From above, the product in the lowest `P ≤ α q z + a q + c` at the point, with `α ≥ 0`,
+/// lies below the planes through the edges that meet at the two other corners `(q₀, z₀)`:
+///
+/// ```text
+///   q z ≤ z₀ q + q₀ z − q₀ z₀
+/// ```
+impl Surface for PowerSurface {
+    fn side(&self) -> Side {
+        self.side
+    }
+
+    fn value(&self, flow: f64, head: f64) -> f64 {
+        self.power(flow, head, self.limit())
+    }
+
+    fn planes(&self, [q, z]: [Bounds; 2], point: [f64; 2], tolerance: f64) -> Vec<machine::Plane> {
+        let reach = Reach {
+            flow: q,
+            head: z,
+            supply: z.max,
+            resistance: 0.,
+        };
+        if self.side == Side::Below {
+            let touching = self.touching(&reach, self.limit(), point, tolerance);
+            let planes = touching.into_iter().flat_map(|plane| {
+                [(q.min, z.max), (q.max, z.min)].map(|(q, z)| {
+                    let per_head = plane.energy * q;
+                    [
+                        plane.flow + plane.energy * z,
+                        per_head,
+                        plane.on - per_head * z,
+                    ]
+                })
+            });
+            return planes.collect();
+        }
+        let slope = |range: Bounds, at: &dyn Fn(f64) -> f64| {
+            let width = range.max - range.min;
+            let slope = (at(range.max) - at(range.min)) / width;
+            if slope.is_finite() { slope } else { 0. }
+        };
+        let corners = [(q.min, z.min), (q.max, z.max)].into_iter();
+        let planes = corners.filter_map(|(flow, head)| {
+            let per_flow = slope(q, &|q| self.value(q, head));
+            let per_head = slope(z, &|z| self.value(flow, z));
+            let on = self.below(&reach, [per_flow, per_head])?;
+            Some([per_flow, per_head, on])
+        });
+        planes.collect()
     }
 }
 
@@ -548,24 +612,39 @@ fn power(unit: &Unit, flow: Bounds, head: Bounds, side: Side) -> Polynomial {
             efficiency[0][2] = -head_curvature * d * d;
         }
     }
-    let mut most = f64::INFINITY;
+    // Shaft power of a pump, from its efficiencies on the cell.
+    let mut pumped = None;
     if unit.mode == UnitMode::Pump {
         let corners =
             |i: usize, j: usize| bernstein(3, i, |a| bernstein(2, j, |b| efficiency[a][b]));
         let values = (0..4).flat_map(|i| (0..3).map(move |j| corners(i, j)));
-        let least = values.fold(f64::INFINITY, f64::min);
-        if least > 0. {
-            most = WATER_WEIGHT * flow.max * head.max / least;
-        }
+        let (least, most) = values.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+            (a.min(v), b.max(v))
+        });
         let middle = [1., 0.5, 0.25, 0.125];
         let rows = efficiency.iter().zip(middle);
         let at = rows.map(|(row, s)| s * (row[0] + row[1] / 2. + row[2] / 4.));
         let middle: f64 = at.sum();
-        let middle = if middle > 0. { middle } else { 1. };
+        // The line `sum − η / product` on the given side of `1/η`.
+        let (sum, product) = match side {
+            Side::Below if least > 0. => ((1. / least + 1. / most), least * most),
+            Side::Below => return [[f64::INFINITY; 4]; 5],
+            Side::Above => {
+                let middle = if middle > 0. { middle } else { 1. };
+                (2. / middle, middle * middle)
+            }
+        };
         for value in efficiency.iter_mut().flatten() {
-            *value /= -middle * middle;
+            *value /= -product;
         }
-        efficiency[0][0] += 2. / middle;
+        efficiency[0][0] += sum;
+        let lifted = |q: f64, n: f64| WATER_WEIGHT * q * n;
+        let greatest = if least > 0. {
+            lifted(flow.max, head.max) / least
+        } else {
+            f64::INFINITY
+        };
+        pumped = Some(Bounds::new(lifted(flow.min, head.min) / most, greatest));
     }
     let mut monomial = [[0.; 4]; 5];
     for (i, row) in efficiency.iter().enumerate() {
@@ -587,10 +666,7 @@ fn power(unit: &Unit, flow: Bounds, head: Bounds, side: Side) -> Polynomial {
         }
     }
     if unit.electrical_efficiency != ElectricalEfficiency::Constant(1.) {
-        if unit.mode == UnitMode::Pump {
-            shaft.max = most;
-        }
-        let (slope, offset) = electrical_line(unit, shaft, side);
+        let (slope, offset) = electrical_line(unit, pumped.unwrap_or(shaft), side);
         for value in result.iter_mut().flatten() {
             *value = offset + slope * *value;
         }
@@ -633,6 +709,7 @@ fn electrical_line(unit: &Unit, shaft: Bounds, side: Side) -> (f64, f64) {
         // A machine gives at most what it takes.
         power.unwrap_or(match (unit.mode, side) {
             (UnitMode::Generate, Side::Above) => 0.,
+            (UnitMode::Pump, Side::Below) => rating.max,
             _ => t,
         })
     };

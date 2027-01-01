@@ -7,7 +7,8 @@
 //!   product, curve     here
 //!   mean level         mean_level.rs
 //!   lost energy        cuts.rs
-//!   unit power         surface.rs, machine_power.rs
+//!   unit power         surface.rs, machine.rs
+//!   unit discharge     discharge.rs, machine.rs
 //!   passage            passages.rs
 //! ```
 //!

@@ -14,7 +14,7 @@
 //!   unit        x + y = q h_source,   y ≥ q (h_outlet − lowest outlet head)
 //!               P ≤ α x + a q + c · on                              (surface.rs)
 //!   reserve     P ± r is the power at other discharges `q±` and the same heads of the
-//!               nodes                                         (machine_power.rs)
+//!               nodes                                         (machine.rs)
 //! ```
 //!
 //! The generated power of all units on a network is thus limited by one
@@ -32,10 +32,11 @@
 
 use super::{
     cuts::{EnergyRows, Friction, Supplied},
+    discharge::DischargeLimit,
     gates::{Branch, Gates, Position},
     hydraulics::Network,
     local::{Argument, Curve, Law, Relation, Shape, Side},
-    machine_power::MachinePower,
+    machine::{Running, Surface},
     mean_level::{MeanLevel, Segment},
     passages::PassageStep,
     surface::{Power, PowerSurface},
@@ -43,7 +44,7 @@ use super::{
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::model::PreparedTunnel;
 use crate::numerics::accuracy::{LINEAR, PHYSICAL};
-use crate::operation::limits::{Direction, Machine};
+use crate::operation::limits::{self, Direction};
 use crate::reserves::{Output, response_allowance};
 use crate::river::TransferEquation;
 use crate::{
@@ -224,14 +225,12 @@ impl<'m> Network<'_, 'm> {
         variable!(model, tunnel_loss[e in 0..ne, t in 0..nt] >= 0.);
         account.delayed_arrivals()?;
         let stored = account.stored_energy()?;
-        let units: Vec<_> = (0..nu)
-            .map(|g| [Side::Below, Side::Above].map(|side| account.power_surface(g, side)))
-            .collect();
+        let units: Vec<_> = (0..nu).map(|g| account.machine(g)).collect();
         for (t, &j) in mesh.interval.iter().enumerate() {
             let mut step = account.step(t, j)?;
-            for (g, surfaces) in units.iter().enumerate() {
+            for (g, machine) in units.iter().enumerate() {
                 let (x, y) = (unit_energy[[g, t]], outlet_energy[[g, t]]);
-                account.draw(&mut step, g, x.into(), y.into(), surfaces)?;
+                account.draw(&mut step, g, x.into(), y.into(), machine.as_ref())?;
             }
             for e in 0..ne {
                 let (x, loss) = (tunnel_energy[[e, t]], tunnel_loss[[e, t]]);
@@ -264,6 +263,15 @@ impl<'m> Network<'_, 'm> {
             hours: mesh.dt.iter().sum(),
         })
     }
+}
+
+/// What a unit can do over all heads and discharges that it reaches.
+struct Machine {
+    /// Its power, for planes above and below.
+    most: Arc<PowerSurface>,
+    least: Arc<PowerSurface>,
+    /// Limits on its discharge that depend on its head.
+    discharge: Vec<Arc<DischargeLimit>>,
 }
 
 /// The energy account of every pressure network. Energy columns are fluxes in
@@ -528,14 +536,11 @@ impl<'a, 'm> Account<'a, 'm> {
         constraint!(self.model, y / s >= (q * h.range.min + least) / s);
     }
 
-    /// The power of a unit over all heads and discharges it can reach. What a pump takes is
-    /// held from below alone, as no one gains by taking more.
-    fn power_surface(&self, g: usize, side: Side) -> Option<Arc<PowerSurface>> {
+    /// What unit `g` can do over all heads and discharges it can reach, or `None` if it
+    /// never runs.
+    fn machine(&self, g: usize) -> Option<Machine> {
         let problem = self.problem;
         let unit = &problem.case().system.units[g];
-        if (unit.mode, side) == (UnitMode::Pump, Side::Below) {
-            return None;
-        }
         let [a, b] = problem.data.topology.plant_of(g).ends;
         let mut head = Bounds::new(f64::INFINITY, 0.);
         let mut flow = Bounds::new(f64::INFINITY, 0.);
@@ -547,7 +552,13 @@ impl<'a, 'm> Account<'a, 'm> {
                 flow = flow.hull(q);
             }
         }
-        (flow.max > 0.).then(|| Arc::new(PowerSurface::new(unit, flow, head, side)))
+        let power = |side| Arc::new(PowerSurface::new(unit, flow, head, side));
+        let limits = DischargeLimit::of(unit).into_iter();
+        (flow.max > 0.).then(|| Machine {
+            most: power(Side::Below),
+            least: power(Side::Above),
+            discharge: limits.map(Arc::new).collect(),
+        })
     }
 
     /// A head as an elevation.
@@ -557,12 +568,13 @@ impl<'a, 'm> Account<'a, 'm> {
         self.argument(head.h + datum, range)
     }
 
-    /// Hold the power of unit `g` on the side of `surface` at a discharge and the heads
-    /// before and behind it. An error of 1 MWh is worth up to `price`.
-    fn machine_power(
+    /// Hold the power of unit `g` on the sides of `surfaces`, and its discharge within the
+    /// limits at its head, given the heads before and behind it. An error of 1 MWh is worth
+    /// up to `price`.
+    fn run(
         &self,
         (t, j, g): (usize, usize, usize),
-        surface: &Arc<PowerSurface>,
+        (surfaces, limits): (&[&Arc<PowerSurface>], &[Arc<DischargeLimit>]),
         [from, behind]: [Head<'m>; 2],
         (flow, power): (Expr<'m>, Expr<'m>),
         price: f64,
@@ -575,22 +587,39 @@ impl<'a, 'm> Account<'a, 'm> {
         let mut gross = up.form.scaled(sign);
         gross.add_scaled(&down.form, -sign);
         let range = up.range.add_scaled(-1., down.range);
-        let power_scale = unit.power.max.max(1.);
-        self.hold(MachinePower {
-            surface: Arc::clone(surface),
-            power: self.form(power)?,
-            on: id(self.master.on[[g, j]].into()),
-            flow: self.argument(flow, problem.unit_discharge_bounds(g, j))?,
-            gross: Argument {
-                form: gross,
-                range: match unit.mode {
-                    UnitMode::Generate => range,
-                    UnitMode::Pump => Bounds::new(-range.max, -range.min),
-                },
+        let gross = Argument {
+            form: gross,
+            range: match unit.mode {
+                UnitMode::Generate => range,
+                UnitMode::Pump => Bounds::new(-range.max, -range.min),
             },
-            power_scale,
-            worth: price * problem.mesh.dt[t] * power_scale,
-        });
+        };
+        let flow = self.argument(flow, problem.unit_discharge_bounds(g, j))?;
+        let hold = |surface: Arc<dyn Surface>, quantity: &VariableForm, scale: f64, power: f64| {
+            self.hold(Running {
+                surface,
+                quantity: quantity.clone(),
+                on: id(self.master.on[[g, j]].into()),
+                flow: flow.clone(),
+                gross: gross.clone(),
+                scale,
+                worth: price * problem.mesh.dt[t] * power * scale,
+            });
+        };
+        let power = self.form(power)?;
+        for &surface in surfaces {
+            hold(Arc::clone(surface) as _, &power, unit.power.max.max(1.), 1.);
+        }
+        let power_per_discharge = WATER_WEIGHT * greatest(gross.range);
+        for limit in limits {
+            let scale = unit.flow.max.max(1.);
+            hold(
+                Arc::clone(limit) as _,
+                &flow.form,
+                scale,
+                power_per_discharge,
+            );
+        }
         Ok(())
     }
 
@@ -608,7 +637,7 @@ impl<'a, 'm> Account<'a, 'm> {
         &self,
         step: &Step<'m>,
         p: usize,
-        surfaces: &[[Option<Arc<PowerSurface>>; 2]],
+        machines: &[Option<Machine>],
     ) -> Result<(), Error> {
         let (problem, model, network) = (self.problem, self.model, self.network);
         let Some(reserve) = network.reserve else {
@@ -636,7 +665,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 constraint!(model, q / scale <= on * (limits.max / scale));
                 let change = (q - network.flow[g][t]) * sign;
                 constraint!(model, change / scale >= 0.);
-                if let Some(most) = allowance(Machine::Unit(g), direction) {
+                if let Some(most) = allowance(limits::Machine::Unit(g), direction) {
                     constraint!(model, change / scale <= most / scale);
                 }
                 active.insert(g, q);
@@ -647,7 +676,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 model,
                 flow.0 / scale <= operating.plants[p][j].flow.max / scale
             );
-            if let Some(most) = allowance(Machine::Plant(p), direction) {
+            if let Some(most) = allowance(limits::Machine::Plant(p), direction) {
                 constraint!(model, (flow.0 - scheduled) * (sign / scale) <= most / scale);
             }
             let heads = [
@@ -657,20 +686,21 @@ impl<'a, 'm> Account<'a, 'm> {
             let price = greatest_price(problem).max(reserve_price(problem, p, j, direction));
             for (&g, &q) in &active {
                 let running = problem.unit_discharge_bounds(g, j);
+                let Some(machine) = &machines[g] else {
+                    continue;
+                };
                 if running.max <= 0. || running.min > running.max {
                     continue;
                 }
                 let margin = operating.units[g][j].reserve_margin[direction];
                 let capacity = reserve.total(direction, g, j) + network.unit_on[g][j] * margin;
                 let power = network.power[g][t] + capacity * sign;
-                let [most, least] = &surfaces[g];
                 let surface = match direction {
-                    Direction::Up => most,
-                    Direction::Down => least,
+                    Direction::Up => &machine.most,
+                    Direction::Down => &machine.least,
                 };
-                if let Some(surface) = surface {
-                    self.machine_power((t, j, g), surface, heads, (q, power), price)?;
-                }
+                let laws = (&[surface][..], &machine.discharge[..]);
+                self.run((t, j, g), laws, heads, (q, power), price)?;
             }
         }
         Ok(())
@@ -684,7 +714,7 @@ impl<'a, 'm> Account<'a, 'm> {
         g: usize,
         drawn: Expr<'m>,
         outlet: Expr<'m>,
-        [most, least]: &[Option<Arc<PowerSurface>>; 2],
+        machine: Option<&Machine>,
     ) -> Result<(), Error> {
         let (problem, model, s) = (self.problem, self.model, self.s);
         let (t, j) = (step.t, step.j);
@@ -700,14 +730,21 @@ impl<'a, 'm> Account<'a, 'm> {
         let unit = &problem.case().system.units[g];
         let (running, price) = (problem.unit_discharge_bounds(g, j), greatest_price(problem));
         let power_scale = unit.power.max.max(1.);
-        if running.max > 0.
+        if let Some(machine) = machine
+            && running.max > 0.
             && running.min <= running.max
-            && let Some(surface) = least
         {
+            // The energy balance below holds the most that a turbine gives.
+            let surfaces = match unit.mode {
+                UnitMode::Generate => &[&machine.least][..],
+                UnitMode::Pump => &[&machine.least, &machine.most],
+            };
             let power = self.network.power[g][t];
-            self.machine_power((t, j, g), surface, [from, behind], (q, power), price)?;
+            let laws = (surfaces, &machine.discharge[..]);
+            self.run((t, j, g), laws, [from, behind], (q, power), price)?;
         }
-        let Some(surface) = most else {
+        let turbine = machine.filter(|_| unit.mode == UnitMode::Generate);
+        let Some(Machine { most: surface, .. }) = turbine else {
             model.fix(outlet, 0.)?;
             self.product(t, x, (q, flow), from, Side::Above)?;
             let top = flow.max * from.range.max.max(0.) / s;

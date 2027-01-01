@@ -260,6 +260,11 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
 | Capacity reserves | 7.6 % | 0.079 %, 5 s | power at the activated discharges |
 | Capacity reserves and a loss in the outlet | 43.5 % | 0.04 to 6 %, 5 s | the same with its own level behind the machines |
 | Capacity reserves, level of the lake nearly constant | | 0.01 %, 0.5 s | |
+| Pump at negative prices | 1.9 % | 0.01 %, 0.1 s | power from above |
+| Pump of fixed speed | 2.2 % | 0.01 %, 0.2 s | discharge that belongs to the head |
+| Turbine with a greatest discharge for each head | 8.8 % | 0.32 %, 1.5 s | the same |
+| The same, level of the lake nearly constant | 4.7 % | 0.01 %, 0.1 s | |
+| Least level at a junction of tunnels from two lakes | 1.3 % | 1.3 % | open |
 
 - The level behind the machines is now a head of its own. The outlet links it to the
   receiving node by the law of a tunnel or passage.
@@ -279,6 +284,16 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
   in the outlet for the others. What stays in the first case is no law of the bound. A
   schedule holds its reserves at every moment, the bound at the mean head of a step, and
   the lake falls by 0.8 m in an hour. With a nearly constant level the gap closes.
+- The power of a pump was held from below only, on the thought that no one gains by taking
+  more. At negative prices one does. An existing test showed it, which had accepted a gap of
+  6 % for a pump on a small forebay. It now asks for 0.1 %.
+- The greatest discharge of a turbine at its head holds at every moment too, which leaves the
+  same margin as with reserves. Below two lakes the flows in the tunnels change during a step,
+  so the head of a junction at the end of a step does not follow from its mean.
+- Four more cases closed without a change: two lakes on one junction, a limit on the level of
+  a lake, a least discharge of a turbine at its head, and a spillway. For the spillway the
+  income of the schedule, on finer steps, lies 2.6 % above the bound, which is for the hourly
+  steps of the case. With steps of 1/8 h both are equal.
 - Computing planes took 80 % of the search with reserves, and solving the linear programs the
   rest. Every law was tried over the whole case first and then over the ranges of the node,
   where planes are no further away. With the node first, and the whole only if a plane there
