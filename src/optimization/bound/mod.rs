@@ -153,9 +153,20 @@ impl Goal {
     }
 
     pub fn of(options: &SolveOptions) -> Self {
+        let asked = options.max_relative_gap.is_some() || options.max_absolute_gap.is_some();
+        // Without a request, a gap finer than the time steps can resolve is not sought.
+        let resolved = if asked {
+            0.
+        } else {
+            options.time_accuracy.relative_objective
+        };
+        let gap = GapTarget {
+            relative: options.max_relative_gap.unwrap_or(resolved),
+            absolute: options.max_absolute_gap.unwrap_or(0.),
+        };
         Self {
-            gap: options.gap_target(),
-            tighten: options.max_relative_gap.is_some() || options.max_absolute_gap.is_some(),
+            gap,
+            tighten: asked,
         }
     }
 
@@ -174,7 +185,7 @@ impl Goal {
     /// Relative accuracy of linear programs that use a share of what the laws may
     /// overstate, at an income of this size.
     fn finest(self, income: f64) -> f64 {
-        GAP_SHARE * self.gap.in_units(income).budget(1.)
+        GAP_SHARE * self.gap.budget(income) / income
     }
 }
 
@@ -262,5 +273,33 @@ impl ObjectiveBound {
                 relative: (upper_bound - value) / size(value),
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn either_gap_is_enough_and_the_budget_follows_the_larger() {
+        let goal = |relative, absolute| {
+            Goal::of(&SolveOptions {
+                max_relative_gap: relative,
+                max_absolute_gap: absolute,
+                ..Default::default()
+            })
+        };
+        let allowed = |goal: Goal, income| goal.gap.allowed(income);
+        let both = goal(Some(0.01), Some(50.));
+        assert_eq!([1e3, 1e4].map(|income| allowed(both, income)), [50., 100.]);
+        // An amount alone asks for no share, and without a request the time steps decide.
+        assert_eq!(allowed(goal(None, Some(50.)), 1e9), 50.);
+        let resolved = SolveOptions::default().time_accuracy.relative_objective;
+        assert_eq!(allowed(goal(None, None), 1.), resolved);
+        assert!(!goal(None, None).tighten && goal(None, Some(50.)).tighten);
+        // The same target in another currency has the same relative accuracy.
+        let finest = |absolute, income| goal(Some(1e-4), Some(absolute)).finest(income);
+        assert!((finest(50., 1e3) / finest(500., 1e4) - 1.).abs() < 1e-12);
+        assert!((finest(50., 1e3) / (GAP_SHARE * GAP_SHARE * 0.05) - 1.).abs() < 1e-12);
     }
 }

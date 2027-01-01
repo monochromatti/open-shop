@@ -344,28 +344,25 @@ an archive says how one day follows from another:
 # By quantity, for each day ahead: the forecast of that morning, and what came.
 archive = [
     {
-        "price": [(op.Percentiles({10: low, 50: middle, 90: high}), outcome), ...],
-        "inflow": [(op.Ensemble(members), outcome), ...],
+        valley.price: [(op.Percentiles({10: low, 50: middle, 90: high}), outcome), ...],
+        pond.inflow: [(op.Ensemble(members), outcome), ...],
     },
     ...,
 ]
 persistence = op.Persistence.from_archive(archive)
 outlook = op.Outlook(
-    {"price": price_forecasts, "inflow": inflow_forecasts},  # From tomorrow on, one for each day.
+    {valley.price: price_forecasts, pond.inflow: inflow_forecasts},  # One for each day.
     persistence,
-    bands={"price": (0, 33, 67, 100), "inflow": (0, 70, 90, 100)},
+    bands={valley.price: (0, 33, 67, 100), pond.inflow: (0, 70, 90, 100)},
 )
 
 
-def later_day(day, values):
-    start = tomorrow + timedelta(days=day)
+def day_case(start):
     return (
         valley.case(start, start + timedelta(days=1), every="1h")
         .observe({lake.level: 312.0, pond.level: 151.0})
         .expect(
             {
-                valley.price: values["price"],
-                pond.inflow: values["inflow"],
                 lake.inflow: 12.0,
                 valley.future_income: 0.029 * lake.storage + 0.0105 * pond.storage,
             }
@@ -373,31 +370,35 @@ def later_day(day, values):
     )
 
 
-future = op.value_future(
-    outlook, later_day, {pond.storage: [0, 0.5e6, 1e6, 1.5e6, 2e6]}, absolute_gap=30
-)
-schedule = today.expect(
-    {valley.future_income: 0.029 * lake.storage + future.value}
-).solve()
+later = [day_case(tomorrow + timedelta(days=k)) for k in range(outlook.days)]
+samples = {pond.storage: [0, 0.5e6, 1e6, 1.5e6, 2e6]}
+future = op.value_future(outlook, later, samples, absolute_gap=30)
+income = 0.029 * lake.storage + future.tonight.value
+schedule = today.expect({valley.future_income: income}).solve()
 ```
 
-- *Courses.* Each course has one value for each interval of the day: 24 in hourly cases, and 23 or 25 when the clock changes. Percentiles and
-  ensembles can be used side by side. The names of the quantities are yours. For the
-  inflows of several reservoirs that rise together, join their courses into one and
-  split `values` again, as in `[*upper, *lower]` and `values["inflow"][:n]`. All must have the same unit.
-- *Archive.* `persistence.reliability` compares the forecasts with what came, by day ahead. Correct your
-  forecasts if `error` is several times its `standard_error`, which needs the mornings in order. We do not do so by ourselves, because a
-  correction learned from a short archive makes good forecasts worse. Without an archive, assume
-  `op.Persistence.constant({"price": 0.6, "inflow": 0.9})`.
-- *Bands.* A state is one band of each quantity. More bands follow the forecast more
-  closely, and every state adds schedules. The single band `(0, 100)` is a mean forecast, which is quick to compare with. A narrow band at the top keeps a rare flood apart.
+- *Courses.* Each course has one value for each interval of the day: 24 in hourly cases, and
+  23 or 25 when the clock changes. Percentiles and ensembles can be used side by side.
+  Inflows that rise together are one key, `(upper.inflow, lower.inflow)`, and their courses
+  one list, `[*of_upper, *of_lower]`.
+- *Archive.* `persistence.reliability` compares the forecasts with what came, by day ahead.
+  Correct your forecasts if `error` is several times its `standard_error`, which needs the
+  mornings in order. We do not do so by ourselves, because a correction learned from a short
+  archive makes good forecasts worse. Without an archive, assume
+  `op.Persistence.constant({valley.price: 0.6, pond.inflow: 0.9})`.
+- *Bands.* A state is one band of each quantity. More bands follow the forecast more closely,
+  and every state adds schedules. The single band `(0, 100)` is a mean forecast, which is quick
+  to compare with. A narrow band at the top keeps a rare flood apart.
 - *Volumes.* Sample the reservoirs that fill or empty within the days ahead, over all that
-  they can reach. They need no observed level in `later_day`, and no `water_value` today. The value that `later_day` gives to it
-  holds after the last day only. Other reservoirs keep the volume and value that you state.
-- *Rivers.* With `transit={river.storage: pond.storage}`, water on its way counts with the pond
-  that it will reach. Without it, a river keeps its own `water_value`, which is 0 if you state none.
-- *Work.* There is one schedule for each day, state and combination of volumes: 180 for four days, nine
-  states and five volumes, which takes about 20 seconds on four processors for a lake and a pond.
+  they can reach. They need no observed level on later days, and no `water_value` today. What
+  the later days say about their value holds after the last day only. Other reservoirs keep the
+  volume and value that you state.
+- *Rivers.* With `transit={river.storage: pond.storage}`, water on its way counts with the
+  pond that it will reach. Without it, a river keeps its own `water_value`, which is 0 if you
+  state none.
+- *Work.* There is one schedule for each day, state and combination of volumes. Four days, nine
+  states and five volumes make 180, which take about 20 seconds on four processors for a lake
+  and a pond.
 
 `examples/uncertain_days.py` runs all of this on made-up data. The mathematics is in the section on
 uncertain prices and inflows of the [paper](../paper/paper.pdf).
@@ -421,7 +422,7 @@ uncertain prices and inflows of the [paper](../paper/paper.pdf).
 
 The Python layer is plain Python without dependencies. It writes a `ScheduleCase` as
 JSON and reads trajectories by name. The Rust module `_native` has functions such as
-`solve` and `value_future`, and the classes `Solution` and `Outlook`. The interpreter
+`solve` and `value_future`, and classes such as `Solution` and `Outlook`. The interpreter
 lock is released during a solve, so threads can solve in parallel.
 
 Inside the package, as for a user, a quantity such as `unit.flow` is the name of a thing: it

@@ -2591,34 +2591,17 @@ distributions issued on that morning, and take their correlation over all mornin
 not lead times. Price and inflow together form a vector, $rho_k$ a matrix, and the correlation of the two on the same
 day must be estimated as well.
 
-*Tomorrow's forecast as state.* Such a planner expects to learn from outcomes only. In reality the next forecasts bring news as well, such as a flood
-warning. Let $m_k$ be the mean, over the forecast issued on day $k$ for the next day, of its scores in $F_(k+1)$. For $k >= 2$,
-
-$ x_(k+1) = m_k + b_(k+1), quad m_k = phi_k x_k + a_k, quad
-  phi_k^2 + "Var" a_k + "Var" b_(k+1) = 1. $ <eq:update>
-
-Here $a_k$ is the news and $b_(k+1)$ the surprise on the day, both independent and normal with mean zero. This is a small case
-of the model of forecast evolution by Heath and Jackson @heath1994. The forecast that supplies $m_k$ must be
-the first one issued after the outcome of day $k$ is known, or $phi_k$ comes out too low. A regression of $m_k$ on $x_k$ gives $phi_k$
-and $"Var" a_k$. $"Var" b_(k+1)$ is the mean square of $x_(k+1) - m_k$. The three
-terms are then divided by their sum, which should be near one before that. It must not be found as the
-remainder $1 - phi_k^2 - "Var" a_k$, which is often negative for short archives and small ensembles. We take the mean score and not the
-score of the median, because the median stays the same whether a flood has a probability of 1% or 45%. A warning two or more days ahead is
-still not represented for later mornings. The paths of an ensemble do not say how much is known a day ahead, and neither do percentiles.
-That comes only from successive forecasts.
+Such a planner expects to learn from outcomes only. In reality the next forecasts bring news as well, such as a flood
+warning. Heath and Jackson @heath1994 model how forecasts evolve. With the first forecast for tomorrow in the state too, a test changed
+the loss by about 0.1 percentage points at most, except for a small reservoir with floods of one day that are announced the evening before.
 
 *Transitions.* Divide the scores into bands. The probability from one band to
-another follows from @eq:scorechain or @eq:update by integration. The value of a band is the mean of $F_k^(-1)$ over it, which keeps the
+another follows from @eq:scorechain by integration. The value of a band is the mean of $F_k^(-1)$ over it, which keeps the
 mean of the forecast, but loses some of its spread. Bands should be narrow at the top of the inflow. With five
 bands of equal probability, a flood of $40 thin "m"^3"/s"$ with a probability of 12% would become one of $24 thin "m"^3"/s"$ with 20%. For a detailed day, a band also needs a course
 over the hours, from a typical ensemble member in the band or an archived day of similar score.
 
-*Less and more information.* If all three use the same probabilities of outcomes and exact solutions, the expected income from a given
-storage with @eq:update lies between that with the outcome alone and that with sampled futures, because more
-information cannot reduce the optimal income. This holds neither for the slopes, which decide the plan, nor exactly after division
-into bands.
-
-*Test.* A dynamic program solves the following model exactly, and it does not obey @eq:scorechain or @eq:update. Floods rise in one or two days, last several and
+*Test.* A dynamic program solves the following model exactly, and it does not obey @eq:scorechain. Floods rise in one or two days, last several and
 recede slowly, and are sometimes announced. Prices persist, fall with high inflow and have spikes. Each forecast is the exact distribution given all
 that is known, before we distort it. The plans treat price and inflow as independent, which they are not. All methods share the
 end value after seven days. The loss of a plan follows from its stationary distribution, without simulation error.
@@ -2645,11 +2628,6 @@ Bias costs far more than any choice of state. Correcting it helps, but the corre
 floods. With a forecast that was already reliable, it cost 1.27% after 60 days of archive, 0.42% after 365 and 0.07% after 1,095, for the smaller
 reservoir. Forecasts should be corrected only for errors that the archive shows clearly.
 
-Tomorrow's forecast in the state changed the loss in this model by $-0.05$ to $+0.12$ percentage points, and raised it by up to 0.7 with uncorrected bias. It is not worth its cost here. The forecast of
-this morning already contains today's warning, and only the value of future warnings is missing. In a second model all floods last one day
-and nine of ten are announced the evening before. There the inflow forecast in the state reduced the loss from 0.45% to 0.16% for the smaller reservoir, and
-changed it from 0.21% to 0.24% for the larger one. It is an extension for small reservoirs with short, well-announced floods.
-
 The same comparison with Straum uses the lake and pond of @tab:uncertain, with warnings and with floods that rise, peak and recede. The
 forecasts are reliable, and an archive of 365 days gives $rho_k$. All methods look four days ahead to one end value. Over 60 paths of 14 days,
 @eq:scorechain with nine bands earned $533 plus.minus 258$ (0.05%) less than cuts from the true probabilities with the pond of 2.2 days,
@@ -2674,8 +2652,7 @@ $ hat(W)_d (V, omega)
 
 The second line is the dual linear program. If the samples span the space of $V$, its vertices are
 the cuts $(a,m)$ that the short-term solve accepts. With one reservoir they are the sides of the upper
-convex hull of the points $(V^n, w_n)$, found in one pass through
-the sorted samples.
+convex hull of the points $(V^n, w_n)$.
 
 Outside the convex hull of the samples, @eq:envelope has no finite value, but its cuts continue linearly. For one
 reservoir and a concave $W_d$ with exact samples, this continuation lies above $W_d$ at both ends. It is worst above a
@@ -2825,7 +2802,7 @@ methods that use it.
 Straum computes $hat(W)_1$ from forecasts by @eq:scorechain and @eq:envelope. Today's information is known, so only
 the later days need a chain.
 
-*States.* Each uncertain quantity $i$, such as the price or the inflow, has bands of its scores. A state $s$ is one band of each.
+*States.* Each uncertain quantity, such as the price or the inflow, has bands of its scores, and a state is one band of each.
 The scores of two successive days are taken as jointly normal,
 
 $ vec(x_k, x_(k+1)) tilde cal(N) (0, mat(C_k, D_k^top; D_k, C_(k+1))), $ <eq:jointscores>
@@ -2848,7 +2825,7 @@ within the forecast. The mean course itself would smooth out the variation
 within the day.
 
 *Cuts.* With $R$ reservoirs, the envelope @eq:envelope is the upper side of a convex hull in $R+1$ dimensions. The
-simplex method finds the side above the centre of the samples. Each side passes through $R+1$ samples and has a neighbour
+simplex method finds the side above the mean of $R+1$ spread samples. Each side passes through $R+1$ samples and has a neighbour
 across every ridge of $R$ of them. Turning the plane about the ridge until it meets the next sample gives this
 neighbour, and so all sides are found from the first. Samples in a common plane are separated by incomes
 moved by about $10^(-8)$ of their range. The cuts themselves use the original incomes.

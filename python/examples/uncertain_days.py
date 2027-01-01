@@ -1,13 +1,12 @@
 """A small pond below a large lake, planned today for prices and inflows that are uncertain later.
 
-The pond fills or empties in about two days. What its water is worth tonight depends on
+The pond fills or empties in about a day. What its water is worth tonight depends on
 the days that follow, which have forecasts only: percentiles of the price and an ensemble of
 the inflow. All data are made up. Replace `world` by your own archive.
 """
 
 import math
 import random
-from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 
 import straum as op
@@ -87,8 +86,8 @@ def world(mornings: int, seed: int = 1) -> list[op.Morning]:
     ahead = range(1, DAYS_AHEAD + 1)
     return [
         {
-            "price": [(price_forecast(days[d][0], k), prices(days[d + k][0])) for k in ahead],
-            "inflow": [
+            valley.price: [(price_forecast(days[d][0], k), prices(days[d + k][0])) for k in ahead],
+            pond.inflow: [
                 (inflow_forecast(days[d][1], k, chance), inflow(days[d + k][1])) for k in ahead
             ],
         }
@@ -101,46 +100,34 @@ def outlook_from(level: float, rain: float, persistence: op.Persistence) -> op.O
     ahead = range(1, DAYS_AHEAD + 1)
     return op.Outlook(
         {
-            "price": [price_forecast(level, k) for k in ahead],
-            "inflow": [inflow_forecast(rain, k, chance) for k in ahead],
+            valley.price: [price_forecast(level, k) for k in ahead],
+            pond.inflow: [inflow_forecast(rain, k, chance) for k in ahead],
         },
         persistence,
-        bands={"price": (0, 100 / 3, 200 / 3, 100), "inflow": (0, 70, 90, 100)},
+        bands={valley.price: (0, 100 / 3, 200 / 3, 100), pond.inflow: (0, 70, 90, 100)},
     )
 
 
 SEASON = LAKE_VALUE * lake.storage + POND_VALUE * pond.storage + POND_VALUE * tailrace.storage
 
 
-def day_case(
-    start: datetime,
-    price: Sequence[float],
-    water: Sequence[float],
-    income: op.TerminalValue = SEASON,
-) -> op.Case:
-    """One day with known prices and inflow, and what the water left after it will earn."""
+def day_case(start: datetime) -> op.Case:
+    """One day without its price and the inflow of the pond."""
     return (
         valley.case(start, start + DAY, every="1h")
         .observe({lake.storage: 200e6, pond.storage: 1.2e6})
-        .expect(
-            {
-                valley.price: price,
-                lake.inflow: 12.0,
-                pond.inflow: water,
-                valley.future_income: income,
-            }
-        )
+        .expect({lake.inflow: 12.0, valley.future_income: SEASON})
     )
 
 
-def later_day(day: int, values: Mapping[str, list[float]]) -> op.Case:
-    return day_case(TODAY + (day + 1) * DAY, values["price"], values["inflow"])
+def later_days() -> list[op.Case]:
+    return [day_case(TODAY + k * DAY) for k in range(1, DAYS_AHEAD + 1)]
 
 
 def water_values(outlook: op.Outlook) -> op.FutureValue:
     return op.value_future(
         outlook,
-        later_day,
+        later_days(),
         {pond.storage: VOLUMES},
         transit={tailrace.storage: pond.storage},
         absolute_gap=30.0,
@@ -158,13 +145,13 @@ def main() -> None:
     level, rain = 0.5, 1.0
     outlook = outlook_from(level, rain, persistence)
     future = water_values(outlook)
-    print("the samples lie below the cuts by at most", max(future.excess.values()))
+    print("the samples lie below the cuts by at most", max(future.tonight.excess.values()))
     print("largest gap of a day:", future.largest_gap)
 
-    known = prices(level), inflow(rain)
-    fixed = day_case(TODAY, *known).solve(absolute_gap=30.0)
-    income = LAKE_VALUE * lake.storage + future.value
-    planned = day_case(TODAY, *known, income).solve(absolute_gap=30.0)
+    today = day_case(TODAY).expect({valley.price: prices(level), pond.inflow: inflow(rain)})
+    fixed = today.solve(absolute_gap=30.0)
+    income = LAKE_VALUE * lake.storage + future.tonight.value
+    planned = today.expect({valley.future_income: income}).solve(absolute_gap=30.0)
     for name, schedule in (("fixed water value", fixed), ("uncertain days", planned)):
         left = schedule[pond.storage.at(schedule.end)][0]
         print(f"{name}: {left:,.0f} m³ left in the pond")

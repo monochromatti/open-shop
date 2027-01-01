@@ -712,20 +712,39 @@ def _sampled[V: Volumes](
     storages: Sequence[Storage], incomes: Mapping[V, float], transit: Transits | None
 ) -> SampledIncome[V]:
     volumes = sorted(incomes)
-    names = [s._subject.parts[0].name for s in storages]
-    found = _native.cuts_from_incomes(names, [[*v] for v in volumes], [incomes[v] for v in volumes])
-    excess = dict(zip(volumes, found[1], strict=True))
-    return SampledIncome(from_native(found, storages, transit), excess)
+    found = samples_of(storages, volumes, transit).value([incomes[v] for v in volumes])
+    return from_native(found, storages, volumes, transit)
 
 
-def from_native(
-    found: _native.Cuts, storages: Sequence[Storage], transit: Transits | None
-) -> LeastValue:
+def samples_of(
+    storages: Sequence[Storage], volumes: Sequence[Volumes], transit: Transits | None
+) -> _native.StorageSamples:
+    if not all(isinstance(s, Storage) for s in storages):
+        raise InputError("sample the storage of reservoirs, such as pond.storage")
+    for river, lake in (transit or {}).items():
+        if not isinstance(river, Transit) or not isinstance(lake, Storage):
+            raise InputError("transit: write {river.storage: pond.storage}")
+    towards = {river._part.name: _name(lake) for river, lake in (transit or {}).items()}
+    return _native.StorageSamples([*map(_name, storages)], [[*v] for v in volumes], towards)
+
+
+def _name(storage: Storage) -> str:
+    return storage._subject.parts[0].name
+
+
+def from_native[V: Volumes](
+    found: _native.Cuts,
+    storages: Sequence[Storage],
+    volumes: Sequence[V],
+    transit: Transits | None,
+) -> SampledIncome[V]:
+    cuts, excess = found
     planes = (
         sum(slope * (s - volume) for s, (volume, slope) in zip(storages, at, strict=True)) + income
-        for income, at in found[0]
+        for income, at in cuts
     )
-    return minimum(*planes, transit=transit)
+    value = minimum(*planes, transit=transit)
+    return SampledIncome(value, dict(zip(volumes, excess, strict=True)))
 
 
 def by_price(

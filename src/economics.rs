@@ -82,7 +82,8 @@ impl ObjectiveComponents {
     ///
     /// `total` counts the change in the value of water. Its optima from different
     /// initial volumes or cut tables therefore have different zeros, while these
-    /// incomes can be compared and averaged, as [`crate::cuts_from_incomes`] needs.
+    /// incomes can be compared and averaged, as
+    /// [`crate::StorageSamples::value`] needs.
     pub fn income_to_go(&self) -> f64 {
         self.total() - self.reservoir_value - self.transit_value + self.remaining_water_value
     }

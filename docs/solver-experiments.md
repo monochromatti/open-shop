@@ -309,6 +309,15 @@ A small exact dynamic program, not Straum itself, tested how to obtain day-to-da
 probabilities from separate forecasts for each day. The method and results are in
 the paper under "From forecasts to transition probabilities". What it does not say:
 
+- Tomorrow's forecast can join the outcome in the state. Let `m_k` be the mean score, in the
+  distribution that this morning's forecast gives for day k+1, of the forecast issued on day k. Then
+  `x_{k+1} = m_k + b_{k+1}` and `m_k = φ_k x_k + a_k`, with the news `a_k`, the surprise
+  `b_{k+1}` and `φ_k² + Var a_k + Var b_{k+1} = 1`. In the model of the paper's table this
+  changed the loss by -0.05 to +0.12 percentage points, and raised it by up to 0.7 with
+  uncorrected bias. Where all floods last one day and nine of ten are announced the evening
+  before, it reduced the loss from 0.45% to 0.16% for a reservoir that empties in two days, and
+  changed it from 0.21% to 0.24% for one of six days. Use the mean score and not the score of
+  the median, which is the same whether a flood has a probability of 1% or 45%.
 - Estimating persistence from the size of forecast updates against the surprise of
   the day fails on short archives. The surprise is small when forecasts are good, so
   the slope is noise: 60 days lost 0.67% where ignoring the forecast lost 0.10%.
@@ -328,6 +337,13 @@ the paper under "From forecasts to transition probabilities". What it does not s
   such as "no flood". Taking the first of several equal ranks made a longer archive worse.
 
 ### The implemented `value_future`
+
+The walk over the sides of the convex hull failed for some regular grids, such as 3 × 13 and
+4 × 5 samples. The first side was accepted when no sample lay more than 1e-10 above it. That is 1%
+of the amount by which incomes are moved to separate samples in a common plane, so the first
+side could miss the hull, and then the walk never closed. Accepting only rounding, 1e-13, finds one
+to three cuts for all tested grids with flat, linear and capped incomes. Strictly concave incomes need
+more steps: over 20,000 for 4 volumes of each of five reservoirs, so the limit is now 100,000.
 
 We ran `python/examples/uncertain_days.py` day by day: 60 paired paths of 10 days, four days
 ahead, a pond that its station empties in about a day, and an absolute gap of 30 for each schedule. Water

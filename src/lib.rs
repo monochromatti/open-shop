@@ -12,10 +12,11 @@ pub use terminal::{
 };
 mod future;
 pub use future::{
-    FutureError, FutureValue, StorageSamples,
-    chain::{Outlook, Persistence},
-    cuts::{SampledIncome, cuts_from_incomes},
+    FutureError, FutureValue,
+    chain::Outlook,
+    cuts::{SampledIncome, StorageSamples},
     forecast::DayForecast,
+    persistence::{Morning, Persistence, Reliability},
     value_future,
 };
 mod hydraulics;
@@ -176,18 +177,6 @@ impl Default for SolveOptions {
 }
 
 impl SolveOptions {
-    /// Without a request, a gap finer than the time steps can resolve is not sought.
-    pub(crate) fn gap_target(&self) -> numerics::accuracy::GapTarget {
-        let relative = match (self.max_relative_gap, self.max_absolute_gap) {
-            (None, None) => self.time_accuracy.relative_objective,
-            (relative, _) => relative.unwrap_or(0.),
-        };
-        numerics::accuracy::GapTarget {
-            relative,
-            absolute: self.max_absolute_gap.unwrap_or(0.),
-        }
-    }
-
     fn validate(&self) -> Result<(), Error> {
         self.time_accuracy.validate()?;
         let gaps = [self.max_relative_gap, self.max_absolute_gap];

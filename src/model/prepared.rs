@@ -102,12 +102,10 @@ impl<'a> PreparedProblem<'a> {
     /// or the end. At the start it follows from past releases and is a constant.
     pub(crate) fn river_water(&self, reservoir: usize, at_end: bool) -> LinearForm {
         let mut water = LinearForm::default();
-        for (inventory, to) in (self.routing.inventory.iter()).zip(&self.data.terminal.destination)
-        {
-            if *to == Some(reservoir) {
-                let vertex = if at_end { inventory.len() - 1 } else { 0 };
-                water.add_scaled(&inventory[vertex], 1.);
-            }
+        for river in self.data.terminal.arriving(reservoir) {
+            let inventory = &self.routing.inventory[river];
+            let vertex = if at_end { inventory.len() - 1 } else { 0 };
+            water.add_scaled(&inventory[vertex], 1.);
         }
         water
     }

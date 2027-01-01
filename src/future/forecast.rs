@@ -6,7 +6,6 @@
 //! and about 1.3 at the 90th percentile. A band is a range of probabilities `[a, b]`. Its
 //! course has the mean of the quantity over that part of the distribution.
 use crate::Error;
-use serde::{Deserialize, Serialize};
 
 /// Scores beyond these probabilities say more about the tails that we assume than about
 /// the forecast.
@@ -14,18 +13,25 @@ const TAIL: f64 = 0.01;
 
 /// The forecast of a quantity for one day. A course has a value for each interval of the
 /// day. Inflows that rise together can share their uncertainty: join their courses into one.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum DayForecast {
-    /// A course for each probability in `levels`, between 0 and 1 and increasing. Values
-    /// between them are interpolated, and the outer segments continue to 0 and 1. If no
-    /// value is negative, they end at zero.
-    Percentiles {
-        levels: Vec<f64>,
+#[derive(Clone, Debug)]
+pub struct DayForecast(Distribution);
+
+#[derive(Clone, Debug)]
+enum Distribution {
+    /// Courses at rising probabilities from 0 to 1, linear between them.
+    Quantiles {
+        nodes: Vec<f64>,
         courses: Vec<Vec<f64>>,
     },
-    /// Equally probable courses.
-    Ensemble { members: Vec<Vec<f64>> },
+    /// Equally probable courses, in the order of their means.
+    Members(Vec<Vec<f64>>),
+}
+
+/// Scores in percentiles and in ensembles differ, so an archive needs the kind in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Percentiles,
+    Ensemble,
 }
 
 pub(super) fn mean(course: &[f64]) -> f64 {
@@ -33,46 +39,31 @@ pub(super) fn mean(course: &[f64]) -> f64 {
 }
 
 impl DayForecast {
-    /// Values in each course.
-    pub fn intervals(&self) -> usize {
-        self.courses().first().map_or(0, Vec::len)
-    }
-
-    fn courses(&self) -> &[Vec<f64>] {
-        match self {
-            Self::Percentiles { courses, .. } => courses,
-            Self::Ensemble { members } => members,
+    /// A course for each probability in `levels`, between 0 and 1 and increasing. Values
+    /// between them are interpolated, and the outer segments continue to 0 and 1. If no
+    /// value is negative, they end at zero.
+    pub fn percentiles(levels: &[f64], courses: &[Vec<f64>]) -> Result<Self, Error> {
+        same_length(courses)?;
+        if levels.len() != courses.len() || levels.len() < 2 {
+            return Err(invalid(
+                "expected a course for each of at least two percentiles",
+            ));
         }
-    }
-
-    pub(super) fn validate(&self) -> Result<(), Error> {
-        let invalid = |s: &str| Err(Error::Input(format!("forecast: {s}")));
-        let courses = self.courses();
-        let size = self.intervals();
-        if size == 0 || courses.iter().any(|c| c.len() != size) {
-            return invalid("expected courses of the same length");
+        if levels.iter().any(|p| !(*p > 0. && *p < 1.)) || levels.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(invalid("percentiles must increase between 0 and 100"));
         }
-        if courses.iter().flatten().any(|v| !v.is_finite()) {
-            return invalid("values must be finite");
-        }
-        if let Self::Percentiles { levels, .. } = self {
-            if levels.len() != courses.len() || levels.len() < 2 {
-                return invalid("expected a course for each of at least two percentiles");
-            }
-            if levels.iter().any(|p| !(*p > 0. && *p < 1.))
-                || levels.windows(2).any(|p| p[0] >= p[1])
-            {
-                return invalid("percentiles must increase between 0 and 100");
-            }
-            if (courses.windows(2)).any(|c| c[0].iter().zip(&c[1]).any(|(a, b)| a > b)) {
-                return invalid("a higher percentile has a lower value");
+        for (p, pair) in levels.windows(2).zip(courses.windows(2)) {
+            for (k, (low, high)) in pair[0].iter().zip(&pair[1]).enumerate() {
+                if low > high {
+                    return Err(invalid(&format!(
+                        "in interval {k}, percentile {} is {low}, above percentile {} with {high}; \
+                         sort the values of each interval",
+                        percent(p[0]),
+                        percent(p[1])
+                    )));
+                }
             }
         }
-        Ok(())
-    }
-
-    /// Percentiles with the continuation of the outer segments to 0 and 1.
-    fn quantiles(levels: &[f64], courses: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
         let last = levels.len() - 1;
         let floor = if courses[0].iter().all(|v| *v >= 0.) {
             0.
@@ -85,30 +76,51 @@ impl DayForecast {
                 .map(|(x, y)| (x + share * (y - x)).max(floor))
                 .collect()
         };
-        let mut nodes = vec![0.];
-        nodes.extend(levels);
-        nodes.push(1.);
-        let mut values = vec![outer(0., 0, 1)];
-        values.extend(courses.iter().cloned());
-        values.push(outer(1., last - 1, last));
-        (nodes, values)
+        let (lowest, highest) = (outer(0., 0, 1), outer(1., last - 1, last));
+        Ok(Self(Distribution::Quantiles {
+            nodes: [&[0.], levels, &[1.]].concat(),
+            courses: [&[lowest], courses, &[highest]].concat(),
+        }))
+    }
+
+    /// Equally probable courses, in any order.
+    pub fn ensemble(mut members: Vec<Vec<f64>>) -> Result<Self, Error> {
+        same_length(&members)?;
+        members.sort_by(|a, b| mean(a).total_cmp(&mean(b)));
+        Ok(Self(Distribution::Members(members)))
+    }
+
+    pub(super) fn kind(&self) -> Kind {
+        match self.0 {
+            Distribution::Quantiles { .. } => Kind::Percentiles,
+            Distribution::Members(_) => Kind::Ensemble,
+        }
+    }
+
+    fn courses(&self) -> &[Vec<f64>] {
+        match &self.0 {
+            Distribution::Quantiles { courses, .. } | Distribution::Members(courses) => courses,
+        }
+    }
+
+    /// Values in each course.
+    pub fn intervals(&self) -> usize {
+        self.courses()[0].len()
     }
 
     /// Mean of the forecast over the day.
-    pub fn mean(&self) -> Result<f64, Error> {
-        self.validate()?;
-        Ok(match self {
-            Self::Percentiles { .. } => mean(&self.bands(&[0., 1.])[0]),
-            Self::Ensemble { members } => {
+    pub fn mean(&self) -> f64 {
+        match &self.0 {
+            Distribution::Quantiles { .. } => mean(&self.bands(&[0., 1.])[0]),
+            Distribution::Members(members) => {
                 members.iter().map(|m| mean(m)).sum::<f64>() / members.len() as f64
             }
-        })
+        }
     }
 
     /// Standard normal score of a course in this forecast, by its mean. Values that
     /// several percentiles or members share count half below and half above.
     pub fn score(&self, outcome: &[f64]) -> Result<f64, Error> {
-        self.validate()?;
         if outcome.len() != self.intervals() || outcome.iter().any(|v| !v.is_finite()) {
             return Err(Error::Input(
                 "an outcome needs a finite value for each interval of its forecast".into(),
@@ -116,13 +128,13 @@ impl DayForecast {
         }
         let y = mean(outcome);
         let tie = 1e-9 * y.abs().max(1.);
-        let share = match self {
-            Self::Percentiles { levels, courses } => {
-                let (nodes, values) = Self::quantiles(levels, courses);
-                let means: Vec<_> = values.iter().map(|c| mean(c)).collect();
+        let means: Vec<_> = self.courses().iter().map(|c| mean(c)).collect();
+        let below = |y: f64| means.partition_point(|m| *m < y);
+        let share = match &self.0 {
+            Distribution::Quantiles { nodes, .. } => {
                 // The probabilities at which the quantity reaches and passes y.
                 let crossing = |y: f64| {
-                    let k = means.partition_point(|m| *m < y);
+                    let k = below(y);
                     if k == 0 {
                         0.
                     } else if k == means.len() {
@@ -134,10 +146,10 @@ impl DayForecast {
                 };
                 0.5 * (crossing(y - tie) + crossing(y + tie))
             }
-            Self::Ensemble { members } => {
-                let below = |y: f64| members.iter().filter(|m| mean(m) < y).count() as f64;
-                // An outcome outside all members lies half a member beyond the last.
-                (0.5 * (below(y - tie) + below(y + tie)) + 0.5) / (members.len() + 1) as f64
+            // An outcome outside all members lies half a member beyond the last.
+            Distribution::Members(members) => {
+                let rank = 0.5 * (below(y - tie) + below(y + tie)) as f64;
+                (rank + 0.5) / (members.len() + 1) as f64
             }
         };
         Ok(normal_quantile(share.clamp(TAIL, 1. - TAIL)))
@@ -145,44 +157,64 @@ impl DayForecast {
 
     /// The course of each band between successive probabilities in `edges`.
     pub(super) fn bands(&self, edges: &[f64]) -> Vec<Vec<f64>> {
-        let mut order: Vec<_> = self.courses().iter().collect();
-        order.sort_by(|a, b| mean(a).total_cmp(&mean(b)));
         edges
             .windows(2)
-            .map(|edge| match self {
-                Self::Percentiles { levels, courses } => {
-                    let (nodes, values) = Self::quantiles(levels, courses);
-                    let mut course = vec![0.; self.intervals()];
-                    // The quantiles are linear between nodes, so the middle of a part has its mean.
-                    for k in 1..nodes.len() {
-                        let (a, b) = (nodes[k - 1].max(edge[0]), nodes[k].min(edge[1]));
-                        if a >= b {
-                            continue;
-                        }
-                        let share = (0.5 * (a + b) - nodes[k - 1]) / (nodes[k] - nodes[k - 1]);
-                        let weight = (b - a) / (edge[1] - edge[0]);
-                        for (sum, (x, y)) in
-                            course.iter_mut().zip(values[k - 1].iter().zip(&values[k]))
-                        {
-                            *sum += weight * (x + share * (y - x));
-                        }
-                    }
-                    course
+            .map(|edge| match &self.0 {
+                Distribution::Quantiles { nodes, courses } => {
+                    mean_between(nodes, courses, edge[0], edge[1])
                 }
-                Self::Ensemble { .. } => typical(&order, edge[0], edge[1]),
+                Distribution::Members(members) => typical(members, edge[0], edge[1]),
             })
             .collect()
     }
 }
 
+fn invalid(message: &str) -> Error {
+    Error::Input(format!("forecast: {message}"))
+}
+
+/// A probability as a percentage, without the rounding of its division by 100.
+fn percent(probability: f64) -> f64 {
+    (1e8 * probability).round() / 1e6
+}
+
+fn same_length(courses: &[Vec<f64>]) -> Result<(), Error> {
+    let size = courses.first().map_or(0, Vec::len);
+    if size == 0 || courses.iter().any(|c| c.len() != size) {
+        return Err(invalid("expected courses of one length"));
+    }
+    if courses.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(invalid("values must be finite"));
+    }
+    Ok(())
+}
+
+/// Mean of the quantiles between two probabilities.
+fn mean_between(nodes: &[f64], courses: &[Vec<f64>], from: f64, to: f64) -> Vec<f64> {
+    let mut course = vec![0.; courses[0].len()];
+    // The quantiles are linear between nodes, so the middle of a part has its mean.
+    for (node, pair) in nodes.windows(2).zip(courses.windows(2)) {
+        let (a, b) = (node[0].max(from), node[1].min(to));
+        if a >= b {
+            continue;
+        }
+        let share = (0.5 * (a + b) - node[0]) / (node[1] - node[0]);
+        let weight = (b - a) / (to - from);
+        for (sum, (x, y)) in course.iter_mut().zip(pair[0].iter().zip(&pair[1])) {
+            *sum += weight * (x + share * (y - x));
+        }
+    }
+    course
+}
+
 /// The member of a band that is nearest to the mean course of the band, with the mean of
 /// the band over the day. The mean course itself would hide the variation within the day.
-fn typical(order: &[&Vec<f64>], from: f64, to: f64) -> Vec<f64> {
+fn typical(order: &[Vec<f64>], from: f64, to: f64) -> Vec<f64> {
     let count = order.len() as f64;
     let members: Vec<_> = (order.iter().enumerate())
         .map(|(n, course)| {
             let (a, b) = (n as f64 / count, (n + 1) as f64 / count);
-            ((b.min(to) - a.max(from)) / (to - from), *course)
+            ((b.min(to) - a.max(from)) / (to - from), course)
         })
         .filter(|(weight, _)| *weight > 1e-12)
         .collect();
@@ -287,59 +319,87 @@ mod tests {
     }
 
     #[test]
-    fn bands_keep_the_mean_and_the_size_of_a_rare_flood() {
+    fn bands_keep_the_size_of_a_rare_flood_and_continue_the_outer_percentiles() {
         // Ten members, one with a flood that rises within the day.
         let mut members = vec![vec![2., 4.]; 9];
         members.push(vec![10., 50.]);
-        let forecast = DayForecast::Ensemble { members };
-        let bands = forecast.bands(&[0., 0.7, 0.9, 1.]);
+        let bands = DayForecast::ensemble(members)
+            .unwrap()
+            .bands(&[0., 0.7, 0.9, 1.]);
         assert_eq!(bands[2], [10., 50.]);
-        let mean = |k: usize| 0.7 * bands[0][k] + 0.2 * bands[1][k] + 0.1 * bands[2][k];
-        assert!((mean(0) + mean(1) - (0.9 * 6. + 0.1 * 60.)).abs() < 1e-12);
-
-        let percentiles = DayForecast::Percentiles {
-            levels: vec![0.1, 0.5, 0.9],
-            courses: vec![vec![1.], vec![5.], vec![9.]],
-        };
         // The continued segments reach 0 and 10.
-        let bands = percentiles.bands(&[0., 0.5, 1.]);
+        let courses = [vec![1.], vec![5.], vec![9.]];
+        let bands =
+            (DayForecast::percentiles(&[0.1, 0.5, 0.9], &courses).unwrap()).bands(&[0., 0.5, 1.]);
         assert!((bands[0][0] - 2.5).abs() < 1e-9 && (bands[1][0] - 7.5).abs() < 1e-9);
+        // They stop at zero if no value is negative: the lowest tenth has the mean 1/2.
+        let courses = [vec![1.], vec![9.]];
+        let low = (DayForecast::percentiles(&[0.1, 0.3], &courses).unwrap()).bands(&[0., 0.1, 1.]);
+        assert!((low[0][0] - 0.5).abs() < 1e-9, "{low:?}");
     }
 
     #[test]
-    fn a_band_stays_within_its_members() {
-        // Nine nearly dry days with a short shower, and a flood.
-        let mut members = vec![vec![0., 0.01, 0., 0.]; 9];
-        members.push(vec![48.; 4]);
-        let band = &DayForecast::Ensemble { members }.bands(&[0., 1.])[0];
-        assert!(band.iter().all(|v| (0. ..=48.).contains(v)), "{band:?}");
-        assert!((mean(band) - (4.8 + 0.9 * 0.0025)).abs() < 1e-9);
+    fn a_band_has_the_shape_of_a_member() {
+        // Half of the days have an early peak and half a late one. Their mean has none.
+        let members = (0..10)
+            .map(|n| [vec![9., 1., 1.], vec![1., 1., 9.5]][n % 2].clone())
+            .collect();
+        let band = &DayForecast::ensemble(members).unwrap().bands(&[0., 1.])[0];
+        assert!(band.iter().any(|v| *v > 8.), "{band:?}");
     }
 
     #[test]
-    fn bands_of_percentiles_keep_the_mean() {
-        let forecast = DayForecast::Percentiles {
-            levels: vec![0.1, 0.5, 0.9, 0.99],
-            courses: vec![vec![0.], vec![2.], vec![5.], vec![60.]],
+    fn bands_divide_a_forecast_without_changing_it() {
+        let mut state = 7_u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f64 / (1_u64 << 31) as f64
         };
-        let bands = forecast.bands(&[0., 0.7, 0.9, 1.]);
-        let sum = 0.7 * bands[0][0] + 0.2 * bands[1][0] + 0.1 * bands[2][0];
-        assert!((sum - forecast.mean().unwrap()).abs() < 1e-12);
+        for round in 0..50 {
+            let size = 2 + round % 9;
+            let mut courses: Vec<Vec<f64>> = (0..size)
+                .map(|_| (0..4).map(|_| 30. * random().powi(4)).collect())
+                .collect();
+            let forecast = if round % 2 == 0 {
+                DayForecast::ensemble(courses.clone())
+            } else {
+                for k in 0..4 {
+                    let mut column: Vec<_> = courses.iter().map(|c| c[k]).collect();
+                    column.sort_by(f64::total_cmp);
+                    courses.iter_mut().zip(column).for_each(|(c, v)| c[k] = v);
+                }
+                let levels: Vec<_> = (1..=size).map(|n| n as f64 / (size + 1) as f64).collect();
+                DayForecast::percentiles(&levels, &courses)
+            }
+            .unwrap();
+            let edges = [0., 0.4, 0.5 + 0.4 * random(), 1.];
+            let bands = forecast.bands(&edges);
+            let means: Vec<_> = bands.iter().map(|b| mean(b)).collect();
+            let total: f64 = (means.iter().zip(edges.windows(2)))
+                .map(|(m, e)| m * (e[1] - e[0]))
+                .sum();
+            assert!((total - forecast.mean()).abs() < 1e-9);
+            assert!(means.windows(2).all(|m| m[0] <= m[1] + 1e-9), "{means:?}");
+            for k in 0..4 {
+                let values = forecast.courses().iter().map(|c| c[k]);
+                let (least, most) =
+                    values.fold((f64::INFINITY, 0_f64), |(a, b), v| (a.min(v), b.max(v)));
+                assert!((bands.iter()).all(|b| b[k] >= least - 1e-9 && b[k] <= most + 1e-9));
+            }
+        }
     }
 
     #[test]
     fn scores_split_shared_values_and_stay_finite_outside() {
-        let forecast = DayForecast::Ensemble {
-            members: vec![vec![0.], vec![0.], vec![0.], vec![8.]],
-        };
+        let forecast = DayForecast::ensemble(vec![vec![8.], vec![0.], vec![0.], vec![0.]]).unwrap();
         let score = |y: f64| forecast.score(&[y]).unwrap();
         // Three of the four members are equal: (1.5 + 0.5) / 5.
         assert!((score(0.) - normal_quantile(0.4)).abs() < 1e-12);
         assert!((score(99.) - normal_quantile(0.9)).abs() < 1e-12);
-        let percentiles = DayForecast::Percentiles {
-            levels: vec![0.1, 0.5, 0.9],
-            courses: vec![vec![1.], vec![5.], vec![9.]],
-        };
+        let courses = [vec![1.], vec![5.], vec![9.]];
+        let percentiles = DayForecast::percentiles(&[0.1, 0.5, 0.9], &courses).unwrap();
         assert!((percentiles.score(&[7.]).unwrap() - normal_quantile(0.7)).abs() < 1e-6);
         assert!(percentiles.score(&[1e3]).unwrap() < 2.4);
     }

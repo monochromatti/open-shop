@@ -370,7 +370,7 @@ fn objective_components(
         }
     }
     for r in 0..case.system.rivers.len() {
-        if terminal.destination[r].is_some() {
+        if terminal.river_is_grouped(r) {
             continue;
         }
         let end = *schedule.river_storage[r].last().unwrap();
@@ -386,11 +386,8 @@ fn objective_components(
         result.remaining_water_value += reservoir.water_value * end;
     }
     let river_water = |r: usize, row: fn(&[f64]) -> f64| -> f64 {
-        let arriving = schedule.river_storage.iter().zip(&terminal.destination);
-        arriving
-            .filter(|(_, to)| **to == Some(r))
-            .map(|(water, _)| row(water))
-            .sum()
+        let arriving = terminal.arriving(r);
+        arriving.map(|e| row(&schedule.river_storage[e])).sum()
     };
     result.terminal_income = terminal.evaluate(
         |r| {

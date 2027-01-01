@@ -233,18 +233,13 @@ fn one_hour_with_cuts_from_the_next_hour_earns_as_much_as_both_together() {
     };
     let volumes = [0., 36_000., 1e6];
     let incomes = volumes.map(|v| income(&hour(200., v)));
-    let next = cuts_from_incomes(&["Lake".into()], &volumes.map(|v| vec![v]), &incomes).unwrap();
-    assert_eq!(next.cuts.len(), 2);
+    let volumes = volumes.map(|v| vec![v]).to_vec();
+    let samples = StorageSamples::new(vec!["Lake".into()], volumes, Default::default()).unwrap();
+    let next = samples.value(&incomes).unwrap().value;
+    assert_eq!(next.slices[0].cuts.len(), 2);
 
     let mut first = hour(130., 40_000.);
-    first.terminal_values = vec![TerminalValueGroup {
-        name: "next hour".into(),
-        slices: vec![PriceSlice {
-            price: None,
-            cuts: next.cuts,
-        }],
-        transit_to: Default::default(),
-    }];
+    first.terminal_values = vec![next];
     let mut both = hour(130., 40_000.);
     both.grid = vec![0., 1., 2.];
     both.prices = Series::on_grid(&both.grid, vec![130., 200.]);

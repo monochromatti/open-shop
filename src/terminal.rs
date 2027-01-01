@@ -1,11 +1,13 @@
 //! Concave terminal income in the joint storage of a group of reservoirs.
 //! External cut tables use Mm³. Prepared slopes and hydraulic states use m³.
-use crate::{Error, ScheduleCase, operation::data::OperatingData, river::extrema};
+use crate::{
+    Error, HydroSystem, River, ScheduleCase, operation::data::OperatingData, river::extrema,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const WEEK: f64 = 168.;
-pub(crate) const CUBIC_METRES_PER_MM3: f64 = 1e6;
+const CUBIC_METRES_PER_MM3: f64 = 1e6;
 
 /// A single continuation value shared by a disjoint set of reservoirs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,6 +54,24 @@ pub struct StorageCoefficient {
     pub value_per_mm3: f64,
 }
 
+impl StorageCoefficient {
+    /// From a volume in m³ and the value of a m³.
+    pub fn per_cubic_metre(reference: f64, value: f64) -> Self {
+        Self {
+            reference_mm3: reference / CUBIC_METRES_PER_MM3,
+            value_per_mm3: value * CUBIC_METRES_PER_MM3,
+        }
+    }
+
+    /// The reference volume in m³ and the value of a m³.
+    pub fn in_cubic_metres(self) -> (f64, f64) {
+        (
+            CUBIC_METRES_PER_MM3 * self.reference_mm3,
+            self.value_per_mm3 / CUBIC_METRES_PER_MM3,
+        )
+    }
+}
+
 /// Absolute income and active cuts. Only the change enters the objective.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TerminalIncome {
@@ -76,7 +96,7 @@ pub(crate) struct TerminalValues {
     /// The same by river.
     pub transit: Vec<f64>,
     /// The grouped reservoir that receives the water of each river.
-    pub destination: Vec<Option<usize>>,
+    destination: Vec<Option<usize>>,
     groups: Vec<Group>,
 }
 
@@ -135,8 +155,8 @@ impl Slice {
             let mut variation = 0.;
             for (name, coefficient) in &cut.storage {
                 let lake = &lakes[name.as_str()];
-                let m = coefficient.value_per_mm3 / CUBIC_METRES_PER_MM3;
-                offset += m * (lake.initial - CUBIC_METRES_PER_MM3 * coefficient.reference_mm3);
+                let (reference, m) = coefficient.in_cubic_metres();
+                offset += m * (lake.initial - reference);
                 variation += m.abs() * lake.range;
                 slopes.push((lake.index, m));
             }
@@ -279,6 +299,9 @@ impl TerminalValues {
                     ));
                 }
                 let reach = &case.system.rivers[edge];
+                if !flows_to(&case.system, reach, lake) {
+                    return Err(invalid(&format!("{river} does not lead to {lake}")));
+                }
                 // Releases from before the start can still be in the river at the end, and
                 // were not bound by the present capacity.
                 let past = reach.history.values.iter().flat_map(|row| extrema(row));
@@ -319,6 +342,15 @@ impl TerminalValues {
             transit,
             destination,
         })
+    }
+
+    /// Rivers whose water is valued by cuts together with this reservoir.
+    pub fn arriving(&self, reservoir: usize) -> impl Iterator<Item = usize> {
+        (0..self.destination.len()).filter(move |e| self.destination[*e] == Some(reservoir))
+    }
+
+    pub fn river_is_grouped(&self, river: usize) -> bool {
+        self.destination[river].is_some()
     }
 
     /// Income of each group. `change` is the final storage less the initial one, plus the
@@ -399,6 +431,27 @@ impl TerminalValues {
         }
         Ok(total)
     }
+}
+
+/// Whether water of a river can reach a reservoir before any other.
+fn flows_to(system: &HydroSystem, river: &River, lake: &str) -> bool {
+    let mut reached = vec![river.target.as_str()];
+    let mut next = 0;
+    while let Some(&place) = reached.get(next) {
+        next += 1;
+        if place == lake {
+            return true;
+        }
+        if system.reservoirs.iter().any(|r| r.name == place) {
+            continue;
+        }
+        for onward in system.rivers.iter().filter(|r| r.source == place) {
+            if !reached.contains(&onward.target.as_str()) {
+                reached.push(&onward.target);
+            }
+        }
+    }
+    false
 }
 
 /// Hat functions on the price grid with constant continuation at either end.

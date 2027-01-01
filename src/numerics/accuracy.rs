@@ -48,18 +48,11 @@ pub(crate) const GAP_SHARE: f64 = 0.1;
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct GapTarget {
     pub relative: f64,
-    /// In the unit of the incomes that it is compared with.
+    /// In the case currency.
     pub absolute: f64,
 }
 
 impl GapTarget {
-    pub fn in_units(self, unit: f64) -> Self {
-        Self {
-            absolute: self.absolute / unit,
-            ..self
-        }
-    }
-
     pub fn allowed(self, income: f64) -> f64 {
         (self.relative * income.abs()).max(self.absolute)
     }

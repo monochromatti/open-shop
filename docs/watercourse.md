@@ -502,11 +502,11 @@ therefore leaves both the schedule objective and gap unchanged.
 
 ### Cuts from sampled incomes
 
-`cuts_from_incomes(&reservoirs, &volumes, &incomes)?` gives cuts from the income to go at
-sampled volumes in m³. Each sample has a volume for every reservoir. To plan one day against an
-uncertain future, solve the next day from each sample for everything that it may bring, average
-`income_to_go()` by probability, and use the cuts in `terminal_values` for the day before.
-Repeat backwards from the last day. [`value_future`](#uncertain-days-ahead) does all of this.
+`StorageSamples::new(reservoirs, volumes, transit_to)?` states volumes in m³ at which the
+income to go is known, with one for every reservoir in each sample. Its `value(&incomes)?` gives
+cuts for `terminal_values`. For example, solve tomorrow from each sample for everything that it
+may bring, average `income_to_go()` by probability, and use the cuts today.
+[`value_future`](#uncertain-days-ahead) does so for several days.
 
 The cuts form the least concave function that is nowhere below a sample. `excess` says how
 far each sample lies below it. Start costs and spillage can make the income nonconcave, and
@@ -520,30 +520,33 @@ approximation, not a bound.
 `value_future` computes what water is worth tonight when the prices and inflows of later days
 are known only from forecasts. The day itself is then an ordinary case.
 
-1. A `DayForecast` holds the courses of a quantity over a day, as `Percentiles` or as an
-   `Ensemble`. `score` places an outcome in it, on the scale of the normal distribution.
-2. `Persistence::from_scores` takes the scores of an archive, `scores[morning][day][quantity]`, and
-   returns how much of a deviation from the forecast lasts to the next day.
-   `Persistence::constant` assumes it instead.
-3. `Outlook::new` divides each forecast into bands, such as `[0., 0.7, 0.9, 1.]` for an
-   inflow with rare floods. A state is one band of each quantity. The outlook has the
-   course of every quantity in each state (`courses`), the probabilities of the first day
-   (`initial`) and those from each day to the next (`transitions`).
-4. `value_future(&cases, &outlook, &samples, &options, &progress)?` solves `cases[day][state]` from
-   every sample, backward from the last day. `StorageSamples` names the reservoirs, their
-   volumes and `transit_to`. The field `tonight` of the result goes into the `terminal_values` of today.
+1. `DayForecast::percentiles(&levels, &courses)?` or `DayForecast::ensemble(members)?` holds the
+   courses of a quantity over a day.
+2. `Persistence::from_archive(&mornings)?` learns how much of a deviation from the forecast lasts
+   to the next day, and returns also how reliable the forecasts were. `Persistence::constant`
+   assumes the persistence instead.
+3. `Outlook::new(&forecasts, &bands, &persistence)?` divides each forecast into bands, such as
+   `[0., 0.7, 0.9, 1.]` for an inflow with rare floods. A state is one band of each quantity.
+   The outlook has the course of every quantity in each state and the probabilities of moving from
+   one state to another.
+4. `value_future(&outlook, case_of, &samples, &options, &progress)?` solves the case
+   `case_of(day, state)` from every sample, backward from the last day. `tonight.value` of
+   the result goes into the `terminal_values` of today.
 
-Each case states what water is worth after the last day. On earlier days the
-computed value takes its place for the sampled reservoirs, and other reservoirs keep theirs. So sample
-the reservoirs that can fill or empty within the days ahead, and give a seasonal lake its own
+Each case states what water is worth after the last day. On earlier days the computed value
+takes its place for the sampled reservoirs, and other reservoirs keep theirs. So sample the
+reservoirs that can fill or empty within the days ahead, and give a seasonal lake its own
 water value. A group that values sampled and other reservoirs together is refused.
 
-The work is one schedule for each day, state and sample. Set
-`SolveOptions::max_absolute_gap`, an amount well below the differences between samples. The result
-reports the `largest_gap`, the `excess` of the samples below the cuts, and every income. Input errors of any day are found before the first schedule. If a day has no
-schedule from some sample, the call fails and names it. Only volumes and the state connect the
-days: which units run at midnight is as each case says. The bands keep the mean of a forecast but not all
-of its spread, and an error in the forecast mean costs more than one in the probabilities.
+The work is one schedule for each day, state and sample. Set `SolveOptions::max_absolute_gap`, an
+amount well below the differences between samples. The result reports the `largest_gap`, the
+`excess` of the samples below the cuts, and every income. An income counts the sampled water with
+its full value and other water by its change. Input errors of any day are found before the first
+schedule. If a day has no schedule from some sample, the call fails and names it.
+
+Only volumes and the state connect the days: which units run at midnight is as each case says.
+The bands keep the mean of a forecast but not all of its spread, and an error in the forecast
+mean costs more than one in the probabilities.
 
 ## Tunnels
 

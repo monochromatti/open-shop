@@ -12,10 +12,8 @@
 //! state to another is that of the two boxes of scores, found with evenly spread points.
 //! Proportional fitting then gives every band exactly the probability of the forecast.
 use super::forecast::{DayForecast, normal_quantile};
+use super::persistence::{Matrix, Persistence};
 use crate::Error;
-use serde::{Deserialize, Serialize};
-
-type Matrix = Vec<Vec<f64>>;
 
 /// Evenly spread points: some for each pair of states, within these limits.
 const POINTS_PER_PAIR: usize = 16;
@@ -26,123 +24,16 @@ const FITTING_ROUNDS: usize = 2000;
 /// Relative error of the probability of a band.
 const FITTED: f64 = 1e-10;
 
-/// Correlation of the scores within a day and from each day to the next.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Persistence {
-    /// By day: correlation of quantity i with quantity j.
-    pub same_day: Vec<Matrix>,
-    /// By day, except the last: correlation of quantity i on the next day with j on this day.
-    pub next_day: Vec<Matrix>,
-}
-
-impl Persistence {
-    /// The same correlation from every day to the next, `next[i]` for quantity i, which
-    /// depends on the others only through the correlation within a day.
-    pub fn constant(days: usize, next: &[f64], same_day: Matrix) -> Self {
-        let step = (next.iter().zip(&same_day))
-            .map(|(phi, row)| row.iter().map(|c| phi * c).collect())
-            .collect();
-        Self {
-            same_day: vec![same_day; days],
-            next_day: vec![step; days.saturating_sub(1)],
-        }
-    }
-
-    /// Correlations over the mornings of an archive. `scores[morning][day][quantity]` is
-    /// the score of an outcome in the forecast of that morning for that day. Mornings can
-    /// be pooled, but the correlations depend on how far ahead a day lies.
-    pub fn from_scores(scores: &[Vec<Vec<f64>>]) -> Result<Self, Error> {
-        let invalid = |s: &str| Err(Error::Input(format!("scores of an archive: {s}")));
-        let Some(first) = scores.first() else {
-            return invalid("there are no mornings");
-        };
-        let (days, size) = (first.len(), first.first().map_or(0, Vec::len));
-        if days == 0
-            || size == 0
-            || (scores.iter()).any(|m| m.len() != days || m.iter().any(|d| d.len() != size))
-        {
-            return invalid("every morning needs a score for each day and quantity");
-        }
-        if scores.iter().flatten().flatten().any(|x| !x.is_finite()) {
-            return invalid("scores must be finite");
-        }
-        if scores.len() < 3 {
-            return invalid("at least three mornings are needed");
-        }
-        let count = scores.len() as f64;
-        let mean = |k: usize, i: usize| scores.iter().map(|m| m[k][i]).sum::<f64>() / count;
-        let covariance = |(k, i): (usize, usize), (l, j): (usize, usize)| {
-            let (a, b) = (mean(k, i), mean(l, j));
-            let terms = scores.iter().map(|m| (m[k][i] - a) * (m[l][j] - b));
-            terms.sum::<f64>() / count
-        };
-        let correlation = |a: (usize, usize), b: (usize, usize)| {
-            if a == b {
-                return 1.;
-            }
-            let spread = (covariance(a, a) * covariance(b, b)).sqrt();
-            // A quantity that always has the same score tells nothing about others.
-            if spread > 1e-12 {
-                (covariance(a, b) / spread).clamp(-1., 1.)
-            } else {
-                0.
-            }
-        };
-        let matrix = |later: usize, earlier: usize| -> Matrix {
-            (0..size)
-                .map(|i| {
-                    (0..size)
-                        .map(|j| correlation((later, i), (earlier, j)))
-                        .collect()
-                })
-                .collect()
-        };
-        Ok(Self {
-            same_day: (0..days).map(|k| matrix(k, k)).collect(),
-            next_day: (1..days).map(|k| matrix(k, k - 1)).collect(),
-        })
-    }
-
-    fn validate(&self, days: usize, size: usize) -> Result<(), Error> {
-        let shaped = |m: &Matrix| {
-            m.len() == size
-                && (m.iter())
-                    .all(|r| r.len() == size && r.iter().all(|x| x.is_finite() && x.abs() <= 1.))
-        };
-        if self.same_day.len() < days
-            || self.next_day.len() + 1 < days
-            || !self.same_day.iter().chain(&self.next_day).all(shaped)
-        {
-            return Err(Error::Input(format!(
-                "persistence: expected correlations between -1 and 1 of {size} quantities on {days} days"
-            )));
-        }
-        let symmetric = |m: &Matrix| {
-            (0..size).all(|i| {
-                (m[i][i] - 1.).abs() < 1e-9 && (0..i).all(|j| (m[i][j] - m[j][i]).abs() < 1e-9)
-            })
-        };
-        if !self.same_day.iter().all(symmetric) {
-            return Err(Error::Input(
-                "persistence: correlations within a day must be symmetric, and 1 with itself"
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// What may happen on the days ahead: a course of every quantity for each state of each
 /// day, and the probabilities from one day to the next.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Outlook {
     /// By day, quantity and band.
     courses: Vec<Vec<Vec<Vec<f64>>>>,
     /// Probability of each state on the first day.
-    pub initial: Vec<f64>,
+    initial: Vec<f64>,
     /// By day, except the last: from each state to each state of the next day.
-    pub transitions: Vec<Matrix>,
+    transitions: Vec<Matrix>,
 }
 
 impl Outlook {
@@ -170,67 +61,45 @@ impl Outlook {
                 || edges[edges.len() - 1] != 1.
                 || !edges.windows(2).all(|e| e[0] < e[1])
             {
-                return invalid("the probabilities between bands must increase from 0 to 1");
+                return invalid("the edges of the bands must rise from 0 to 100%");
             }
         }
-        persistence.validate(forecasts.len(), size)?;
-        let mut courses = Vec::new();
-        for day in forecasts {
-            let mut row = Vec::new();
-            for (forecast, edges) in day.iter().zip(bands) {
-                forecast.validate()?;
-                row.push(forecast.bands(edges));
-            }
-            courses.push(row);
-        }
+        persistence.check_fits(forecasts)?;
+        let courses = (forecasts.iter())
+            .map(|day| {
+                (day.iter().zip(bands))
+                    .map(|(f, edges)| f.bands(edges))
+                    .collect()
+            })
+            .collect();
+        let known = "the persistence covers these days";
+        let same_day = |k: usize| persistence.same_day(k).expect(known);
         let states = States::new(bands);
-        let mut initial = states.first(&persistence.same_day[0])?;
+        let initial = states.first(same_day(0))?;
         let mut transitions = Vec::new();
-        let first = initial.clone();
+        let mut today = initial.clone();
         for k in 1..forecasts.len() {
-            let (same, next) = (&persistence.same_day, &persistence.next_day[k - 1]);
-            let joint = states.joint(&same[k - 1], &same[k], next, &initial)?;
-            let next: Vec<_> = (0..states.count)
-                .map(|b| joint.iter().map(|row| row[b]).sum())
-                .collect();
-            let step = (joint.iter().zip(&initial))
+            let next_day = persistence.next_day(k - 1).expect(known);
+            let joint = states.joint([same_day(k - 1), same_day(k)], next_day, &today)?;
+            let tomorrow = expected(&vec![1.; states.count], &joint);
+            let step = (joint.into_iter().zip(&today))
                 .map(|(row, p)| {
                     if *p > 0. {
                         let sum: f64 = row.iter().sum();
                         row.iter().map(|x| x / sum).collect()
                     } else {
-                        next.clone()
+                        tomorrow.clone()
                     }
                 })
                 .collect();
             transitions.push(step);
-            initial = next;
+            today = tomorrow;
         }
         Ok(Self {
             courses,
-            initial: first,
+            initial,
             transitions,
         })
-    }
-
-    /// The probabilities are public, so a caller can replace them.
-    pub(super) fn validate(&self) -> Result<(), Error> {
-        let count = self.initial.len();
-        let sums_to_one = |row: &Vec<f64>| {
-            row.len() == count
-                && row.iter().all(|p| *p >= 0.)
-                && (row.iter().sum::<f64>() - 1.).abs() < 1e-6
-        };
-        let rows = self.transitions.iter().flatten();
-        if self.transitions.len() + 1 != self.days()
-            || self.transitions.iter().any(|step| step.len() != count)
-            || !std::iter::once(&self.initial).chain(rows).all(sums_to_one)
-        {
-            return Err(Error::Input(
-                "outlook: expected probabilities of all states that sum to 1".into(),
-            ));
-        }
-        Ok(())
     }
 
     pub fn days(&self) -> usize {
@@ -242,13 +111,38 @@ impl Outlook {
         self.initial.len()
     }
 
-    /// The course of each quantity in a state of a day.
+    /// Probability of each state on the first day.
+    pub fn initial(&self) -> &[f64] {
+        &self.initial
+    }
+
+    /// By day, except the last: from each state to each state of the next day.
+    pub fn transitions(&self) -> &[Vec<Vec<f64>>] {
+        &self.transitions
+    }
+
+    /// Probability of each state on a day, seen from today.
+    pub fn probabilities(&self, day: usize) -> Vec<f64> {
+        assert!(day < self.days(), "the outlook has no day {day}");
+        (self.transitions[..day].iter())
+            .fold(self.initial.clone(), |today, step| expected(&today, step))
+    }
+
+    /// The course of each quantity in a state of a day. Both count from 0.
     pub fn courses(&self, day: usize, state: usize) -> Vec<&[f64]> {
+        assert!(state < self.states(), "the outlook has no state {state}");
         let counts: Vec<_> = self.courses[day].iter().map(Vec::len).collect();
         (self.courses[day].iter().zip(bands_of(&counts, state)))
             .map(|(bands, b)| bands[b].as_slice())
             .collect()
     }
+}
+
+/// `Σ_i p_i x_i`, the average of rows.
+pub(super) fn expected(chances: &[f64], rows: &[Vec<f64>]) -> Vec<f64> {
+    (0..rows[0].len())
+        .map(|n| chances.iter().zip(rows).map(|(p, row)| p * row[n]).sum())
+        .collect()
 }
 
 /// The band of each quantity in a state. The last quantity varies fastest.
@@ -324,10 +218,10 @@ impl States {
         error
     }
 
-    fn first(&self, same_day: &Matrix) -> Result<Vec<f64>, Error> {
+    fn first(&self, same_day: &[Vec<f64>]) -> Result<Vec<f64>, Error> {
         let mut table = vec![vec![1e-12; self.count]];
         let points = POINTS[0];
-        spread(same_day, points, |x| {
+        visit_normal_points(same_day, points, |x| {
             table[0][self.of(x)] += 1. / points as f64
         })?;
         for _ in 0..FITTING_ROUNDS {
@@ -341,9 +235,8 @@ impl States {
     /// Probability of each pair of states on two successive days.
     fn joint(
         &self,
-        before: &Matrix,
-        after: &Matrix,
-        next: &Matrix,
+        [before, after]: [&[Vec<f64>]; 2],
+        next: &[Vec<f64>],
         initial: &[f64],
     ) -> Result<Matrix, Error> {
         let size = self.counts.len();
@@ -362,7 +255,7 @@ impl States {
         // Every move keeps a trace of probability, so that the fitting has a solution.
         let mut table = vec![vec![1e-12; self.count]; self.count];
         let points = (POINTS_PER_PAIR * self.count * self.count).clamp(POINTS[0], POINTS[1]);
-        spread(&correlation, points, |x| {
+        visit_normal_points(&correlation, points, |x| {
             table[self.of(&x[..size])][self.of(&x[size..])] += 1. / points as f64;
         })?;
         for _ in 0..FITTING_ROUNDS {
@@ -380,33 +273,16 @@ impl States {
 }
 
 /// Visit evenly spread points of a normal distribution with these correlations.
-fn spread(correlation: &Matrix, points: usize, mut visit: impl FnMut(&[f64])) -> Result<(), Error> {
-    let size = correlation.len();
-    // Lower triangle L with L Lᵀ equal to the correlations. Quantities that follow
-    // from others have a zero on the diagonal.
-    let mut lower = vec![vec![0.; size]; size];
-    for j in 0..size {
-        let known = |i: usize, l: &Matrix| (0..j).map(|k| l[i][k] * l[j][k]).sum::<f64>();
-        let rest = correlation[j][j] - known(j, &lower);
-        if rest < -1e-6 {
-            return Err(Error::Input(
-                "persistence: these correlations contradict each other".into(),
-            ));
-        }
-        lower[j][j] = rest.max(0.).sqrt();
-        for i in j + 1..size {
-            let rest = correlation[i][j] - known(i, &lower);
-            if lower[j][j] > 1e-4 {
-                lower[i][j] = rest / lower[j][j];
-            } else if rest.abs() > 1e-3 {
-                return Err(Error::Input(
-                    "persistence: these correlations contradict each other".into(),
-                ));
-            }
-        }
-    }
-    let mut normal = vec![0.; size];
-    let mut point = vec![0.; size];
+fn visit_normal_points(
+    correlation: &[Vec<f64>],
+    points: usize,
+    mut visit: impl FnMut(&[f64]),
+) -> Result<(), Error> {
+    let lower = factor(correlation).ok_or_else(|| {
+        Error::Input("persistence: these correlations contradict each other".into())
+    })?;
+    let mut normal = vec![0.; lower.len()];
+    let mut point = normal.clone();
     for n in 0..points {
         for (z, base) in normal.iter_mut().zip(BASES) {
             *z = normal_quantile(radical_inverse(n + 1, base));
@@ -417,6 +293,30 @@ fn spread(correlation: &Matrix, points: usize, mut visit: impl FnMut(&[f64])) ->
         visit(&point);
     }
     Ok(())
+}
+
+/// Lower triangle `L` with `L Lᵀ` equal to the correlations, if they can hold together.
+/// A quantity that follows from those before it has a zero on the diagonal.
+fn factor(correlation: &[Vec<f64>]) -> Option<Matrix> {
+    let size = correlation.len();
+    let mut lower = vec![vec![0.; size]; size];
+    for j in 0..size {
+        let known = |i: usize, l: &Matrix| (0..j).map(|k| l[i][k] * l[j][k]).sum::<f64>();
+        let rest = correlation[j][j] - known(j, &lower);
+        if rest < -1e-6 {
+            return None;
+        }
+        lower[j][j] = rest.max(0.).sqrt();
+        for i in j + 1..size {
+            let rest = correlation[i][j] - known(i, &lower);
+            if lower[j][j] > 1e-4 {
+                lower[i][j] = rest / lower[j][j];
+            } else if rest.abs() > 1e-3 {
+                return None;
+            }
+        }
+    }
+    Some(lower)
 }
 
 /// The digits of `n` in a base, mirrored at the point: Halton's evenly spread numbers.
@@ -432,23 +332,30 @@ fn radical_inverse(mut n: usize, base: usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::persistence::Morning;
     use super::*;
 
     fn flat(values: &[f64]) -> DayForecast {
-        DayForecast::Ensemble {
-            members: values.iter().map(|v| vec![*v]).collect(),
-        }
+        DayForecast::ensemble(values.iter().map(|v| vec![*v]).collect()).unwrap()
+    }
+
+    const HALVES: [f64; 3] = [0., 0.5, 1.];
+
+    /// `P(x₁ > 0 | x₂ > 0)` of two normal scores.
+    fn both_high(correlation: f64) -> f64 {
+        0.5 + f64::asin(correlation) / std::f64::consts::PI
     }
 
     #[test]
     fn two_halves_move_with_the_known_orthant_probability() {
-        // P(x₁ > 0, x₂ > 0) = 1/4 + asin(ρ) / 2π.
         for rho in [-0.5, 0., 0.8, 1.] {
-            let persistence = Persistence::constant(2, &[rho], vec![vec![1.]]);
+            let persistence = Persistence::constant(&[rho], vec![vec![1.]]).unwrap();
             let days = vec![vec![flat(&[1., 2.])]; 2];
-            let outlook = Outlook::new(&days, &[vec![0., 0.5, 1.]], &persistence).unwrap();
-            let stay = 0.5 + f64::asin(rho) / std::f64::consts::PI;
-            assert!((outlook.transitions[0][1][1] - stay).abs() < 1e-3, "{rho}");
+            let outlook = Outlook::new(&days, &[HALVES.to_vec()], &persistence).unwrap();
+            assert!(
+                (outlook.transitions[0][1][1] - both_high(rho)).abs() < 1e-3,
+                "{rho}"
+            );
             assert_eq!(outlook.courses(1, 1), [&[2.]]);
         }
     }
@@ -458,85 +365,107 @@ mod tests {
         let days = vec![vec![flat(&[1., 2., 3.]), flat(&[0., 0., 9.])]; 4];
         let bands = [vec![0., 0.3, 1.], vec![0., 0.7, 0.95, 1.]];
         let same_day = vec![vec![1., -0.4], vec![-0.4, 1.]];
-        let persistence = Persistence::constant(4, &[0.7, 0.9], same_day);
+        let persistence = Persistence::constant(&[0.7, 0.9], same_day).unwrap();
         let outlook = Outlook::new(&days, &bands, &persistence).unwrap();
         assert_eq!(outlook.states(), 6);
-        let mut now = outlook.initial.clone();
+        assert!(
+            (outlook.transitions.iter().flatten())
+                .all(|row| (row.iter().sum::<f64>() - 1.).abs() < 1e-9)
+        );
         for k in 0..4 {
+            let now = outlook.probabilities(k);
             assert!((now[0] + now[1] + now[2] - 0.3).abs() < 1e-9, "{k}");
             assert!((now[2] + now[5] - 0.05).abs() < 1e-9);
             // High inflow comes with low prices more often than by chance.
             assert!(now[2] > 0.3 * 0.05);
-            if let Some(step) = outlook.transitions.get(k) {
-                assert!((step.iter()).all(|r| (r.iter().sum::<f64>() - 1.).abs() < 1e-9));
-                now = (0..6)
-                    .map(|b| now.iter().zip(step).map(|(p, r)| p * r[b]).sum())
-                    .collect();
-            }
         }
     }
 
     #[test]
-    fn an_archive_returns_the_persistence_of_its_scores() {
-        // x' = φ x + sqrt(1 − φ²) e, with φ = 0.8 at first and 0.3 later.
+    fn an_archive_tells_which_quantity_leads_on_each_day() {
+        // The first quantity leads the second from day 0 to 1, and the second leads the
+        // first from day 1 to 2. On the last day they move together.
         let normal = |n: usize, d: usize| normal_quantile(radical_inverse(n + 1, BASES[d]));
-        let scores: Vec<_> = (0..5000)
+        let follow = |x: f64, rho: f64, z: f64| rho * x + (1. - rho * rho).sqrt() * z;
+        let members = (1..200).map(|n| vec![normal_quantile(f64::from(n) / 200.)]);
+        let forecast = DayForecast::ensemble(members.collect()).unwrap();
+        let archive: Vec<Morning> = (0..4000)
             .map(|n| {
-                let mut x = normal(n, 0);
-                let mut days = vec![vec![x]];
-                for (d, phi) in [(1, 0.8_f64), (2, 0.3)] {
-                    x = phi * x + (1. - phi * phi).sqrt() * normal(n, d);
-                    days.push(vec![x]);
-                }
-                days
+                let first = [normal(n, 0), normal(n, 1)];
+                let second = [normal(n, 2), follow(first[0], 0.8, normal(n, 3))];
+                let a = follow(second[1], 0.6, normal(n, 4));
+                let days = [first, second, [a, follow(a, -0.7, normal(n, 5))]];
+                let row = |q: usize| {
+                    days.iter()
+                        .map(|d| (forecast.clone(), vec![d[q]]))
+                        .collect()
+                };
+                vec![row(0), row(1)]
             })
             .collect();
-        let found = Persistence::from_scores(&scores).unwrap();
-        assert!((found.next_day[0][0][0] - 0.8).abs() < 0.01);
-        assert!((found.next_day[1][0][0] - 0.3).abs() < 0.01);
-    }
-
-    #[test]
-    fn quantities_that_always_move_together_are_accepted() {
-        for (a, b) in [(0.10078, 0.37608), (-0.27204, -0.38094), (0.3, 0.1)] {
-            let scores: Vec<_> = (0..30)
-                .map(|n| {
-                    vec![
-                        if n % 7 < 3 {
-                            vec![a, b]
-                        } else {
-                            vec![b, a / 3.]
-                        };
-                        2
-                    ]
-                })
-                .collect();
-            let persistence = Persistence::from_scores(&scores).unwrap();
-            let days = vec![vec![flat(&[1., 2.]), flat(&[1., 2.])]; 2];
-            Outlook::new(&days, &[vec![0., 0.5, 1.], vec![0., 1.]], &persistence).unwrap();
+        let (persistence, reliability) = Persistence::from_archive(&archive).unwrap();
+        for found in reliability.iter().flatten() {
+            assert!(
+                found.error.abs() < 0.03 && (found.spread - 1.).abs() < 0.05,
+                "{found:?}"
+            );
+        }
+        let halves = [HALVES.to_vec(), HALVES.to_vec()];
+        let days = vec![vec![forecast.clone(); 2]; 3];
+        let outlook = Outlook::new(&days, &halves, &persistence).unwrap();
+        // The last quantity varies fastest: both are high in state 3.
+        let high = [[2, 3], [1, 3]];
+        let chance = |k: usize, from: usize, to: usize| {
+            let today = outlook.probabilities(k);
+            let row = |s: usize| {
+                high[to]
+                    .iter()
+                    .map(|t| outlook.transitions[k][s][*t])
+                    .sum::<f64>()
+            };
+            let joint: f64 = high[from].iter().map(|s| today[*s] * row(*s)).sum();
+            joint / 0.5
+        };
+        for (k, from, to, rho) in [(0, 0, 1, 0.8), (0, 1, 0, 0.), (1, 1, 0, 0.6), (1, 0, 1, 0.)] {
+            let found = chance(k, from, to);
+            assert!(
+                (found - both_high(rho)).abs() < 0.02,
+                "{k} {from} {to}: {found}"
+            );
+        }
+        for (k, rho) in [(0, 0.), (2, -0.7)] {
+            let together = outlook.probabilities(k)[3] / 0.5;
+            assert!((together - both_high(rho)).abs() < 0.02, "{k}: {together}");
         }
     }
 
     #[test]
-    fn contradictions_and_malformed_bands_are_refused() {
-        let days = vec![vec![flat(&[1., 2.]), flat(&[1., 2.])]; 2];
-        let halves = vec![0., 0.5, 1.];
+    fn contradictions_and_malformed_input_are_refused() {
+        let day = vec![flat(&[1., 2.]), flat(&[1., 2.])];
+        let days = vec![day.clone(); 2];
+        let halves = || HALVES.to_vec();
         let same_day = vec![vec![1., 0.9], vec![0.9, 1.]];
         // Two quantities that are nearly equal today cannot part entirely tomorrow.
-        let mut parted = Persistence::constant(2, &[1., 1.], same_day.clone());
-        parted.next_day[0] = vec![vec![1., 0.9], vec![-0.9, -1.]];
-        let bands = [halves.clone(), halves.clone()];
-        assert!(Outlook::new(&days, &bands, &parted).is_err());
-        let persistence = Persistence::constant(2, &[0.5, 0.5], same_day);
-        let bands = [halves, vec![0., 0.9]];
-        assert!(Outlook::new(&days, &bands, &persistence).is_err());
-        for same_day in [
-            vec![vec![1., 0.9], vec![-0.9, 1.]],
-            vec![vec![0.5, 0.], vec![0., 1.]],
+        let next = vec![vec![1., 0.9], vec![-0.9, -1.]];
+        let parted = Persistence::by_day(vec![same_day.clone(); 2], vec![next]);
+        assert!(Outlook::new(&days, &[halves(), halves()], &parted).is_err());
+        let persistence = Persistence::constant(&[0.5, 0.5], same_day.clone()).unwrap();
+        assert!(Outlook::new(&days, &[halves(), vec![0., 0.9]], &persistence).is_err());
+        let one = Persistence::constant(&[0.5], vec![vec![1.]]).unwrap();
+        assert!(Outlook::new(&days, &[halves(), halves()], &one).is_err());
+        for (next, same_day) in [
+            (vec![0.5, 0.5], vec![vec![1., 0.9], vec![-0.9, 1.]]),
+            (vec![0.5, 0.5], vec![vec![0.5, 0.], vec![0., 1.]]),
+            (vec![0.5, 0.9], vec![vec![1.]]),
+            (vec![60., 0.5], same_day),
         ] {
-            let wrong = Persistence::constant(2, &[0.5, 0.5], same_day);
-            assert!(Outlook::new(&days, &[vec![0., 1.], vec![0., 1.]], &wrong).is_err());
+            assert!(Persistence::constant(&next, same_day).is_err());
         }
-        assert!(Persistence::from_scores(&vec![vec![vec![0.]]; 2]).is_err());
+        let morning: Morning = vec![vec![(flat(&[1., 2.]), vec![1.])]];
+        assert!(Persistence::from_archive(&vec![morning.clone(); 2]).is_err());
+        assert!(Persistence::from_archive(&vec![morning.clone(); 3]).is_ok());
+        let percentiles = DayForecast::percentiles(&[0.1, 0.9], &[vec![1.], vec![2.]]).unwrap();
+        let other: Morning = vec![vec![(percentiles, vec![1.])]];
+        assert!(Persistence::from_archive(&[morning.clone(), morning, other]).is_err());
     }
 }
