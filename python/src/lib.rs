@@ -426,14 +426,6 @@ impl Persistence {
             .collect();
         Ok((Self(found), reliability))
     }
-
-    fn same_day(&self, day: usize) -> Option<Matrix> {
-        self.0.same_day(day).map(<[_]>::to_vec)
-    }
-
-    fn next_day(&self, day: usize) -> Option<Matrix> {
-        self.0.next_day(day).map(<[_]>::to_vec)
-    }
 }
 
 /// States of the days ahead and the probabilities between them.

@@ -20,7 +20,8 @@ pub(crate) mod forecast;
 pub(crate) mod persistence;
 
 use crate::{
-    Error, ObjectiveComponents, Problem, ScheduleCase, SolveError, SolveOptions, TerminalValueGroup,
+    Error, PriceSlice, Problem, ScheduleCase, SolveError, SolveOptions, StorageCoefficient,
+    TerminalValueGroup, WaterValueCut,
 };
 use chain::{Outlook, expected};
 use cuts::{SampledIncome, StorageSamples};
@@ -132,10 +133,7 @@ pub fn value_future(
     options.validate()?;
     let (states, count) = (outlook.states(), samples.volumes.len());
     let days = (0..outlook.days())
-        .map(|day| {
-            let valued = day + 1 < outlook.days();
-            samples.day(day, valued, states, |state| case_of(day, state))
-        })
+        .map(|day| samples.day(day, states, |state| case_of(day, state)))
         .collect::<Result<Vec<_>, _>>()?;
     let total = days.len() * states * count;
     let done = AtomicUsize::new(0);
@@ -172,7 +170,7 @@ pub fn value_future(
             .collect();
         let value = |chances: &[f64]| day.with_rivers.value(&expected(chances, &of_day));
         values.push(if k == 0 {
-            vec![value(outlook.initial())?]
+            vec![value(&outlook.probabilities(0))?]
         } else {
             let step = outlook.transitions()[k - 1].iter();
             step.map(|p| value(p)).collect::<Result<_, _>>()?
@@ -200,9 +198,15 @@ fn solve(
     let problem = Problem::from_owned(case)?;
     let solution = problem.solve(options)?;
     let parts = problem.objective_components(&solution.schedule)?;
-    let river_water = |r: usize| solution.schedule.river_storage[r][0];
+    // The objective counts the change in the value of water. Add that of the sampled water
+    // at the start.
+    let groups = problem.case().terminal_values.iter();
+    let at_start: f64 = (groups.zip(&parts.terminal_income))
+        .filter(|(group, _)| samples.concerns(group))
+        .map(|(_, income)| income.end_value - income.change)
+        .sum();
     let gap = solution.bound.ok().and_then(|b| b.gap).map(|g| g.absolute);
-    Ok((samples.income(problem.case(), &parts, river_water), gap))
+    Ok((parts.total() + at_start, gap))
 }
 
 /// Keeps the other threads from finishing tasks whose result nobody will see.
@@ -259,21 +263,18 @@ fn in_parallel<T: Send, E: Send>(
 
 impl StorageSamples {
     /// The cases of a day by state. Finds all input errors before any schedule is solved.
-    /// On a `valued` day, the computed value will replace that of the sampled water.
     fn day(
         &self,
         day: usize,
-        valued: bool,
         states: usize,
         case_of: impl Fn(usize) -> Result<ScheduleCase, Error>,
     ) -> Result<Day, FutureError> {
         let mut cases = Vec::new();
         let mut water: Vec<Vec<f64>> = Vec::new();
         for state in 0..states {
-            let found = case_of(state).and_then(|case| {
-                self.check(&case)?;
-                Ok((self.prepare(&case, valued)?, case))
-            });
+            let found = case_of(state)
+                .and_then(|case| self.with_cuts(case))
+                .and_then(|case| Ok((self.river_water(&case)?, case)));
             let (arriving, case) = found.map_err(|error| match error {
                 Error::Input(message) => {
                     FutureError::Input(format!("day {day} in state {state}: {message}"))
@@ -302,52 +303,64 @@ impl StorageSamples {
     }
 
     fn concerns(&self, group: &TerminalValueGroup) -> bool {
-        let named = group.slices.iter().flat_map(|s| &s.cuts);
-        named
-            .flat_map(|cut| cut.storage.keys())
-            .any(|name| self.reservoirs.contains(name))
+        lakes_of(group).any(|name| self.reservoirs.contains(name))
     }
 
-    /// Refuse a case in which the sampled water has no value of its own.
-    fn check(&self, case: &ScheduleCase) -> Result<(), Error> {
+    /// The case with cuts for all sampled water, and with no other water in these cuts.
+    fn with_cuts(&self, mut case: ScheduleCase) -> Result<ScheduleCase, Error> {
         let invalid = |s: String| Err(Error::Input(s));
-        for name in &self.reservoirs {
-            if !case.system.reservoirs.iter().any(|r| r.name == *name) {
-                return invalid(format!("the watercourse has no reservoir {name}"));
-            }
-        }
-        for river in self.transit_to.keys() {
-            if !case.system.rivers.iter().any(|r| r.name == *river) {
-                return invalid(format!("the watercourse has no river {river}"));
-            }
-        }
         for group in case.terminal_values.iter().filter(|g| self.concerns(g)) {
-            for (river, to) in &group.transit_to {
-                if self.transit_to.get(river).is_some_and(|lake| lake != to) {
-                    return invalid(format!(
-                        "the case and the samples send {river} to different lakes"
-                    ));
-                }
-            }
-            let cuts = group.slices.iter().flat_map(|s| &s.cuts);
-            for name in cuts.flat_map(|cut| cut.storage.keys()) {
-                if !self.reservoirs.contains(name) {
-                    return invalid(format!(
-                        "the value of sampled water depends on {name} too, so sample it as well"
-                    ));
-                }
-            }
-            if let Some(river) = group
-                .transit_to
-                .keys()
-                .find(|r| !self.transit_to.contains_key(*r))
-            {
+            if let Some(name) = lakes_of(group).find(|name| !self.reservoirs.contains(name)) {
                 return invalid(format!(
-                    "the samples do not say where the water of {river} goes"
+                    "the value of sampled water depends on {name} too, so sample it as well"
                 ));
             }
+            for (river, lake) in &group.transit_to {
+                if self.transit_to.get(river) != Some(lake) {
+                    return invalid(format!(
+                        "the case counts the water of {river} with {lake}, but the samples do not"
+                    ));
+                }
+            }
         }
-        Ok(())
+        for name in &self.reservoirs {
+            let Some(lake) = case.system.reservoirs.iter().find(|r| r.name == *name) else {
+                return invalid(format!("the watercourse has no reservoir {name}"));
+            };
+            let groups = &mut case.terminal_values;
+            let group = match groups.iter().position(|g| lakes_of(g).any(|n| n == name)) {
+                Some(k) => &mut groups[k],
+                None => {
+                    let slope = StorageCoefficient::per_cubic_metre(0., lake.water_value);
+                    let cut = WaterValueCut {
+                        rhs: 0.,
+                        storage: BTreeMap::from([(name.clone(), slope)]),
+                        inflow_per_mm3: BTreeMap::new(),
+                    };
+                    groups.push(TerminalValueGroup {
+                        name: format!("water value of {name}"),
+                        slices: vec![PriceSlice {
+                            price: None,
+                            cuts: vec![cut],
+                        }],
+                        transit_to: BTreeMap::new(),
+                    });
+                    groups.last_mut().unwrap()
+                }
+            };
+            for (river, _) in self.transit_to.iter().filter(|(_, to)| *to == name) {
+                let Some(reach) = case.system.rivers.iter().find(|r| r.name == *river) else {
+                    return invalid(format!("the watercourse has no river {river}"));
+                };
+                let counted = (group.transit_to.insert(river.clone(), name.clone())).is_some();
+                if !counted && reach.water_value != 0. && reach.water_value != lake.water_value {
+                    return invalid(format!(
+                        "water in {river} counts with {name}, so it cannot have another value"
+                    ));
+                }
+            }
+        }
+        Ok(case)
     }
 
     /// The case that starts from a sample, with the value of its water after the day.
@@ -374,62 +387,31 @@ impl StorageSamples {
         case
     }
 
-    /// Check the case from every sample. Returns the water at the start that each sampled
-    /// reservoir will receive from rivers, m³.
-    fn prepare(&self, case: &ScheduleCase, valued: bool) -> Result<Vec<f64>, Error> {
-        let worthless = self.value(&vec![0.; self.volumes.len()])?;
+    /// The water at the start that each sampled reservoir will receive from rivers, m³.
+    /// Checks the case from every sample.
+    fn river_water(&self, case: &ScheduleCase) -> Result<Vec<f64>, Error> {
+        let mut water = Vec::new();
         for (sample, volumes) in self.volumes.iter().enumerate() {
-            let start = self.start_from(case, sample, valued.then_some(&worthless));
-            Problem::from_owned(start).map_err(|error| match error {
+            let problem = Problem::from_owned(self.start_from(case, sample, None));
+            let problem = problem.map_err(|error| match error {
                 Error::Input(message) => Error::Input(format!(
                     "from the sampled volumes {volumes:.0?} m³: {message}"
                 )),
                 other => other,
             })?;
+            let lakes = &problem.case().system.reservoirs;
+            let arriving = |name: &String| {
+                let r = lakes.iter().position(|lake| lake.name == *name).unwrap();
+                problem.problem.river_water(r, false).constant
+            };
+            water = self.reservoirs.iter().map(arriving).collect();
         }
-        let problem = Problem::from_owned(self.start_from(case, 0, Some(&worthless)))?;
-        let lakes = &problem.case().system.reservoirs;
-        let water = |name: &String| {
-            let r = lakes.iter().position(|lake| lake.name == *name).unwrap();
-            problem.problem.river_water(r, false).constant
-        };
-        Ok(self.reservoirs.iter().map(water).collect())
+        Ok(water)
     }
+}
 
-    /// Income of a day with the value of all sampled water that it leaves. The objective
-    /// counts the change of that value, so we add the value at the start.
-    fn income(
-        &self,
-        case: &ScheduleCase,
-        parts: &ObjectiveComponents,
-        water: impl Fn(usize) -> f64,
-    ) -> f64 {
-        let mut income = parts.total();
-        let mut grouped = Vec::new();
-        let mut destined = Vec::new();
-        for (group, found) in case.terminal_values.iter().zip(&parts.terminal_income) {
-            if self.concerns(group) {
-                income += found.end_value - found.change;
-                grouped.extend(
-                    group
-                        .slices
-                        .iter()
-                        .flat_map(|s| &s.cuts)
-                        .flat_map(|c| c.storage.keys()),
-                );
-                destined.extend(group.transit_to.keys());
-            }
-        }
-        for lake in &case.system.reservoirs {
-            if self.reservoirs.contains(&lake.name) && !grouped.contains(&&lake.name) {
-                income += lake.water_value * lake.initial_storage;
-            }
-        }
-        for (r, river) in case.system.rivers.iter().enumerate() {
-            if self.transit_to.contains_key(&river.name) && !destined.contains(&&river.name) {
-                income += river.water_value * water(r);
-            }
-        }
-        income
-    }
+/// The reservoirs whose water a group values.
+fn lakes_of(group: &TerminalValueGroup) -> impl Iterator<Item = &String> {
+    let cuts = group.slices.iter().flat_map(|s| &s.cuts);
+    cuts.flat_map(|cut| cut.storage.keys())
 }

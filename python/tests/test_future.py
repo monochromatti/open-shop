@@ -1,5 +1,7 @@
 """Forecasts, the probabilities between days, and what water is worth before them."""
 
+import math
+import random
 from collections.abc import Callable
 from itertools import product
 from statistics import NormalDist
@@ -161,14 +163,25 @@ def test_an_outlook_keeps_quantities_apart_in_any_order() -> None:
 
 def test_an_archive_tells_persistence_and_errors() -> None:
     persistence = op.Persistence.from_archive(uncertain_days.world(300))
-    # The surprise of the first day lasts: 0.8 / sqrt(1 + 0.8²).
+    price_then, inflow_then = uncertain_days.valley.price, uncertain_days.pond.inflow
+    chance = random.Random(3)
+    outlook = op.Outlook(
+        {
+            price_then: [uncertain_days.price_forecast(0.0, k) for k in (1, 2)],
+            inflow_then: [uncertain_days.inflow_forecast(0.0, k, chance) for k in (1, 2)],
+        },
+        persistence,
+        bands={price_then: (0, 50, 100), inflow_then: (0, 50, 100)},
+    )
+    # The price is high in the last two states. Two normal scores are both high, if one is,
+    # with a probability of 1/2 + asin(correlation) / π. The surprise of the first day lasts:
+    # its correlation is 0.8 / sqrt(1 + 0.8²).
     known = uncertain_days.PRICE_DRIFT / (1 + uncertain_days.PRICE_DRIFT**2) ** 0.5
-    step, alone = persistence.next_day(0), persistence.same_day(0)
-    assert step is not None
-    assert alone is not None
-    assert step[0][0] == pytest.approx(known, abs=0.1)
-    assert abs(alone[0][1]) < 0.2
-    for quantity in (uncertain_days.valley.price, uncertain_days.pond.inflow):
+    first = outlook.probabilities(0)
+    lasting = sum(first[s] * sum(outlook.transitions[0][s][2:]) for s in (2, 3)) / 0.5
+    assert lasting == pytest.approx(0.5 + math.asin(known) / math.pi, abs=0.05)
+    assert first[3] == pytest.approx(0.25, abs=0.03)
+    for quantity in (price_then, inflow_then):
         assert len(persistence.reliability[quantity]) == uncertain_days.DAYS_AHEAD
         assert all(0.8 < day.spread < 1.2 for day in persistence.reliability[quantity])
 
@@ -230,7 +243,7 @@ BOTH = {lake.storage: [0, HOUR], upper.storage: [0, HOUR]}
         (lambda: future([hours_from(1), hours_from(2)], {lake.storage: []}), "two volumes"),
         (lambda: future([hours_from(1)], BOTH), "each of 2 days"),
         (lambda: future([hours_from(1), hours_from(3)], BOTH), "day 0 ends at"),
-        (lambda: future([hours_from(1), hours_from(2)], BOTH, None), "water of Reach"),
+        (lambda: future([hours_from(1), hours_from(2)], BOTH, None), "water of Reach with Lake"),
         (
             lambda: future([hours_from(1), hours_from(2)], {lake.storage: [0, HOUR]}),
             "depends on Upper too",

@@ -103,7 +103,7 @@ fn the_value_of_water_follows_the_recursion_over_uncertain_days() {
             after = step.iter().map(|chances| average(chances)).collect();
             found.later[day - 1].as_slice()
         } else {
-            after = vec![average(outlook.initial())];
+            after = vec![average(&outlook.probabilities(0))];
             std::slice::from_ref(&found.tonight)
         };
         assert_eq!(values.len(), after.len());
@@ -302,5 +302,34 @@ fn states_with_different_river_water_are_refused() {
         found.unwrap_err().to_string()
     };
     assert!(refusal("Lake").contains("different water in the rivers"));
-    assert!(refusal("Upper").contains("different lakes"));
+    assert!(refusal("Upper").contains("reach with Lake"));
+}
+
+#[test]
+fn a_river_counts_with_its_lake_and_has_no_other_value() {
+    let samples = || {
+        let transit = BTreeMap::from([("reach".into(), "Lake".into())]);
+        let volumes = vec![vec![0.], vec![HOUR]];
+        StorageSamples::new(vec!["Lake".into()], volumes, transit).unwrap()
+    };
+    let value = |river: f64| {
+        let case_of = |_, _| {
+            let mut case = valley(1, &[0.]);
+            case.terminal_values.clear();
+            case.system.rivers[0].water_value = river;
+            case.system.reservoirs[1].water_value = 1.;
+            Ok(case)
+        };
+        value_future(&certain(&[0.]), case_of, &samples(), &options(), &|_, _| {
+            true
+        })
+    };
+    // Half an hour at 2 m³/s.
+    let expected = WATER_VALUE * (HOUR + 3600.);
+    for river in [0., WATER_VALUE] {
+        let found = value(river).unwrap();
+        assert!((found.incomes[0][0][1] - expected).abs() < 0.1, "{found:?}");
+    }
+    let error = value(0.02).unwrap_err().to_string();
+    assert!(error.contains("water in reach counts with Lake"), "{error}");
 }

@@ -203,15 +203,6 @@ class Persistence:
             native = _native.Persistence.constant([*next_day.values()], same)
         return cls(quantities, native, {})
 
-    def same_day(self, day: int) -> list[list[float]] | None:
-        """Correlations on a day, counted from 0, in the order of `quantities`. None beyond
-        the archive."""
-        return self._correlations.same_day(day)
-
-    def next_day(self, day: int) -> list[list[float]] | None:
-        """Correlations from a day to the next: rows for the next day, columns for this one."""
-        return self._correlations.next_day(day)
-
 
 def _members(key: Uncertain) -> tuple[Expected, ...]:
     given = key if isinstance(key, tuple) else (key,)
@@ -353,7 +344,8 @@ def value_future[T: Time](
         volumes: Volumes to sample of each reservoir, m³. They should span what can be
             reached, and every combination needs a feasible schedule.
         transit: `{river.storage: pond.storage}` counts water on its way with the reservoir
-            that it will reach. Otherwise it keeps the water value of its river, 0 if unstated.
+            that it will reach. It has the value of that water then, and
+            otherwise the water value of its river, 0 if unstated.
         absolute_gap: As in `Case.solve`, for each schedule. Take it small beside the
             differences between samples. A schedule outside it is no error: see `largest_gap`.
         time_limit: For each schedule.

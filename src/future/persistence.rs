@@ -139,7 +139,7 @@ impl Persistence {
     }
 
     /// Correlation of quantity i with quantity j on a day, if the archive goes so far.
-    pub fn same_day(&self, day: usize) -> Option<&[Vec<f64>]> {
+    pub(super) fn same_day(&self, day: usize) -> Option<&[Vec<f64>]> {
         match &self.days {
             Days::Alike { same, .. } => Some(same),
             Days::Each { same, .. } => same.get(day).map(Vec::as_slice),
@@ -147,7 +147,7 @@ impl Persistence {
     }
 
     /// Correlation of quantity i on the day after `day` with quantity j on `day`.
-    pub fn next_day(&self, day: usize) -> Option<&[Vec<f64>]> {
+    pub(super) fn next_day(&self, day: usize) -> Option<&[Vec<f64>]> {
         match &self.days {
             Days::Alike { next, .. } => Some(next),
             Days::Each { next, .. } => next.get(day).map(Vec::as_slice),

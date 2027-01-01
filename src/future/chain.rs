@@ -111,11 +111,6 @@ impl Outlook {
         self.initial.len()
     }
 
-    /// Probability of each state on the first day.
-    pub fn initial(&self) -> &[f64] {
-        &self.initial
-    }
-
     /// By day, except the last: from each state to each state of the next day.
     pub fn transitions(&self) -> &[Vec<Vec<f64>>] {
         &self.transitions
