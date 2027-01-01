@@ -257,6 +257,7 @@ impl<'m> Network<'_, 'm> {
             for &junction in &step.leaving[junctions.clone()] {
                 constraint!(model, junction / account.s <= 0.);
             }
+            account.keep_junctions(&step)?;
             for (r, stored) in stored.iter().enumerate() {
                 let arriving = account.arriving_energy(&step, r)?;
                 let released = (stored[t] - stored[t + 1]) / (3600. * mesh.dt[t]);
@@ -877,6 +878,68 @@ impl<'a, 'm> Account<'a, 'm> {
         self.argument(step.head[n].h + self.datum[n], range)
     }
 
+    /// Hold the head of a junction within its limits at both ends of a step, as they apply at
+    /// every moment. Below a single reservoir all flows are held during a step, and so are
+    /// the losses on the way. The head of a junction then moves with the level:
+    ///
+    /// ```text
+    ///   h_junction(τ) = h_junction + level(V(τ)) − h_reservoir
+    /// ```
+    fn keep_junctions(&self, step: &Step<'m>) -> Result<(), Error> {
+        let (problem, t) = (self.problem, step.t);
+        let nodes = problem.data.topology.nodes;
+        for (n, limits) in nodes.junctions().zip(&problem.data.operating.junctions) {
+            let Some(r) = self.held_below(n) else {
+                continue;
+            };
+            let limits = limits[step.j];
+            let lake = &problem.case().system.reservoirs[r];
+            let (head, mean) = (step.head[n], step.head[r]);
+            for end in [t, t + 1] {
+                let volumes = self.network.vertex_domain[r][end];
+                let [low, high] =
+                    [volumes.min, volumes.max].map(|v| lake.level.trial_level(v) - self.datum[r]);
+                let reach = head.range.add_scaled(1., Bounds::new(low, high));
+                let reach = reach.add_scaled(-1., mean.range);
+                let limits = Bounds::new(limits.min - self.datum[n], limits.max - self.datum[n]);
+                if limits.min <= reach.min && reach.max <= limits.max {
+                    continue;
+                }
+                let volume = self.network.storage[r][end] * (lake.storage.max - lake.storage.min)
+                    + lake.storage.min;
+                let worth = self.form(self.drawn(r, t))?.scaled(self.worth(t));
+                let level = self.level(r, (volume, volumes), vec![], worth)?;
+                let unit = self.network.head_unit;
+                let here = (head.h + level.h - mean.h) / unit;
+                if limits.min > reach.min {
+                    constraint!(self.model, here >= limits.min / unit);
+                }
+                if limits.max < reach.max {
+                    constraint!(self.model, here <= limits.max / unit);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The reservoir above junction `node`, if it is the only supply and holds the flows and
+    /// losses constant during a step. A fixed-speed pump follows the head, and the loss of
+    /// a passage that may run partly full follows the level.
+    fn held_below(&self, node: usize) -> Option<usize> {
+        let topology = &self.problem.data.topology;
+        let r = self.sole_supply(node)?;
+        let inside = |n: usize| self.group[n] == self.group[node];
+        let units = &self.problem.case().system.units;
+        let follows = units.iter().enumerate().any(|(g, unit)| {
+            unit.pump_characteristic.is_some() && topology.plant_of(g).ends.into_iter().any(inside)
+        });
+        let varies = topology.tunnels.iter().any(|tunnel| {
+            let link = tunnel.receiving_link();
+            link.is_some_and(|link| inside(link.ends[0]) && link.loss.passage().is_some())
+        });
+        (topology.nodes.reservoirs().contains(&r) && !follows && !varies).then_some(r)
+    }
+
     /// Water that unit `g` delivers to a junction arrives with its head.
     fn deliver(&self, step: &mut Step<'m>, g: usize) -> Result<(), Error> {
         let topology = &self.problem.data.topology;
@@ -911,10 +974,32 @@ impl<'a, 'm> Account<'a, 'm> {
         terms: &[(usize, usize, f64)],
         through: Expr<'m>,
     ) -> Result<Head<'m>, Error> {
+        let mut corners: Vec<usize> = terms.iter().flat_map(|&(a, b, _)| [a, b]).collect();
+        corners.sort_unstable();
+        corners.dedup();
+        let volume = |k: usize| self.form(self.network.path_volume(self.problem, r, t, k));
+        let path = corners.into_iter().map(volume).collect::<Result<_, _>>()?;
         let mean = self.network.path_mean(self.problem, r, t, terms);
+        let volumes = self.network.storage_domain[r][t];
+        self.level(
+            r,
+            (mean, volumes),
+            path,
+            self.form(through)?.scaled(self.worth(t)),
+        )
+    }
+
+    /// Head of reservoir `r` at a volume, or its mean over a path of volumes. An error of
+    /// one metre is `worth` some income.
+    fn level(
+        &self,
+        r: usize,
+        (volume, volumes): (Expr<'m>, Bounds),
+        path: Vec<VariableForm>,
+        worth: VariableForm,
+    ) -> Result<Head<'m>, Error> {
         let (unit, zero) = (self.network.head_unit, self.datum[r]);
         let curve = &self.problem.case().system.reservoirs[r].level;
-        let volumes = self.network.storage_domain[r][t];
         let level = |v: f64| curve.trial_level(v) - zero;
         let range = Bounds::new(level(volumes.min), level(volumes.max));
         if volumes.max <= volumes.min {
@@ -927,14 +1012,10 @@ impl<'a, 'm> Account<'a, 'm> {
             ..
         } = curve
         {
-            let h = (mean - volumes.min) * *slope + range.min;
+            let h = (volume - volumes.min) * *slope + range.min;
             return Ok(Head { h, range });
         }
         let h = column(self.model, Bounds::new(range.min / unit, range.max / unit))? * unit;
-        let mut corners: Vec<usize> = terms.iter().flat_map(|&(a, b, _)| [a, b]).collect();
-        corners.sort_unstable();
-        corners.dedup();
-        let volume = |k: usize| self.form(self.network.path_volume(self.problem, r, t, k));
         self.hold(Relation {
             y: self.form(h)?,
             shape: Shape::Curve {
@@ -942,12 +1023,12 @@ impl<'a, 'm> Account<'a, 'm> {
                     curve: curve.clone(),
                     zero,
                 },
-                x: self.argument(mean, volumes)?,
-                path: corners.into_iter().map(volume).collect::<Result<_, _>>()?,
+                x: self.argument(volume, volumes)?,
+                path,
             },
             chosen: None,
             scale: unit,
-            worth: self.form(through)?.scaled(self.worth(t) * unit),
+            worth: worth.scaled(unit),
         });
         Ok(Head { h, range })
     }

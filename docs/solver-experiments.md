@@ -254,7 +254,7 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
 | Pump | 0.36 % | 0.01 %, 0.1 s | power from below |
 | Pump with a loss in its outlet | 0.69 % | 0.01 %, 0.1 s | both |
 | Pump into a junction | 0.71 % | 0.01 %, 0.2 s | head of water delivered to a junction |
-| Least level at a junction | 0.99 % | 0.99 % | open |
+| Least level at a junction | 0.99 % | 0.01 %, 0.1 s | head at the ends of a step, not only its mean |
 | River delay that depends on flow | 0.92 % | 0.92 % | open |
 | Capacity reserves | 7.6 % | 7.6 % | open |
 
