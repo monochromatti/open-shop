@@ -926,7 +926,7 @@ impl<'m> Network<'_, 'm> {
         let mut open = false;
         for (i, transfer) in transfers.iter().enumerate() {
             match transfer {
-                TransferEquation::Linear { flow } => {
+                TransferEquation::Linear { flow, .. } => {
                     let upstream = linear_expression(flow, self.columns, self.zero);
                     constraint!(
                         model,

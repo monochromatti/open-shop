@@ -456,7 +456,7 @@ impl<'a, 'm> Formulation<'a, 'm> {
             self.deadline.check()?;
             let release = |columns: &[Expr<'m>], flow| nlp::linear_expression(flow, columns, zero);
             match equation {
-                TransferEquation::Linear { flow } => {
+                TransferEquation::Linear { flow, .. } => {
                     let value = flow.value(&reference);
                     reference.push(value);
                     m.set_initial(rf[[k]], value / flow_scale)?;

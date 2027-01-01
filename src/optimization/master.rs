@@ -158,7 +158,7 @@ impl<'m> Master<'m> {
             .map(Range::len)
             .collect();
         variable!(model, withdrawal[k in 0..withdrawal_steps.iter().sum::<usize>()]);
-        variable!(model, transfer[k in 0..routing.transfers.len()] >= 0.);
+        variable!(model, transfer[k in 0..routing.transfers.len()]);
         variable!(model, on[g in 0..nu,j in 0..nc], Bin);
         variable!(model, 0. <= start[g in 0..nu,j in 0..nc] <= 1.);
         variable!(model, 0. <= plant_on[p in 0..system.plants.len(),j in 0..nc] <= 1.);
@@ -420,15 +420,19 @@ impl<'m> Master<'m> {
                 column_bounds.push(bounds);
             }
         }
-        // Every represented fraction is nonnegative and their sum is at most
+        // Every flow-dependent fraction is nonnegative and their sum is at most
         // the release. The remaining fraction is eliminated by conservation.
         let mut partition = zero;
         for (k, equation) in routing.transfers.iter().enumerate() {
             let fraction = transfer[[k]];
             match equation {
-                crate::river::TransferEquation::Linear { flow } => {
+                crate::river::TransferEquation::Linear { flow, nonnegative } => {
                     let reachable = flow.bounds(column_bounds);
-                    let range = Bounds::new(reachable.min.max(0.), reachable.max.max(0.));
+                    let range = if *nonnegative {
+                        Bounds::new(reachable.min.max(0.), reachable.max.max(0.))
+                    } else {
+                        reachable
+                    };
                     model.set_bounds(fraction, range.min / flow_scale, range.max / flow_scale)?;
                     let release = linear_expression(flow, columns, zero);
                     constraint!(model, fraction == release / flow_scale);

@@ -453,3 +453,39 @@ paired difference.
   cases are solved by the hundred here, so they are worth timing when the bound changes.
 - An absolute gap is needed. The objective of a day counts the change of the water value and can
   be near zero, so a relative gap then asks for more than the time steps can resolve.
+
+## Dispatch priority and long dispersed reaches
+
+An exact commitment from the search could wait behind heuristic completions until
+the deadline (#265). Giving it queue priority was insufficient once all workers
+were busy. In a four-processor experiment, bounding individual heuristic
+completions unblocked the queue, as did reserving one worker for plans that are
+already complete. The reservation does not impose a separate time limit on a
+heuristic that is making progress. It cannot help before the search has found
+a complete plan, or make an incumbent available before the public solve returns.
+
+Flow-dependent transport copied the same release history into nearly every
+arrival and storage row (#264). For a long terminal reach with many delay bins,
+share the arrival rate and its scaled slope at the start of a block, then
+carry only changes from the shifted release edges. This preserves the event
+times, the arrival integrals and the storage limits. Applying this to a reach
+that feeds another would also require distinguishing changes of affine
+coordinates from physical jumps; such reaches keep the existing formulation.
+
+Release-build preparation on an Apple M1 Max, for two reservoirs joined by a
+reach with six flow references and 54 nonaligned delay bins per curve:
+
+| Quarter-hours | Expanded forms | Shared forms |
+| ---: | ---: | ---: |
+| 168 | 6.86 s, 1.19 GB peak RSS | 0.78 s, 0.10 GB |
+| 336 | 27.67 s, 4.13 GB | 3.36 s, 0.28 GB |
+| 672 | stopped at 53 s, 10.0 GB | 12.50 s, 0.95 GB |
+| 1,344 | not run | 32.75 s, 2.51 GB |
+
+Changing only the order of integration inside each storage interval saved
+about 6% at 336 steps and left peak memory virtually unchanged. Sharing the
+forms addresses the repeated coefficients. The new equations are an affine
+lifting, so structural dumps need not match: check the original arrival rows
+at fixed releases, the water balance, and the verified dispatches. These
+measurements cover preparation; constructing and solving the resulting
+optimization problem can still take longer.

@@ -20,6 +20,7 @@ pub(crate) struct RiverPaths {
     /// Emissions including recorded history.
     pub(super) release: Vec<RiverWave>,
     pub(super) arrival: Vec<RiverWave>,
+    shared: Vec<bool>,
     /// Inlet wave before a flow-dependent response projects it to held rates.
     inlet: Vec<Option<RiverWave>>,
     reservoir: Vec<Option<RiverWave>>,
@@ -39,8 +40,13 @@ pub(super) fn build(
     let start = case.grid[0];
     let end = *case.grid.last().unwrap();
     let n = system.rivers.len();
+    let mut terminal = vec![true; n];
+    for &upstream in topology.rivers.iter().flat_map(|river| &river.upstream) {
+        terminal[upstream] = false;
+    }
     let mut routed: Vec<Option<RiverWave>> = vec![None; n];
     let mut waves: Vec<Option<RiverWave>> = vec![None; n];
+    let mut shared = vec![false; n];
     let mut inlet = vec![None; n];
     let mut releases = vec![
         ReleaseSeries {
@@ -118,14 +124,21 @@ pub(super) fn build(
         } else {
             RiverWave::sum(&[(1., &reach.history.wave()?), (1., &current)])?
         };
-        let (emitted, arrival, transit) = route(
+        let RoutedReach {
+            release: emitted,
+            arrival,
+            transit,
+            shared: share,
+        } = route(
             emitted,
             &reach.transport,
             &layout.river_arrival(i).grid,
+            terminal[i],
             columns.len,
             &mut transfers,
             deadline,
         )?;
+        shared[i] = share;
         let mesh = layout.river_arrival(i);
         arrivals[i] = mesh
             .grid
@@ -208,6 +221,7 @@ pub(super) fn build(
     let paths = RiverPaths {
         release: waves.into_iter().map(Option::unwrap).collect(),
         arrival: routed.into_iter().map(Option::unwrap).collect(),
+        shared,
         inlet,
         reservoir,
     };
@@ -236,16 +250,24 @@ pub(super) fn build(
     })
 }
 
+struct RoutedReach {
+    release: RiverWave,
+    arrival: RiverWave,
+    transit: Vec<LinearForm>,
+    shared: bool,
+}
+
 // A nonlinear reference blend is lifted once per held interval. Each
 // tagged flux then follows an ordinary flow-independent wave.
 fn route(
     emitted: RiverWave,
     law: &RiverTransport,
     observations: &[f64],
+    terminal: bool,
     primary: usize,
     transfers: &mut Vec<super::TransferEquation>,
     deadline: Deadline,
-) -> Result<(RiverWave, RiverWave, Vec<LinearForm>), Error> {
+) -> Result<RoutedReach, Error> {
     if let RiverTransport::Distributed { curves } = law
         && curves.len() > 1
     {
@@ -259,6 +281,17 @@ fn route(
         };
         let flux = super::reference_fluxes(law, &mut series, primary, transfers);
         let mut transit = vec![LinearForm::default(); observations.len()];
+        // Only use lifted blocks where the wave will not be projected into a
+        // later reach: a change of affine coordinates at a block seam is not
+        // a jump in the physical arrival rate.
+        let share = terminal
+            && flux.len() >= 96
+            && curves
+                .iter()
+                .map(|curve| curve.weights().len())
+                .sum::<usize>()
+                >= 32;
+        let mut tagged = Vec::new();
         let mut arrivals = Vec::new();
         for (k, curve) in curves.iter().enumerate() {
             deadline.check()?;
@@ -269,21 +302,50 @@ fn route(
                 &series.grid,
                 flux.iter().map(|row| row[k].clone()),
             )?;
-            arrivals.push(wave.routed(&kernel)?);
             for (v, &t) in transit.iter_mut().zip(observations) {
                 v.add_scaled(&wave.inventory(t, &kernel), 1.);
             }
+            if share {
+                tagged.push((wave, curve));
+            } else {
+                arrivals.push(wave.routed(&kernel)?);
+            }
         }
         let release = RiverWave::from_affine_releases(&series.grid, series.rates)?;
-        let arrival = RiverWave::sum(&arrivals.iter().map(|w| (1., w)).collect::<Vec<_>>())?;
-        Ok((release, arrival, transit))
+        let arrival = if share {
+            let span = [observations[0], *observations.last().unwrap()];
+            RiverWave::routed_held(&tagged, span, deadline, |flow| {
+                if flow.coefficients.len() < 3 {
+                    return flow;
+                }
+                let index = primary + transfers.len();
+                transfers.push(super::TransferEquation::Linear {
+                    flow,
+                    nonnegative: false,
+                });
+                LinearForm::variable(index, 1.)
+            })?
+        } else {
+            RiverWave::sum(&arrivals.iter().map(|w| (1., w)).collect::<Vec<_>>())?
+        };
+        Ok(RoutedReach {
+            release,
+            arrival,
+            transit,
+            shared: share,
+        })
     } else {
         let arrival = emitted.routed(law)?;
         let transit = observations
             .iter()
             .map(|&t| emitted.inventory(t, law))
             .collect();
-        Ok((emitted, arrival, transit))
+        Ok(RoutedReach {
+            release: emitted,
+            arrival,
+            transit,
+            shared: false,
+        })
     }
 }
 
@@ -364,6 +426,31 @@ fn storage_samples(
 }
 
 impl RiverPaths {
+    /// The compact model only needs arrivals during the planning horizon.
+    /// A release-history query can also inspect the delayed tail. Route the
+    /// known releases without introducing any symbolic history columns.
+    pub(super) fn recorded_arrival(
+        &self,
+        river: usize,
+        law: &RiverTransport,
+        columns: &[f64],
+    ) -> Result<RiverWave, Error> {
+        if !self.shared[river] {
+            return self.arrival[river].values(columns);
+        }
+        let release = self.release[river].values(columns)?;
+        let routed = route(
+            release,
+            law,
+            &[],
+            false,
+            0,
+            &mut vec![],
+            Deadline::default(),
+        )?;
+        Ok(routed.arrival)
+    }
+
     /// Storage relative to the chord between hydraulic endpoint volumes.
     pub(crate) fn storage_correction(&self, r: usize, a: f64, b: f64, time: f64) -> LinearForm {
         self.reservoir[r]
