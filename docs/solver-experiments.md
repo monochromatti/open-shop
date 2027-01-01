@@ -114,6 +114,35 @@ The tree search does not get past its first node on week-long cases: for April
 simplex. The interior-point solver needs 2–7 seconds but cannot warm-start a
 neighbouring node.
 
+### Bounding one time step as a whole
+
+Idea: let the linear program see only what crosses between time steps and pressure networks (volumes, stored energy,
+water, power, on/off states), and bound each network during one step as a whole. Heads, tunnels and turbines would then
+need no rows of their own. To estimate the gain without building it, the multipliers of today's linear program add up the
+rows of a network and step to one inequality `g·x ≤ β`. SCIP then maximized `g·x` under the full equations (`hydraulics.rs`),
+and the bound falls by the sum of `β − max g·x`. Where noted, these inequalities were added to the program and the prices
+found again until little changed. All gaps are before the tree, with the bound alone and a known schedule.
+
+| Case | Gap today | With whole steps | The same, with volumes within 5% of the range around the schedule (no valid bound) |
+| --- | ---: | ---: | ---: |
+| `small-forebay`, 1 day | 0.61% | 0.54%, repeated | 0.09% |
+| `small-forebay`, 7 days | 2.53% | 1.4–1.6%, repeated | 0.75%, one step in 7 |
+| `adjustable-gates`, 1 day | 1.68% | 1.64%, repeated | 1.36%, one step in 2 |
+| `adjustable-gates`, 7 days | 2.34% | about 2.0%, 8 steps only | 1.98%, 12 steps only |
+
+For 15 March 2024, 7 days, SCIP proved nothing within 60 seconds for the network step that joins 11 units through shared
+lakes, and one point that it found broke the inequality, so the export was not exact there. This case says nothing.
+
+- Whole steps alone do not close the gap, and SCIP needs 0.5 to 20 seconds for each.
+- On/off states are not the reason. With all states held as in the best schedule, the gaps of five synthetic cases fell by
+  0.00 to 0.07 points. With all unit flows held as well, 85 to 100% of each gap remained: the program credits up to 2.3% more
+  energy for the same water.
+- The line above stored energy is not the reason either. What it adds is worth at most 7% of a gap.
+- On `small-forebay` the reason is the range of volumes in every step. On `adjustable-gates` it is not, and the
+  reason is unknown.
+- Every step adds its own small error. Halving one range in the tree removes the share of a single step, so exact
+  laws in the limit do not by themselves close a week in reasonable time. Something has to narrow all steps at once.
+
 ### Closing the gap of single days
 
 Every plan near the optimum used to be dispatched long before the time limit, after which
