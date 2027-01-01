@@ -144,7 +144,8 @@ pub struct SolveOptions {
     pub time_limit: f64,
     /// Stop once a case-wide upper bound is within this relative gap of a
     /// verified schedule. When `Some`, remaining time tightens the bound. When
-    /// `None`, the search uses `time_accuracy.relative_objective`. A search that
+    /// `None`, the search uses `time_accuracy.relative_objective` and ends once
+    /// every plan that could be better has a value. A search that
     /// ends outside the gap still returns its schedule, so check
     /// [`Solution::bound`].
     pub max_relative_gap: Option<f64>,

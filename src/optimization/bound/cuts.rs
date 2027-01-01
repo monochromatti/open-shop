@@ -7,33 +7,50 @@
 //!   passage     Q ≤ α H_s + β H_r + γ                        passages.rs
 //!   unit        P ≤ α x + a q + c · on                       surface.rs
 //!   plant       Σ P ≤ α Σ x + Σ a_g q_g + Σ c_g on_g + c₀    units share a head
-//!   storage     E ≤ chord of Ψ over the volumes of one part of the tree
 //! ```
 
+use super::local::Law;
 use super::passages::PassageStep;
 use super::surface::{Plane, PowerSurface, Reach};
 use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL};
-use crate::{Bounds, StorageCurve, optimization::nlp::quadratic};
-use oximo::expr::VarId;
+use crate::{Bounds, optimization::nlp::quadratic};
+use oximo::prelude::*;
 use piqp::{CscMatrix, Problem};
 
 /// Energy flux in m³/s · m, about 0.05 MW, below which a tunnel's loss
 /// waits for separation.
 const INITIAL_LOSS: f64 = 5.;
 
-/// `Σ terms ≤ upper`, found by separation from a point.
-pub(super) struct Cut {
+/// `Σ terms ≤ upper`. It says nothing about where it holds, so it can be added
+/// nowhere before that is declared: as a [`Cut`] of the whole case, or below a
+/// node of the tree with [`Node::confine`](super::scip::Node::confine).
+pub(super) struct Inequality {
     pub terms: Vec<(VarId, f64)>,
     pub upper: f64,
 }
 
-impl Cut {
+/// A row that every schedule of the case obeys.
+pub(super) struct Cut(pub Inequality);
+
+impl Inequality {
     /// `Σ terms − upper` at a point.
     pub fn excess(&self, x: impl Fn(VarId) -> f64) -> f64 {
         self.terms.iter().map(|&(v, a)| a * x(v)).sum::<f64>() - self.upper
     }
+
+    /// Add the row to a model, unless it has no terms.
+    pub fn add(self, model: &Model) {
+        let terms = self.terms.iter();
+        let terms = terms.map(|&(v, a)| model.variable_handle(v) * a);
+        if let Some(sum) = terms.reduce(|a, b| a + b) {
+            constraint!(model, sum <= self.upper);
+        }
+    }
 }
+
+/// The row that every plan but some obeys. It bounds nothing by itself.
+pub(super) struct Exclusion(pub Inequality);
 
 pub(super) struct UnitStep {
     pub power: VarId,
@@ -86,40 +103,6 @@ pub(super) struct Supplied {
     pub capacity: Vec<f64>,
 }
 
-/// The law `E = Ψ(V)` of stored energy at one hydraulic vertex. The linear
-/// rows hold `E` below the chord of the convex `Ψ` over a range of volumes,
-/// which is exact only at the ends of that range.
-pub(super) struct Store {
-    pub volume: VarId,
-    pub energy: VarId,
-    pub curve: StorageCurve,
-    pub storage: Bounds,
-    pub start: f64,
-    pub datum: f64,
-    pub unit: f64,
-    /// Highest price of one unit of the energy column.
-    pub price: f64,
-}
-
-impl Store {
-    /// `Ψ` at a storage fraction, in units of the energy column.
-    pub fn law(&self, fraction: f64) -> f64 {
-        let v = self.storage.min + fraction * (self.storage.max - self.storage.min);
-        (v - self.start) * (self.curve.trial_mean_level(self.start, v) - self.datum) / self.unit
-    }
-
-    /// `E ≤` chord of `Ψ` between two storage fractions.
-    pub fn chord(&self, low: f64, high: f64) -> Cut {
-        let (a, b) = (self.law(low), self.law(high));
-        let slope = (b - a) / (high - low);
-        let pad = LINEAR * a.abs().max(b.abs()).max(1.);
-        Cut {
-            terms: vec![(self.energy, 1.), (self.volume, -slope)],
-            upper: a - slope * low + pad,
-        }
-    }
-}
-
 /// Columns needed to separate the nonlinear laws.
 pub(super) struct EnergyRows {
     pub units: Vec<Option<UnitRows>>,
@@ -127,26 +110,41 @@ pub(super) struct EnergyRows {
     pub stations: Vec<Vec<usize>>,
     pub tunnels: Vec<TunnelStep>,
     pub passages: Vec<PassageStep>,
-    pub stores: Vec<Store>,
     pub hours: Vec<f64>,
     /// Highest price, currency per MWh.
     pub price: f64,
     pub flow_scale: f64,
     pub energy_scale: f64,
+    /// The laws that get closer rows in the tree.
+    pub laws: Vec<Law>,
 }
 
 impl EnergyRows {
-    /// Tangents and unit planes violated by a point of the master.
-    ///
-    /// The laws may together overstate income by `budget`. With equal parts,
-    /// one law may be exceeded by the power that is worth its part at the
-    /// highest price.
+    /// Income that each law may overstate if all together may overstate it by
+    /// `budget`.
+    fn part(&self, budget: f64) -> f64 {
+        let units = self.units.iter().flatten().count() + self.stations.len();
+        let steps = units * self.hours.len();
+        budget / (self.tunnels.len() + self.passages.len() + steps + self.laws.len()).max(1) as f64
+    }
+
+    /// The laws beyond which a point lies by more than their part of `budget`,
+    /// each with the excess that is worth its part.
+    pub(super) fn exceeded(&self, point: &[f64], budget: f64) -> Vec<(&Law, f64)> {
+        let part = self.part(budget);
+        let laws = self
+            .laws
+            .iter()
+            .map(|law| (law, PHYSICAL.max(part / law.worth_at(point))));
+        laws.filter(|(law, tolerance)| law.excess(point) > *tolerance)
+            .collect()
+    }
+
+    /// Tangents and unit planes that a point of the master violates by more
+    /// power than is worth their part of `budget` at the highest price.
     pub(super) fn violated(&self, x: impl Fn(VarId) -> f64, budget: f64) -> Vec<Cut> {
         let mut rows = Vec::new();
-        let steps = self.hours.len();
-        let units = self.units.iter().flatten().count() + self.stations.len();
-        let part =
-            budget / (self.tunnels.len() + self.passages.len() + units * steps).max(1) as f64;
+        let part = self.part(budget);
         let excess = |t: usize| {
             (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * WATER_WEIGHT)
         };
@@ -184,7 +182,7 @@ impl EnergyRows {
                 rows.extend(self.violated_station_plane(units, t, &x, excess(t)));
             }
         }
-        rows
+        rows.into_iter().map(Cut).collect()
     }
 
     /// Tangents at the capacity and part loads, and planes at three loads of
@@ -249,14 +247,14 @@ impl EnergyRows {
                 rows.extend(unit.join().expect("power planes"));
             }
         });
-        rows
+        rows.into_iter().map(Cut).collect()
     }
 
     /// `P ≤ α (x − outlet q) + a q + c · on`, with heads above the outlet.
-    fn plane_row(&self, unit: &UnitRows, step: &UnitStep, outlet: f64, plane: Plane) -> Cut {
+    fn plane_row(&self, unit: &UnitRows, step: &UnitStep, outlet: f64, plane: Plane) -> Inequality {
         let s = unit.power_scale;
         let slope = plane.flow - plane.energy * outlet;
-        Cut {
+        Inequality {
             terms: vec![
                 (step.power, 1.),
                 (step.energy, -plane.energy * self.energy_scale / s),
@@ -277,7 +275,7 @@ impl EnergyRows {
         outlet: f64,
         x: impl Fn(VarId) -> f64,
         tolerance: f64,
-    ) -> Option<Cut> {
+    ) -> Option<Inequality> {
         const FLOWS: usize = 40;
         const HEADS: usize = 12;
         let on = x(step.on);
@@ -368,7 +366,7 @@ impl EnergyRows {
         t: usize,
         x: impl Fn(VarId) -> f64,
         tolerance: f64,
-    ) -> Option<Cut> {
+    ) -> Option<Inequality> {
         const BINS: usize = 48;
         let members: Vec<_> = units
             .iter()
@@ -481,7 +479,7 @@ impl EnergyRows {
                 (step.on, -each[i] / scale),
             ]);
         }
-        Some(Cut {
+        Some(Inequality {
             terms,
             upper: (common + margin) / scale,
         })
@@ -495,7 +493,7 @@ impl EnergyRows {
         units: &Supplied,
         x: impl Fn(VarId) -> f64,
         tolerance: f64,
-    ) -> Option<Cut> {
+    ) -> Option<Inequality> {
         let running: f64 = units.on.iter().map(|&on| x(on)).sum();
         let flow = x(step.flow) * self.flow_scale;
         if running < PHYSICAL || flow.abs() < PHYSICAL {
@@ -507,18 +505,18 @@ impl EnergyRows {
     }
 
     /// `loss ≥ a |Q| − c₀ − c₁ Σ on`, the line of `Supplied::friction`.
-    fn supply_row(&self, step: &TunnelStep, units: &Supplied, k: usize, q: f64) -> Cut {
+    fn supply_row(&self, step: &TunnelStep, units: &Supplied, k: usize, q: f64) -> Inequality {
         let r = step.resistance / self.energy_scale;
         let [a, idle, each] = units.friction(r, k, q.abs());
         let flow = (step.flow, a.copysign(q) * self.flow_scale);
         let on = units.on.iter().map(|&on| (on, -each));
-        Cut {
+        Inequality {
             terms: [flow, (step.loss, -1.)].into_iter().chain(on).collect(),
             upper: idle,
         }
     }
 
-    fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Cut {
+    fn loss_tangent(&self, step: &TunnelStep, q: f64) -> Inequality {
         // R|Q|³ ≥ 3 R q|q| Q − 2 R |q|³, with equality at Q = q. A gate
         // position not chosen carries no water, which scales the constant.
         let r = step.resistance / self.energy_scale;
@@ -534,7 +532,7 @@ impl EnergyRows {
             }
             None => constant,
         };
-        Cut { terms, upper }
+        Inequality { terms, upper }
     }
 }
 
