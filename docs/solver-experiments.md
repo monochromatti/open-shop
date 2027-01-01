@@ -475,3 +475,34 @@ One known weakness remains. A dispatch can end where every small change raises
 the violation, although a schedule exists elsewhere, for example for a lake whose
 level falls 50 m over 18,000 m³ within an hour, where only the lowest flows obey
 the power limit.
+
+## Laws that stayed open however far the tree divided
+
+Most gaps of the long cases come from ranges that the tree has no time to divide. Small
+cases show the other kind: every law that the bound knows is met and the gap stays. Cases
+of four hours with one plant, and one feature each, were run for five seconds with a target
+of 0.01 %. Predicted from the equations alone, and confirmed:
+
+| Case | Before | After | Missing law |
+| --- | --- | --- | --- |
+| Loss in the outlet of the plant | 53.8 % | 0.01 %, 2.9 s | level behind the machines |
+| Pump | 0.36 % | 0.01 %, 0.1 s | power from below |
+| Pump with a loss in its outlet | 0.69 % | 0.01 %, 0.1 s | both |
+| Pump into a junction | 0.71 % | 0.01 %, 0.2 s | head of water delivered to a junction |
+| Least level at a junction | 0.99 % | 0.99 % | open |
+| River delay that depends on flow | 0.92 % | 0.92 % | open |
+| Capacity reserves | 7.6 % | 7.6 % | open |
+
+- The level behind the machines is now a head of its own. The outlet links it to the
+  receiving node by the law of a tunnel or passage.
+- A first version held power from below with the least of `1/η` over the ranges. Its
+  error shrinks in proportion to the width, and a case with negative prices that had closed
+  in 1.9 s stayed at 0.14 %: the tree had to divide the ranges of many nodes near the
+  optimum. Planes around the power polynomial leave an error that shrinks as the square of
+  the width, and the case closes in 1.9 s again.
+- Dividing the column of the law that errs by most income, instead of the one with the
+  largest gain from a single halving, closed a case in 0.7 s that had stayed at 0.18 %.
+  A law whose ranges are wide gains nothing from one halving and never had its turn.
+- Of 55 random cases of eight steps, those left open after six seconds fell from 13 to 4.
+  The days of `mixed-valley`, `small-forebay`, `adjustable-gates` and Tokke–Vinje take as
+  long as before within the spread between runs.

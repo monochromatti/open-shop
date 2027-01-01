@@ -1,4 +1,6 @@
-//! Upper planes for generated power in the coordinates of the energy balance.
+//! Planes above and below the power of a unit.
+//!
+//! **Above**, in the coordinates of the energy balance.
 //!
 //! A unit draws discharge `q` from a node whose head, measured above the
 //! lowest outlet head, is `z`. Its net head is `n = z − k q²`, where `k q²`
@@ -20,21 +22,31 @@
 //! narrow ranges they become those ranges, where the power is nearly a plane, so the
 //! planes meet the power as the ranges shrink.
 //!
-//! Any slopes give a valid plane. Those that matter make it lowest at a point of the
+//! **Below**, in `(q, z)`, where `z` is the head between both sides of the machine and
+//! `n = z ∓ k q²` for a turbine or pump. The least Bernstein coefficient of
+//! `P − a q − b z` bounds it from below in the same way. The shaft power `ρg q n / η` of a
+//! pump is no polynomial, but `1/η` is convex, so that around the efficiency `η₀` in the
+//! middle of a cell
+//!
+//! ```text
+//!   1/η ≥ 2/η₀ − η/η₀²
+//! ```
+//!
+//! Any slopes give a valid plane. Above, those that matter make it lowest at a point of the
 //! commitment model, where it then touches the concave envelope of the power at the
 //! corners of the cells.
 
 use super::{
     curves,
     cuts::Inequality,
-    local::{Argument, Law},
+    local::{Argument, Law, Side},
 };
-use crate::hydraulics::{passage::PreparedPassage, physics::WATER_WEIGHT};
+use crate::hydraulics::physics::WATER_WEIGHT;
 use crate::numerics::{
-    accuracy::{LINEAR, PHYSICAL},
+    accuracy::{LINEAR, PHYSICAL, ROUNDING},
     enclose,
 };
-use crate::{Bounds, Efficiency, ElectricalEfficiency, Unit};
+use crate::{Bounds, Efficiency, ElectricalEfficiency, Unit, UnitMode};
 use oximo::expr::VarId;
 use std::sync::Arc;
 
@@ -124,14 +136,17 @@ impl Corners {
 struct Cell {
     flow: Bounds,
     head: Bounds,
-    /// Bernstein coefficients of an upper bound on power.
+    /// Bernstein coefficients of a bound on power.
     power: Polynomial,
 }
 
-/// Generated power of one unit over its discharge and net-head range.
+/// Power of one unit over its discharge and net-head range, held on one side.
 pub(super) struct PowerSurface {
     unit: Unit,
+    side: Side,
     cells: Vec<Cell>,
+    /// `k` in the net head `n = z − k q²`. Negative for a pump, which lifts water by the
+    /// loss as well.
     loss: f64,
 }
 
@@ -164,7 +179,7 @@ pub(super) struct Plane {
 
 impl PowerSurface {
     /// `head` must cover every net head the unit can run at.
-    pub fn new(unit: &Unit, flow: Bounds, head: Bounds) -> Self {
+    pub fn new(unit: &Unit, flow: Bounds, head: Bounds, side: Side) -> Self {
         let head = Bounds::new(head.min.max(0.), head.max.max(1e-6));
         let subdivide = |mut knots: Vec<f64>, range: Bounds, count: usize| {
             for i in 0..=count {
@@ -179,9 +194,14 @@ impl PowerSurface {
             }
             knots
         };
-        let (flows, heads) = match &unit.efficiency {
-            Efficiency::Table(table) => curves::knots(table, flow, head),
-            Efficiency::Quadratic { .. } => (vec![], vec![]),
+        let (flows, heads) = match (&unit.pump_characteristic, &unit.efficiency) {
+            (Some(pump), _) => {
+                let heads = pump.heads().iter().copied();
+                let inner = heads.filter(|h| head.min < *h && *h < head.max);
+                (vec![], inner.collect())
+            }
+            (None, Efficiency::Table(table)) => curves::knots(table, flow, head),
+            (None, Efficiency::Quadratic { .. }) => (vec![], vec![]),
         };
         let flows = subdivide(flows, flow, FLOW_CELLS);
         let heads = subdivide(heads, head, HEAD_CELLS);
@@ -192,18 +212,19 @@ impl PowerSurface {
                 cells.push(Cell {
                     flow,
                     head,
-                    power: power(unit, flow, head),
+                    power: power(unit, flow, head, side),
                 });
             }
         }
         Self {
             unit: unit.clone(),
+            side,
             cells,
-            loss: unit.loss_factor,
+            loss: unit.loss_factor * unit.mode.power_sign(),
         }
     }
 
-    /// Power at discharge `q` and head `z` above the outlet, up to `limit`.
+    /// Power at discharge `q` and head `z` between both sides, up to `limit`.
     pub fn power(&self, q: f64, z: f64, limit: f64) -> f64 {
         let head = (z - self.loss * q * q).max(1e-3);
         self.unit.trial_power(q, head).min(limit)
@@ -216,15 +237,16 @@ impl PowerSurface {
                 cell.flow.min.max(reach.flow.min),
                 cell.flow.max.min(reach.flow.max),
             );
+            let [a, b] = [flow.min, flow.max].map(|q| self.loss * q * q);
             let head = Bounds::new(
-                (cell.head.min).max(reach.head.min - self.loss * flow.max * flow.max),
-                (cell.head.max).min(reach.top(flow.min) - self.loss * flow.min * flow.min),
+                cell.head.min.max(reach.head.min - a.max(b)),
+                cell.head.max.min(reach.top(flow.min) - a.min(b)),
             );
             if flow.min > flow.max || head.min > head.max {
                 return None;
             }
             let whole = (flow, head) == (cell.flow, cell.head);
-            let power = || power(&self.unit, flow, head);
+            let power = || power(&self.unit, flow, head, self.side);
             Some(Cell {
                 flow,
                 head,
@@ -329,26 +351,28 @@ impl PowerSurface {
             on: on + LINEAR * limit.max(1.),
         })
     }
-}
 
-/// The level behind the machines of a plant.
-pub(super) struct Outlet {
-    /// What the water passes before it reaches the receiving node.
-    pub passage: Option<Arc<PreparedPassage>>,
-    /// Elevation at the receiving node.
-    pub receiving: Argument,
-    /// Greatest discharge of the plant.
-    pub flow: f64,
-}
-
-impl Outlet {
-    /// Levels behind the machines that a node or the case allows.
-    fn levels(&self, node: Option<&[Bounds]>) -> Bounds {
-        let receiving = self.receiving.within(node);
-        match &self.passage {
-            Some(passage) => passage.outlet_levels(Bounds::new(0., self.flow), receiving),
-            None => receiving,
+    /// The greatest `c` with `P ≥ a q + b z + c` that the cells show, or `None` when the
+    /// unit cannot run.
+    pub fn below(&self, reach: &Reach, [a, b]: [f64; 2]) -> Option<f64> {
+        let mut least = f64::INFINITY;
+        let mut size: f64 = 0.;
+        for cell in self.within(reach) {
+            let (q, w) = (cell.flow.min, cell.flow.max - cell.flow.min);
+            let (n, d) = (cell.head.min, cell.head.max - cell.head.min);
+            // a q + b (n + k q²) in the cell coordinates.
+            let k = b * self.loss;
+            let plane = [(a + k * q) * q + b * n, (a + 2. * k * q) * w, k * w * w];
+            for (i, row) in cell.power.iter().enumerate() {
+                let base = bernstein(4, i, |m| plane.get(m).copied().unwrap_or(0.));
+                for (j, &power) in row.iter().enumerate() {
+                    let plane = base + b * d * j as f64 / 3.;
+                    least = least.min(power - plane);
+                    size = size.max(power.abs() + plane.abs());
+                }
+            }
         }
+        least.is_finite().then_some(least - ROUNDING * size)
     }
 }
 
@@ -362,7 +386,8 @@ pub(super) struct Power {
     pub energy: VarId,
     /// Head at the intake, above the datum.
     pub source: Argument,
-    pub outlet: Outlet,
+    /// Elevation behind the machines.
+    pub behind: Argument,
     /// The datum, as an elevation.
     pub datum: f64,
     /// Discharges of the unit while it runs.
@@ -377,19 +402,19 @@ pub(super) struct Power {
     pub flow_scale: f64,
     pub energy_scale: f64,
     pub hours: f64,
-    /// Highest price, currency per MWh.
+    /// Greatest price, currency per MWh.
     pub price: f64,
 }
 
 impl Power {
     /// The lowest outlet head above the datum. The energy of the unit counts from it.
     fn lowest(&self) -> f64 {
-        self.outlet.levels(None).min - self.datum
+        self.behind.range.min - self.datum
     }
 
     /// Discharges, and heads above the lowest outlet.
     fn reach(&self, node: Option<&[Bounds]>) -> Reach {
-        let (source, behind) = (self.source.within(node), self.outlet.levels(node));
+        let (source, behind) = (self.source.within(node), self.behind.within(node));
         let [low, high] = [behind.max, behind.min].map(|level| level - self.datum);
         let here = node.map_or(self.range, |ranges| {
             let column = ranges[self.flow.index()];
@@ -471,21 +496,25 @@ impl Law for Power {
     }
 
     fn columns(&self) -> Vec<usize> {
-        let heads = [&self.source, &self.outlet.receiving].into_iter();
+        let heads = [&self.source, &self.behind].into_iter();
         let heads = heads.flat_map(|x| x.form.coefficients.keys().copied());
         heads.chain([self.flow.index()]).collect()
     }
 }
 
-/// Bernstein coefficients of `0.00981 q n η(q, n)` times the largest
-/// generator efficiency on the cell.
-fn power(unit: &Unit, flow: Bounds, head: Bounds) -> Polynomial {
+/// Bernstein coefficients of a polynomial on the given side of the power on a cell: the
+/// shaft power, and a line on that side of the curve of the generator or motor.
+fn power(unit: &Unit, flow: Bounds, head: Bounds, side: Side) -> Polynomial {
     let (q0, w) = (flow.min, flow.max - flow.min);
     let (n0, d) = (head.min, head.max - head.min);
     // Turbine efficiency: cubic in discharge and at most quadratic in head.
     let mut efficiency = [[0.; 3]; 4];
-    match &unit.efficiency {
-        Efficiency::Table(table) => {
+    match (&unit.pump_characteristic, &unit.efficiency) {
+        (Some(pump), _) => {
+            let [low, high] = [head.min, head.max].map(|h| pump.trial_efficiency(h));
+            efficiency[0] = [low, high - low, 0.];
+        }
+        (None, Efficiency::Table(table)) => {
             let low = curves::coefficients(table, q0, w, head.min);
             let high = curves::coefficients(table, q0, w, head.max);
             for k in 0..4 {
@@ -493,13 +522,16 @@ fn power(unit: &Unit, flow: Bounds, head: Bounds) -> Polynomial {
                 efficiency[k][1] = high[k] - low[k];
             }
         }
-        Efficiency::Quadratic {
-            peak,
-            best_flow,
-            flow_curvature,
-            best_head,
-            head_curvature,
-        } => {
+        (
+            None,
+            Efficiency::Quadratic {
+                peak,
+                best_flow,
+                flow_curvature,
+                best_head,
+                head_curvature,
+            },
+        ) => {
             let (u, v) = (q0 - best_flow, n0 - best_head);
             efficiency[0][0] = peak - flow_curvature * u * u - head_curvature * v * v;
             efficiency[1][0] = -2. * flow_curvature * u * w;
@@ -507,6 +539,25 @@ fn power(unit: &Unit, flow: Bounds, head: Bounds) -> Polynomial {
             efficiency[0][1] = -2. * head_curvature * v * d;
             efficiency[0][2] = -head_curvature * d * d;
         }
+    }
+    let mut most = f64::INFINITY;
+    if unit.mode == UnitMode::Pump {
+        let corners =
+            |i: usize, j: usize| bernstein(3, i, |a| bernstein(2, j, |b| efficiency[a][b]));
+        let values = (0..4).flat_map(|i| (0..3).map(move |j| corners(i, j)));
+        let least = values.fold(f64::INFINITY, f64::min);
+        if least > 0. {
+            most = WATER_WEIGHT * flow.max * head.max / least;
+        }
+        let middle = [1., 0.5, 0.25, 0.125];
+        let rows = efficiency.iter().zip(middle);
+        let at = rows.map(|(row, s)| s * (row[0] + row[1] / 2. + row[2] / 4.));
+        let middle: f64 = at.sum();
+        let middle = if middle > 0. { middle } else { 1. };
+        for value in efficiency.iter_mut().flatten() {
+            *value /= -middle * middle;
+        }
+        efficiency[0][0] += 2. / middle;
     }
     let mut monomial = [[0.; 4]; 5];
     for (i, row) in efficiency.iter().enumerate() {
@@ -528,7 +579,10 @@ fn power(unit: &Unit, flow: Bounds, head: Bounds) -> Polynomial {
         }
     }
     if unit.electrical_efficiency != ElectricalEfficiency::Constant(1.) {
-        let (slope, offset) = generator_line(&unit.electrical_efficiency, unit.power, shaft);
+        if unit.mode == UnitMode::Pump {
+            shaft.max = most;
+        }
+        let (slope, offset) = electrical_line(unit, shaft, side);
         for value in result.iter_mut().flatten() {
             *value = offset + slope * *value;
         }
@@ -536,39 +590,74 @@ fn power(unit: &Unit, flow: Bounds, head: Bounds) -> Polynomial {
     result
 }
 
-/// A line above the electrical output `P = T η(P)` for shaft power `T` in
-/// `shaft`, with the slope of the secant. On a segment `η = a + b P` the
-/// output is `P = a T / (1 − b T)`, so its distance to a line of slope `σ`
-/// peaks at an end of the segment or where `P' = a / (1 − b T)² = σ`.
-fn generator_line(efficiency: &ElectricalEfficiency, rating: Bounds, shaft: Bounds) -> (f64, f64) {
-    let (lo, hi) = (shaft.min.max(0.), shaft.max.max(0.));
-    let curve = match efficiency {
-        ElectricalEfficiency::Constant(value) => return (*value, 0.),
-        ElectricalEfficiency::Curve(curve) => curve,
+/// A line `P = σ T + c` on the given side of the electrical power `P` for shaft power `T`
+/// in `shaft`, with the slope of the secant. On a segment `η = a + b P` of the curve,
+///
+/// ```text
+///   generator   P = T η(P)     P' = a / (1 − b T)²
+///   motor       T = P η(P)     P' = 1 / (a + 2 b P)
+/// ```
+///
+/// so the distance to the line is greatest at an end of the segment or where `P' = σ`.
+fn electrical_line(unit: &Unit, shaft: Bounds, side: Side) -> (f64, f64) {
+    let (efficiency, rating) = (&unit.electrical_efficiency, unit.power);
+    let curve = match (efficiency, unit.mode) {
+        (ElectricalEfficiency::Constant(value), UnitMode::Generate) => return (*value, 0.),
+        (ElectricalEfficiency::Constant(value), UnitMode::Pump) => return (1. / value, 0.),
+        (ElectricalEfficiency::Curve(curve), _) => curve,
     };
-    let output = |t: f64| efficiency.generator_output(rating, t).unwrap_or(t);
+    // Shaft power at an electrical power.
+    let at = |p: f64| match unit.mode {
+        UnitMode::Generate => p / efficiency.at(p),
+        UnitMode::Pump => p * efficiency.at(p),
+    };
+    let lo = shaft.min.max(0.);
+    let hi = match unit.mode {
+        UnitMode::Generate => shaft.max.max(0.),
+        // While it runs, a pump takes at most its rated power.
+        UnitMode::Pump => shaft.max.min(at(rating.max)).max(lo),
+    };
+    let power = |t: f64| {
+        let power = match unit.mode {
+            UnitMode::Generate => efficiency.generator_output(rating, t),
+            UnitMode::Pump => efficiency.motor_input(rating, t),
+        };
+        // A machine gives at most what it takes.
+        power.unwrap_or(match (unit.mode, side) {
+            (UnitMode::Generate, Side::Above) => 0.,
+            _ => t,
+        })
+    };
     let slope = if hi > lo {
-        ((output(hi) - output(lo)) / (hi - lo)).max(0.)
+        ((power(hi) - power(lo)) / (hi - lo)).max(0.)
     } else {
         0.
     };
     let (x, y) = (curve.coordinates(), curve.values());
     let mut points = vec![lo, hi];
     for (p, e) in x.windows(2).zip(y.windows(2)) {
-        points.push(p[0] / e[0]);
-        points.push(p[1] / e[1]);
+        points.extend([at(p[0]), at(p[1])]);
         let b = (e[1] - e[0]) / (p[1] - p[0]);
         let a = e[0] - b * p[0];
         if b != 0. && slope > 0. && a > 0. {
-            points.push((1. - (a / slope).sqrt()) / b);
+            points.push(match unit.mode {
+                UnitMode::Generate => (1. - (a / slope).sqrt()) / b,
+                UnitMode::Pump => {
+                    let p = (1. / slope - a) / (2. * b);
+                    p * (a + b * p)
+                }
+            });
         }
     }
-    let offset = points
+    let offsets = points
         .into_iter()
         .filter(|t| (lo..=hi).contains(t))
-        .map(|t| output(t) - slope * t)
-        .fold(f64::NEG_INFINITY, f64::max);
-    (slope, offset + LINEAR * hi.max(1.))
+        .map(|t| power(t) - slope * t);
+    let offset = match side {
+        Side::Below => offsets.fold(f64::NEG_INFINITY, f64::max) + LINEAR * hi.max(1.),
+        Side::Above => offsets.fold(f64::INFINITY, f64::min) - LINEAR * hi.max(1.),
+    };
+    (slope, offset)
 }
 
 #[cfg(test)]
@@ -612,7 +701,7 @@ mod tests {
     fn a_unit_at_a_fixed_head_and_discharge_has_a_plane_through_its_power() {
         let unit = table_unit(false);
         let (flow, head) = (Bounds::new(20., 20.), Bounds::new(100., 100.));
-        let surface = PowerSurface::new(&unit, flow, head);
+        let surface = PowerSurface::new(&unit, flow, head, Side::Below);
         let gross = 100. + unit.loss_factor * 400.;
         let reach = Reach {
             flow,
@@ -636,7 +725,7 @@ mod tests {
     #[test]
     fn a_touching_plane_is_the_lowest_at_its_point() {
         let unit = table_unit(true);
-        let surface = PowerSurface::new(&unit, unit.flow, Bounds::new(60., 130.));
+        let surface = PowerSurface::new(&unit, unit.flow, Bounds::new(60., 130.), Side::Below);
         // More than the unit yields: a cell across its limit has a looser bound.
         let (limit, tolerance) = (40., 1e-6);
         let reach = Reach {
@@ -671,7 +760,7 @@ mod tests {
         for generator in [false, true] {
             let unit = table_unit(generator);
             let flow = unit.flow;
-            let surface = PowerSurface::new(&unit, flow, Bounds::new(60., 130.));
+            let surface = PowerSurface::new(&unit, flow, Bounds::new(60., 130.), Side::Below);
             let reach = Reach {
                 flow,
                 head: Bounds::new(70., 128.),
@@ -713,7 +802,7 @@ mod tests {
     fn planes_meet_the_power_in_narrow_ranges() {
         for generator in [false, true] {
             let unit = table_unit(generator);
-            let surface = PowerSurface::new(&unit, unit.flow, Bounds::new(60., 130.));
+            let surface = PowerSurface::new(&unit, unit.flow, Bounds::new(60., 130.), Side::Below);
             let limit = 40.;
             for (q, z) in [(9.3, 75.), (15.1, 101.7), (22., 100.), (28.4, 118.)] {
                 let mut last = f64::INFINITY;
@@ -731,6 +820,54 @@ mod tests {
                     last = gap;
                 }
                 assert!(last < 1e-4, "{q} {z}: {last} MW");
+            }
+        }
+    }
+
+    /// In narrow ranges the planes below the power of a turbine or pump approach it at
+    /// least in proportion to their width, as at a kink of the efficiency table. No
+    /// operating point lies below them.
+    #[test]
+    fn planes_below_meet_the_power_in_narrow_ranges() {
+        for (electrical, mode) in [false, true].into_iter().flat_map(|e| {
+            let modes = [UnitMode::Generate, UnitMode::Pump].into_iter();
+            modes.map(move |mode| (e, mode))
+        }) {
+            let mut unit = table_unit(electrical);
+            (unit.mode, unit.power.max) = (mode, 40.);
+            let surface = PowerSurface::new(&unit, unit.flow, Bounds::new(60., 130.), Side::Above);
+            for (q, z) in [(9.3, 85.), (15.1, 101.7), (22., 100.), (28.4, 110.)] {
+                let mut gaps = vec![];
+                for width in [2., 0.2, 0.02] {
+                    let (flow, head) = (
+                        Bounds::new(q - width, q + width),
+                        Bounds::new(z - width, z + width),
+                    );
+                    let reach = Reach {
+                        flow,
+                        head,
+                        supply: head.max,
+                        resistance: 0.,
+                    };
+                    let power = |q: f64, z: f64| surface.power(q, z, f64::INFINITY);
+                    let a = (power(flow.max, z) - power(flow.min, z)) / (2. * width);
+                    let b = (power(q, head.max) - power(q, head.min)) / (2. * width);
+                    let on = surface.below(&reach, [a, b]).unwrap();
+                    for i in 0..=10 {
+                        for j in 0..=10 {
+                            let at = |x: f64, k: i32| x + width * (f64::from(k) / 5. - 1.);
+                            let (q, z) = (at(q, i), at(z, j));
+                            let plane = a * q + b * z + on;
+                            let runs = unit.flow.contains(q) && power(q, z) <= unit.power.max;
+                            assert!(!runs || plane <= power(q, z), "{mode:?} {q} {z} {width}");
+                        }
+                    }
+                    gaps.push(power(q, z) - a * q - b * z - on);
+                }
+                assert!(
+                    gaps[2] < gaps[0] / 50.,
+                    "{mode:?} {electrical} {q} {z}: {gaps:?}"
+                );
             }
         }
     }

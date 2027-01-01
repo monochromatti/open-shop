@@ -72,7 +72,7 @@ pub(super) struct Friction {
     pub flow_scale: f64,
     pub energy_scale: f64,
     pub hours: f64,
-    /// Highest price, currency per MWh.
+    /// Greatest price, currency per MWh.
     pub price: f64,
 }
 

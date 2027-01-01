@@ -42,6 +42,7 @@ mod energy;
 mod gates;
 mod hydraulics;
 mod income;
+mod least_power;
 mod linearized;
 mod local;
 mod master;
