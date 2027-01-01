@@ -473,6 +473,11 @@ mod tests {
             product(Side::Above),
             curve(Curve::Friction(Bounds::new(0.02, 0.05)), -8., 12.),
         ];
+        let part = ReleaseFraction {
+            references: vec![0., 15., 40.],
+            coefficients: vec![0.1, 0.7, 0.9],
+        };
+        shapes.push(curve(Curve::Arriving(Arc::new(part)), 0., 40.));
         for lake in [table, bent] {
             let (zero, start) = (45., 20.);
             let stored = Curve::Stored {
