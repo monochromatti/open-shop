@@ -10,8 +10,8 @@
 //!            and planes around the laws over the ranges of the node, as
 //!            long as they lower its bound
 //!   divide   split a decision or, below a complete plan if a gap was asked
-//!            for, halve the range of the volume, flow or head whose laws then
-//!            take the most income from the solution
+//!            for, halve the range of a volume, flow or head of the law that
+//!            errs by most income
 //!   value    a complete plan is worth what nonlinear dispatch, reconstruction
 //!            and replay make of it, never what the relaxation estimates
 //! ```
@@ -54,7 +54,7 @@ use oximo::{
 };
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::BTreeSet,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -125,33 +125,33 @@ impl State {
         self.cost.iter().map(|&(v, c)| c * x(v)).sum::<f64>() + self.cost_offset
     }
 
-    /// The columns of the laws beyond which a node's solution lies by more than
-    /// their part of `budget`, each with these laws.
-    fn undivided<'a>(&'a self, node: &'a Node, budget: f64) -> BTreeMap<usize, Vec<&'a dyn Law>> {
-        let mut columns = BTreeMap::<_, Vec<_>>::new();
-        for (law, _) in self.energy.exceeded(&node.region.point, budget) {
-            for i in law.columns() {
-                columns.entry(i).or_default().push(law);
-            }
-        }
-        columns.retain(|&i, _| node.region.width(i) > PHYSICAL);
-        columns
+    /// The laws beyond which a node's solution lies by more than their part of `budget`.
+    fn exceeded<'a>(&'a self, node: &'a Node, budget: f64) -> impl Iterator<Item = &'a dyn Law> {
+        let laws = self.energy.exceeded(&node.region.point, budget);
+        laws.map(|(law, _)| law)
     }
 
-    /// The column whose laws take the most income from a node's solution once its
-    /// range is halved. If none takes any, the one whose laws err by most income.
-    /// `None` if every law is close enough. Ranges halve, so the divisions of a plan
-    /// come to an end.
+    /// The column to divide: one of the law that errs by most income, so that every law
+    /// has its turn. Of its columns we take the one that, once halved, lets the planes of
+    /// all laws take the most income from the solution, or the widest if none does yet.
+    /// `None` if every law is close enough. Ranges halve, so the divisions of a plan come
+    /// to an end.
     fn division(&self, node: &Node, budget: f64) -> Option<usize> {
+        let laws: Vec<_> = self.exceeded(node, budget).collect();
+        let errors = laws.iter().filter_map(|law| {
+            let columns = divisible(node, law.columns());
+            (!columns.is_empty()).then(|| (law.error(&node.region.point), columns))
+        });
+        let (_, columns) = errors.max_by(|(a, _), (b, _)| a.total_cmp(b))?;
         let mut half = node.region.clone();
-        let gains = self.undivided(node, budget).into_iter().map(|(i, laws)| {
+        let gains = columns.into_iter().map(|i| {
             let range = half.ranges[i];
             let [low, high] = halves(range);
             half.ranges[i] = if half.point[i] < low.max { low } else { high };
-            let taken: f64 = laws.iter().map(|law| law.taken(&half)).sum();
+            let of = laws.iter().filter(|law| law.columns().contains(&i));
+            let taken: f64 = of.map(|law| law.taken(&half)).sum();
             half.ranges[i] = range;
-            let error: f64 = laws.iter().map(|law| law.error(&half.point)).sum();
-            (i, [taken, error])
+            (i, [taken, half.width(i)])
         });
         let most = gains.max_by(|(_, a), (_, b)| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
         most.map(|(i, _)| i)
@@ -194,7 +194,8 @@ impl State {
         node: &Node,
         (budget, target): (f64, f64),
     ) -> Result<Option<Handled>, SolverError> {
-        let columns = self.undivided(node, budget).into_keys();
+        let columns = self.exceeded(node, budget).flat_map(|law| law.columns());
+        let columns = divisible(node, columns).into_iter();
         let income = Inequality {
             terms: self.cost.iter().map(|&(v, c)| (v, -c)).collect(),
             upper: self.cost_offset - target,
@@ -260,6 +261,14 @@ impl State {
         }
         self.leave(&solver.context, &node, bound)
     }
+}
+
+/// The columns whose range a node can still divide.
+fn divisible(node: &Node, columns: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+    let columns = columns.into_iter();
+    columns
+        .filter(|&i| node.region.width(i) > PHYSICAL)
+        .collect()
 }
 
 struct Physics(Rc<RefCell<State>>);
