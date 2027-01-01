@@ -227,6 +227,7 @@ pub(crate) fn build_dispatch(
                 |r| {
                     f.start.map_or(0., |p| {
                         *p.storage[r].last().unwrap() - s.reservoirs[r].initial_storage
+                            + problem.river_water(r, true).value(&reference_columns)
                     })
                 },
                 |r| problem.river_water(r, false).constant,
