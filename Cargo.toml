@@ -15,7 +15,7 @@ include = ["/src/**", "/tests/**", "/examples/*.rs", "/examples/data/**", "/READ
 [dependencies]
 oximo = { version = "0.8", default-features = false, features = ["scip-system"] }
 rustc-hash = "2"
-piqp = { git = "https://github.com/monochromatti/piqp-rs", rev = "50095ae856a744fad5e667612e9fcac51d8af0cf" }
+piqp = { git = "https://github.com/monochromatti/piqp-rs", rev = "b0e167de72056dd9fba25a2cc39db29f0cbdca7b" }
 pounce-nl = "=0.17.0"
 pounce-nlp = "=0.17.0"
 num-dual = { version = "0.16", default-features = false, features = ["nalgebra"] }
