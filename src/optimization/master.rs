@@ -420,7 +420,7 @@ impl<'m> Master<'m> {
                 column_bounds.push(bounds);
             }
         }
-        // Every represented fraction is nonnegative and their sum is at most
+        // Every flow-dependent fraction is nonnegative and their sum is at most
         // the release. The remaining fraction is eliminated by conservation.
         let mut partition = zero;
         for (k, equation) in routing.transfers.iter().enumerate() {

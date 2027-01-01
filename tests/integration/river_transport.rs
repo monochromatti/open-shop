@@ -266,25 +266,34 @@ fn release_history_retains_arrivals_after_the_planning_horizon() {
     let cells = 96;
     let grid: Vec<_> = (0..=cells).map(|i| i as f64 / 4.).collect();
     let release = (grid[cells - 1], grid[cells]);
-    let case = ScheduleCase::new(
+    let mut case = ScheduleCase::new(
         HydroSystem {
-            reservoirs: vec![lake("Lake", flat(100.))],
-            boundaries: vec![sea(0.)],
-            rivers: vec![reach("Tail", "Lake", "Sea", transport.clone())],
+            reservoirs: vec![lake("Lake", flat(100.)), lake("Pool", flat(60.))],
+            rivers: vec![reach("Tail", "Lake", "Pool", transport.clone())],
             ..Default::default()
         },
         grid,
         vec![0.; cells],
     );
     let mut flow = vec![0.; cells];
+    let early = 20;
+    flow[early] = 10.;
     flow[cells - 1] = 20.;
+    let releases = Series::on_grid(&case.grid, flow);
+    set_limits(
+        &mut case,
+        vec![Limit::new("Prescribed releases", Quantity::flow("Tail")).equal(releases)],
+    );
     let problem = Problem::new(&case).unwrap();
-    let schedule = problem
-        .reconstruct(&Controls {
-            river_withdrawal: vec![flow],
-            ..Default::default()
-        })
+    let schedule = problem.solve(&SolveOptions::default()).unwrap().schedule;
+    // The first pulse has already arrived in full. Part of the last pulse is
+    // still in transit and must not have been added to the downstream pool.
+    let late_arrival = transport
+        .arrival_volume(release, 20., (0., release.1))
         .unwrap();
+    let early_volume = (case.grid[early + 1] - case.grid[early]) * 10. * 3600.;
+    let pool_gain = schedule.storage[1].last().unwrap() - schedule.storage[1][0];
+    assert!((pool_gain - early_volume - late_arrival).abs() < 0.01);
     let history = problem.river_release_history(&schedule, "Tail").unwrap();
     for offset in [0., 0.6, 1.5, 2.] {
         let time = release.1 + offset;
