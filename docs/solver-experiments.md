@@ -255,16 +255,17 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
 | Pump with a loss in its outlet | 0.69 % | 0.01 %, 0.1 s | both |
 | Pump into a junction | 0.71 % | 0.01 %, 0.2 s | head of water delivered to a junction |
 | Least level at a junction | 0.99 % | 0.01 %, 0.1 s | head at the ends of a step, not only its mean |
-| River delay that depends on flow | 0.92 % | 0.025 %, 5 s | arriving part of a release, mean level |
+| River delay that depends on flow | 0.92 % | 0.01 %, 6 s | arriving part of a release, mean level, energy of waves within a step |
 | Fixed river delay, small curved lake | 0.021 % | 0.01 %, 0.6 s | mean level of a lake |
 | Capacity reserves | 7.6 % | 0.079 %, 5 s | power at the activated discharges |
 | Capacity reserves and a loss in the outlet | 43.5 % | 0.04 to 6 %, 5 s | the same with its own level behind the machines |
 | Capacity reserves, level of the lake nearly constant | | 0.01 %, 0.5 s | |
 | Pump at negative prices | 1.9 % | 0.01 %, 0.1 s | power from above |
 | Pump of fixed speed | 2.2 % | 0.01 %, 0.2 s | discharge that belongs to the head |
-| Turbine with a greatest discharge for each head | 8.8 % | 0.32 %, 1.5 s | the same |
+| Turbine with a greatest discharge for each head | 8.8 % | 0.01 %, 0.1 s | the same, at the ends of a step |
+| Greatest power of the units on a steep small lake | 0.21 % | 0.01 %, 0.5 s | limits at the ends of a step |
 | The same, level of the lake nearly constant | 4.7 % | 0.01 %, 0.1 s | |
-| Least level at a junction of tunnels from two lakes | 1.3 % | 1.3 % | open |
+| Least level at a junction of tunnels from two lakes | 1.3 % | 0.01 %, 0.5 s | flows in the tunnels at the ends of a step |
 
 - The level behind the machines is now a head of its own. The outlet links it to the
   receiving node by the law of a tunnel or passage.
@@ -281,15 +282,36 @@ of 0.01 %. Predicted from the equations alone, and confirmed:
 - Reserves only had limits on `P ± r` from the capacity of a unit. They now have a discharge
   of their own in each direction, with the power of a unit as its law. One side of that law
   is enough: lower each `q⁺` until its unit gives just `P + r`, which also lowers the level
-  in the outlet for the others. What stays in the first case is no law of the bound. A
-  schedule holds its reserves at every moment, the bound at the mean head of a step, and
-  the lake falls by 0.8 m in an hour. With a nearly constant level the gap closes.
+  in the outlet for the others. What stays in the first case is no law of the bound: the
+  errors of all laws add up to 0.7 and the gap is 2.5. Verification solves the response with
+  the mean heads of its own steps, which are finer, and the lake falls by 0.8 m in an hour.
+  With operating steps of 1, 1/2 and 1/4 h the schedule earns 3178.7, 3179.8 and 3180.4, and
+  the bound stays between 3181.2 and 3181.6. With a nearly constant level the gap closes. A row
+  for the heads at the ends of a step would be wrong, as no schedule has to meet it.
 - The power of a pump was held from below only, on the thought that no one gains by taking
   more. At negative prices one does. An existing test showed it, which had accepted a gap of
   6 % for a pump on a small forebay. It now asks for 0.1 %.
-- The greatest discharge of a turbine at its head holds at every moment too, which leaves the
-  same margin as with reserves. Below two lakes the flows in the tunnels change during a step,
-  so the head of a junction at the end of a step does not follow from its mean.
+- The limits on power, and on discharge at a head, hold at every moment of a schedule. The bound
+  now has them at both ends of a step as well, in the same planes as the mean. Below two lakes the flows in the
+  tunnels change during a step, so the head of a junction at its end does not follow from its
+  mean. There the bound has separate tunnel flows for the moment, with the law of friction
+  and the balance of each junction. The heads move no further than the lake that moves most,
+  as they all rise with every level. The 55 random cases and the days took as long as before.
+  Not covered are gates with a choice of positions between several lakes, passages that can
+  run partly full, and pumps of fixed speed. There only the mean is limited.
+- Water that arrives in waves meets another level at each moment. The bound added the largest
+  possible error, which no division of a range made smaller, and we first thought that only
+  shorter steps could help. But the energy of the waves follows from the volumes alone:
+  `mean((arrival − I)(head − h)) = ΔV/T · (ΔΨ/ΔV − h)`. This is one product of two small
+  quantities. Exact samples of the polynomials gave the same bound with more code.
+- The product then stayed at 0.019 % for minutes. The tree had halved the head of a unit thousands of
+  times, down to a millionth of a metre, because this cut off a trace of income each time, while the first halving
+  of the discharge cut off nothing and the third much. Now a gain smaller than what
+  the laws may err by does not count, and two halvings are compared, then three. Two more cases with reserves closed
+  sooner, one in 4.7 s that had stayed at 0.018 % for 10 s. Taking the best gain per halving over any
+  number of them closed the same cases, but `adjustable-gates` cases grew worse (1.37 % instead of 1.01 %
+  in 25 s). Counting only the gain beyond that of the undivided node changed nothing.
+- PIQP at `b0e167d` is as fast as before on these cases, within the spread between runs.
 - Four more cases closed without a change: two lakes on one junction, a limit on the level of
   a lake, a least discharge of a turbine at its head, and a spillway. For the spillway the
   income of the schedule, on finer steps, lies 2.6 % above the bound, which is for the hourly

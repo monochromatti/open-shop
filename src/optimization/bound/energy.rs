@@ -18,6 +18,8 @@
 //!               their flow from there to the receiving node
 //!   reserve     P ± r is the power at other discharges `q±` and the same heads of the
 //!               nodes                                         (machine.rs)
+//!   moments     limits on the head of a junction and on the power and discharge of a
+//!               unit hold at both ends of a step as well
 //! ```
 //!
 //! The generated power of all units on a network is thus limited by one

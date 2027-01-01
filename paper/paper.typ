@@ -1340,9 +1340,10 @@ since only that one limits the result.
 + If a gap was requested and a law still errs by more than its part, we halve the
   range of a volume, flow or head below the plan. For each such range we draw the
   planes again on the half that holds the solution. The income by which they cut
-  off the solution, summed over the laws, tells what the division gains at least there,
-  and we take the range with the largest sum. If no division cuts off the solution, we
-  take the range whose laws err by the most income. Otherwise, or if another plan left with
+  off the solution, summed over the laws, tells what the division gains at least there.
+  Among the ranges of the law that errs by most income we take the one with the largest
+  sum. If no sum exceeds what the laws may err by, we compare two halvings of each range, then three,
+  and at last take the widest range. Otherwise, or if another plan left with
   a bound as high, the plan leaves the tree and its bound stays in the reported gap.
 
 An error of a law is counted as income at the highest price. An error in head counts
@@ -3168,10 +3169,31 @@ moment $tau$ then differs from its mean by as much as the level of the lake does
 $ h(tau) = macron(h) + Z(V(tau)) - macron(Z). $
 
 We apply the limits to this value at both ends of the step, between which the level moves
-in one direction. Two kinds of error remain in the whole range of the case: the head while
-arrivals vary within a step, and limits on a junction between several lakes. A schedule
-can also keep margins that the bound does not know, where a limit depends on a head that
-changes within a step.
+in one direction. Between several lakes the flows in the tunnels change with the levels, while
+the units hold their discharge. For each end of the step we then add the heads $h_a, h_b$ of that
+moment and a flow $Q$ for each tunnel, with
+
+$ h_a - h_b = R Q abs(Q), quad sum Q_"in" - sum Q_"out" = "flow drawn by the units". $
+
+If every level rose by the same height, all heads would rise by it and the flows would
+stay. As each head rises with each level, a junction moves no more than the lake that moves most,
+which gives the ranges of these heads.
+
+Arrivals may also vary within a step, below a river that spreads its water. Let $I$ be their mean and
+$Delta V$ the change of volume in the step. The withdrawals are constant, so
+$dif V \/ dif t$ differs from the arrivals $i$ by a constant, and $h dif V = dif Psi$ gives
+
+$ 1/T integral h i dif t = macron(h) I + (Delta V)/T ((Delta Psi)/(Delta V) - macron(h)). $
+
+The quotient $Delta Psi \/ Delta V$ is the mean head on a straight path between the same volumes. It
+differs from $macron(h)$ by no more than the largest distance of the true path from the
+straight one times the greatest slope of $Z$, and the last term is one more product of a flow and a head.
+
+Three cases keep an error that does not vanish with the ranges, because the bound then limits the
+mean head only: between several lakes, a gate with a choice of positions; a passage that can run
+partly full; and a pump of fixed speed. The response of reserves is checked with the mean
+heads of the steps of the schedule. These may be finer than those of the bound, and the schedule
+then gives up some income that the bound does not see.
 
 === Power limits at the ends of a step
 
@@ -3261,7 +3283,9 @@ the least Bernstein coefficient of $P - a q - b z$ over all cells. Then
 
 $ P >= a q + b z + c u - (1-u) max_z b z $ <eq:running>
 
-holds for a running and for an idle machine. The product $q z$ has its closest planes
+holds for a running and for an idle machine. The limits of a unit on its power, and on its
+discharge at a head, hold at every moment. @eq:running therefore also applies to the heads at both
+ends of a step, with $P^max$ or $P^min$ in place of $P$. The product $q z$ has its closest planes
 parallel to the edges that meet at its least and at its greatest corner. We take $a$ and $b$
 from the same two pairs of edges of $P$. From above, the plane $alpha q z + a q + c$ of the
 last section becomes two planes of this form, as $alpha >= 0$ and
