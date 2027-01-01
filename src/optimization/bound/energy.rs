@@ -265,14 +265,8 @@ impl<'m> Network<'_, 'm> {
                 );
             }
         }
-        let mut stations: Vec<_> = topology.plants.iter().map(|p| p.units.clone()).collect();
-        for members in &mut stations {
-            members.retain(|&g| units[g].is_some());
-        }
-        stations.retain(|members| (2..=6).contains(&members.len()));
         Ok(EnergyRows {
             units,
-            stations,
             tunnels,
             passages,
             hours: mesh.dt.clone(),
@@ -415,11 +409,9 @@ impl<'a, 'm> Account<'a, 'm> {
         units.chain(flows).sum()
     }
 
-    /// Keep a law for the tree and add its planes over all that the case allows.
+    /// Keep a law. Planes around it are drawn once all laws are known, as they share
+    /// the error that they may leave.
     fn hold(&self, law: Law) {
-        for plane in law.planes() {
-            plane.add(self.model);
-        }
         self.laws.borrow_mut().push(law);
     }
 
@@ -865,8 +857,7 @@ impl<'a, 'm> Account<'a, 'm> {
         Ok(Head { h, range })
     }
 
-    /// `Ψ(V[t]) / s` for each reservoir and hydraulic vertex, enclosed by its
-    /// chord and tangents over the reachable volumes.
+    /// `Ψ(V[t]) / s` for each reservoir and hydraulic vertex.
     fn stored_energy(&self) -> Result<Vec<Vec<Expr<'m>>>, Error> {
         let (problem, model, s) = (self.problem, self.model, self.s);
         let system = &problem.case().system;
@@ -904,12 +895,6 @@ impl<'a, 'm> Account<'a, 'm> {
                     // One m³ falling one metre yields `WATER_WEIGHT / 3600` MWh.
                     worth: VariableForm::constant(price * WATER_WEIGHT / 3600. * unit),
                 });
-                for k in 0..=6 {
-                    let at = range.min + (range.max - range.min) * f64::from(k) / 6.;
-                    let slope = lake.level.trial_level(at) - self.datum[r];
-                    let least = stored.at(at).max - pad;
-                    constraint!(model, e >= ((v - at) * slope + least) / unit);
-                }
             }
         }
         let stored = (0..system.reservoirs.len())

@@ -176,12 +176,59 @@ physics:
 - Narrowing takes at most half of the time left, as the linear programs before the tree do. With
   two uses of the time and no knowledge of which gains more, an equal split leaves the better one at least half.
 
-Numbers older than the tree remain: the rounds and the share of time of the first rough prices
-(`model.rs`), and how many planes are drawn before the first solution (`cuts.rs`, `energy.rs`).
-
 Side by side at 0.01% this changed gaps of a week by −0.49 to +0.002 points on the synthetic cases (`small-forebay`
 2.57% → 2.08%), and those of a day by −0.02 to +0.01, except `adjustable-gates`, 1 day, which is worse: 0.74–0.90%
 instead of 0.69–0.74%. `mixed-valley`, 1 day, reaches 0.01% in 7–8 seconds instead of 13–17.
+
+**Planes before the tree.** Older numbers decided how the linear programs before the tree begin: two rounds
+and a fifth of the time for the first rough prices, three tangents for each end of a tunnel, seven for each stored volume,
+planes at three loads of each unit, and grids of 40 flows, 12 heads and seven slopes to cut off a solution. Now:
+
+- Before the first solution each law gets tangents until one more would change it by less than its part of the
+  error that the first linear program serves (`enclose`). The scale is the energy of the greatest flow over the whole
+  drop of the watercourse, which also exists without units or prices.
+- The plane that cuts off a solution is the lowest one there above all corners of the cells that bound the power. This is a
+  convex problem in one slope, solved exactly in a few steps (`PowerSurface::touching`). A tree node solves it
+  again on its range of flow.
+- Another round of rough prices follows while the last one lowered the bound by more than a tenth of its distance
+  to the known income.
+
+Each pair ran side by side on two cores each, one to four times:
+
+| Case, target 0.01% | Time (s) | Gap before | Gap now |
+| --- | ---: | ---: | ---: |
+| `small-forebay`, 1 day | 15 | 0.020% | 0.010% after 5–6 s |
+| `adjustable-gates`, 1 day | 15 | 0.79–0.90% | 0.88% |
+| `mixed-valley`, 1 day | 15 | 0.010% after 5–7 s | 0.010% after 8 s |
+| 16 January 2023, 1 day | 15 | 1.10% | 1.10% |
+| 11 July 2022, 1 day | 15 | 0.23% | 0.22% |
+| 5 June 2023, 1 day | 15 | 0.10% | 0.11% |
+| `small-forebay`, 7 days | 30 | 2.07% | 1.96% |
+| `adjustable-gates`, 7 days | 30 | 2.34% | 2.36–2.41% |
+| `distributed`, 7 days | 30 | 0.66% | 0.68% |
+| 15 April 2020, 7 days | 60 | 0.92% | 0.89% |
+| 15 March 2024, 7 days | 60 | none (3.6% above) or 3.4% | 3.0–3.3% |
+| The same, from a known schedule | 15 | 43% | 18% |
+| The same, from a known schedule | 45 | 3.0% | 3.1% |
+| `small-forebay`, 7 days, from a known schedule | 20 | 2.19% | 1.99% |
+| `small-forebay`, 1 day, bound only | 15 | 0.087% | 0.081% |
+
+What the parts are worth:
+
+- Without planes for tunnels and units before the first solution, the first plan of `distributed` earns 483,715 instead of
+  492,370, and the week ends at 1.2 to 2.6% instead of 0.66%.
+- Tangents to the power at the solution itself instead of the lowest plane: the week of `small-forebay` 3.2% instead of
+  2.1%, March 2024 5.7% instead of 2.9%. Power is not concave at part load.
+- Planes ten times as close before the first solution only make the linear programs slower: April 2020 had 2.1% instead of
+  1.0% after 50 seconds.
+- Planes that bound all units of a plant together at their common head are gone, with 230 lines. They mattered near 0.01%
+  only: `mixed-valley` stays at 0.009% for one day, where it reached 0.006%, and at 0.055% instead of 0.045% for two days.
+- A first version sampled the power up to the edge of the reachable heads, while the constant of a plane covers whole cells
+  beyond it. At the greatest head, where many solutions lie, it chose planes up to 0.3 MW too high. A test that each plane is the
+  lowest at its own point found this.
+
+Left are numbers that set the resolution of a table (cells in `surface.rs`, segments in `curves.rs`, the sample in
+`passages.rs`) or end a loop whose result is valid wherever it stops (`passages.rs`, `ranges.rs`, `spill.rs`).
 
 Without one part at a time, before both changes and when laws were still ranked by multipliers (see “What did
 not help”), the gap after 15 seconds of a day or 30 of a week:
@@ -288,9 +335,8 @@ over one and seven days and two synthetic weeks, and 0.008% less income on `dist
 | Bound over time how far a tunnel can lift a lake above its supplier | The bound of the March 2024 week fell by 0.4%, those of four other cases by 0.07% at most. Most linear programs took up to twice as long |
 | Search each day of a known schedule's bound on its own, joined by prices on the stored water | Synthetic weeks 2.67% → 1.97% (`small-forebay`) and 2.36% → 2.21% (`adjustable-gates`). Four weeks of Tokke–Vinje moved by 0.001 points at most, for several hundred lines of code |
 | For these days: 48-hour windows, 6 hours of overlap, stored water priced by energy, prices from a program near the schedule | No better, on `small-forebay` |
-| Hold stored energy from below by closer tangents at a node too | Nothing on four of five days, `adjustable-gates` 0.70% → 0.76–0.93% |
+| Hold stored energy from below by closer tangents at a node too | Nothing on four of five days, `adjustable-gates` 0.70% → 0.76–0.93%. Since the change under “Planes before the tree” this is in use: without it and without such cuts for the whole case, four of five weeks are 0.04 to 0.09 points worse |
 | Narrow the range of a lake's head at a node to that of its volumes, divide the volume in place of the head, or leave lake heads out of the narrowing at the root | No difference beyond the spread between runs |
-| Draw the planes of turbine power again on the ranges of a node | One day of `small-forebay` 0.022% → 0.010% and of `adjustable-gates` 0.75% → 0.65%, nothing on the days of Tokke–Vinje |
 | Improve a completed plan further by small moves of all its states in a linear program, each step dispatched | No gain once stations take turns, in the cases of “Closing the gap of single days” |
 | Rank laws by the multipliers of their rows instead of by the size of the error times the price of water | One day of `adjustable-gates` 0.75% → 0.66% in three runs each, nothing elsewhere, for 90 lines of code |
 | Seek the highest and lowest volume of Våmarvatn and Førsvatn by linear programs | With the plan kept, the bound of the March 2024 week fell from 2.76% to 2.57% with 84 programs of 2 to 3 s. Narrowing all lakes again gives 2.31% without any |

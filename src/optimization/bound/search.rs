@@ -165,12 +165,8 @@ impl State {
         node: &Node,
         budget: f64,
     ) -> Result<Option<Handled>, SolverError> {
-        let laws = self.energy.exceeded(&node.region.point, budget);
-        let closer = laws
-            .into_iter()
-            .filter_map(|(law, tolerance)| law.closer(node, tolerance));
-        let everywhere = (self.energy).violated(|v| node.region.point[v.index()], budget);
-        node.add(solver, everywhere, closer.collect())
+        let everywhere = self.energy.violated(&node.region.point, budget);
+        node.add(solver, everywhere, self.energy.closer(node, budget))
     }
 
     /// Take the complete plan of a node out of its subtree and keep its
@@ -348,7 +344,7 @@ pub(super) fn search(
         narrow_until: Instant::now() + Duration::from_secs_f64(deadline.remaining() / 2.),
     };
     let best = state.dispatcher.found().on_case;
-    if deadline.remaining() < 0.01 || upper.is_some_and(|upper| goal.reached(upper, best)) {
+    if deadline.check().is_err() || upper.is_some_and(|upper| goal.reached(upper, best)) {
         return upper.ok_or(Error::TimeLimit);
     }
     let end = Instant::now() + Duration::from_secs_f64(deadline.remaining());
@@ -411,7 +407,7 @@ pub(super) fn search(
         ));
     }
     smallest(tree, upper).ok_or_else(|| {
-        if deadline.remaining() < 0.01 {
+        if deadline.check().is_err() {
             Error::TimeLimit
         } else {
             Error::NoSolution("the search found no upper bound".into())

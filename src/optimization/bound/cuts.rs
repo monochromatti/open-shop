@@ -6,21 +6,16 @@
 //!               loss ≥ a |Q| − c₀ − c₁ Σ on_g                supply of units only
 //!   passage     Q ≤ α H_s + β H_r + γ                        passages.rs
 //!   unit        P ≤ α x + a q + c · on                       surface.rs
-//!   plant       Σ P ≤ α Σ x + Σ a_g q_g + Σ c_g on_g + c₀    units share a head
 //! ```
 
-use super::local::Law;
+use super::local::{Law, Region};
 use super::passages::PassageStep;
+use super::scip::{LocalCut, Node};
 use super::surface::{Plane, PowerSurface, Reach};
 use crate::hydraulics::physics::WATER_WEIGHT;
-use crate::numerics::accuracy::{EQUATION, LINEAR, PHYSICAL};
-use crate::{Bounds, optimization::nlp::quadratic};
+use crate::numerics::accuracy::{EQUATION, GAP_SHARE, LINEAR, PHYSICAL};
+use crate::{Bounds, numerics::enclose};
 use oximo::prelude::*;
-use piqp::{CscMatrix, Problem};
-
-/// Energy flux in m³/s · m, about 0.05 MW, below which a tunnel's loss
-/// waits for separation.
-const INITIAL_LOSS: f64 = 5.;
 
 /// `Σ terms ≤ upper`. It says nothing about where it holds, so it can be added
 /// nowhere before that is declared: as a [`Cut`] of the whole case, or below a
@@ -106,8 +101,6 @@ pub(super) struct Supplied {
 /// Columns needed to separate the nonlinear laws.
 pub(super) struct EnergyRows {
     pub units: Vec<Option<UnitRows>>,
-    /// Units of one plant, which share its head.
-    pub stations: Vec<Vec<usize>>,
     pub tunnels: Vec<TunnelStep>,
     pub passages: Vec<PassageStep>,
     pub hours: Vec<f64>,
@@ -123,7 +116,7 @@ impl EnergyRows {
     /// Income that each law may overstate if all together may overstate it by
     /// `budget`.
     fn part(&self, budget: f64) -> f64 {
-        let units = self.units.iter().flatten().count() + self.stations.len();
+        let units = self.units.iter().flatten().count();
         let steps = units * self.hours.len();
         budget / (self.tunnels.len() + self.passages.len() + steps + self.laws.len()).max(1) as f64
     }
@@ -140,17 +133,86 @@ impl EnergyRows {
             .collect()
     }
 
-    /// Tangents and unit planes that a point of the master violates by more
-    /// power than is worth their part of `budget` at the highest price.
-    pub(super) fn violated(&self, x: impl Fn(VarId) -> f64, budget: f64) -> Vec<Cut> {
-        let mut rows = Vec::new();
-        let part = self.part(budget);
-        let excess = |t: usize| {
-            (part / (self.hours[t] * self.price)).max(EQUATION * self.energy_scale * WATER_WEIGHT)
+    /// Planes around each law before any solution is known. Like the first linear
+    /// program they serve a gap of one, here relative to the energy that the greatest
+    /// flow yields over the whole drop of the watercourse.
+    pub(super) fn initial(&self) -> Vec<Cut> {
+        let most = self.energy_scale * WATER_WEIGHT * self.hours.iter().sum::<f64>();
+        let part = self.part(GAP_SHARE * most);
+        let mut rows: Vec<_> = self.laws.iter().flat_map(|law| law.planes(part)).collect();
+        for step in &self.tunnels {
+            let (r, tolerance) = (step.resistance, self.power(step.t, part) / WATER_WEIGHT);
+            // Below this discharge the loss itself is within the tolerance.
+            let least = (tolerance / r).cbrt();
+            for end in [step.range.min, step.range.max] {
+                if end.abs() <= least {
+                    continue;
+                }
+                let range = Bounds::new(least, end.abs());
+                let height = |&q: &f64, x: f64| r * q * q * (2. * q - 3. * x);
+                for q in enclose(range, tolerance, Some, height) {
+                    let q = q.copysign(end);
+                    rows.push(match &step.supplied {
+                        Some(units) if units.on.len() == 1 => self.supply_row(step, units, 0, q),
+                        _ => self.loss_tangent(step, q),
+                    });
+                }
+            }
+        }
+        let planes = |unit: &UnitRows| {
+            let steps = unit.steps.iter().enumerate();
+            let steps = steps.filter_map(|(t, step)| Some((t, step.as_ref()?)));
+            let planes = steps.flat_map(|(t, step)| {
+                let reach = step.above(unit.outlet[t]);
+                let tolerance = self.power(t, part);
+                let head = |q: f64| reach.top(q).max(reach.head.min);
+                let touch = |q: f64| {
+                    let at = [q, head(q)];
+                    unit.surface.touching(&reach, step.limit, at, tolerance)
+                };
+                let height = |p: &Plane, q: f64| (p.energy * head(q) + p.flow) * q + p.on;
+                let planes = enclose(reach.flow, tolerance, touch, height);
+                let planes = planes.into_iter();
+                planes.map(move |p| self.plane_row(unit, step, unit.outlet[t], p))
+            });
+            planes.collect::<Vec<_>>()
         };
+        std::thread::scope(|scope| {
+            let units = self.units.iter().flatten();
+            let units: Vec<_> = units.map(|unit| scope.spawn(|| planes(unit))).collect();
+            for unit in units {
+                rows.extend(unit.join().expect("power planes"));
+            }
+        });
+        rows.into_iter().map(Cut).collect()
+    }
+
+    /// Units in the steps in which they may run.
+    fn unit_steps(&self) -> impl Iterator<Item = (&UnitRows, usize, &UnitStep)> {
+        self.units.iter().flatten().flat_map(|unit| {
+            let steps = unit.steps.iter().enumerate();
+            steps.filter_map(move |(t, step)| Some((unit, t, step.as_ref()?)))
+        })
+    }
+
+    /// Power that yields `energy` in step `t`, in MW and MWh, but no less than the error
+    /// of the equations.
+    fn power(&self, t: usize, energy: f64) -> f64 {
+        (energy / self.hours[t]).max(EQUATION * self.energy_scale * WATER_WEIGHT)
+    }
+
+    /// Planes that touch the laws near a point of the master and that it violates by
+    /// more than is worth their part of `budget`. They hold for every schedule.
+    pub(super) fn violated(&self, point: &[f64], budget: f64) -> Vec<Cut> {
+        let x = |v: VarId| point[v.index()];
+        let exceeded = self.exceeded(point, budget).into_iter();
+        let touching = exceeded.filter_map(|(law, tolerance)| law.touching(point, tolerance));
+        let mut rows: Vec<_> = touching.collect();
+        let energy = self.part(budget) / self.price;
+        let excess = |t: usize| self.power(t, energy);
         for step in &self.tunnels {
             if let Some(units) = &step.supplied {
-                rows.extend(self.violated_supply(step, units, &x, excess(step.t)));
+                rows.extend(self.violated_supply(step, units, x, excess(step.t)));
                 continue;
             }
             let share = step.chosen.map_or(1., &x);
@@ -168,85 +230,13 @@ impl EnergyRows {
         let head = self.energy_scale / self.flow_scale;
         for step in &self.passages {
             let tolerance = excess(step.t) / WATER_WEIGHT / head;
-            rows.extend(step.violated(&x, self.flow_scale, tolerance));
+            rows.extend(step.violated(x, self.flow_scale, tolerance));
         }
-        for unit in self.units.iter().flatten() {
-            for (t, step) in unit.steps.iter().enumerate() {
-                if let Some(step) = step {
-                    rows.extend(self.violated_plane(unit, step, unit.outlet[t], &x, excess(t)));
-                }
-            }
-        }
-        for units in &self.stations {
-            for t in 0..self.units[units[0]].as_ref().unwrap().steps.len() {
-                rows.extend(self.violated_station_plane(units, t, &x, excess(t)));
-            }
-        }
-        rows.into_iter().map(Cut).collect()
-    }
-
-    /// Tangents at the capacity and part loads, and planes at three loads of
-    /// each unit, before any solution is known.
-    pub(super) fn initial(&self) -> Vec<Cut> {
-        let mut rows = Vec::new();
-        for step in &self.tunnels {
-            // The tangent at Q meets zero loss at 2Q/3, where the next one
-            // is most useful.
-            for end in [step.range.min, step.range.max] {
-                let mut q = end;
-                for _ in 0..3 {
-                    if step.resistance * q.abs().powi(3) > INITIAL_LOSS {
-                        rows.push(match &step.supplied {
-                            Some(units) if units.on.len() == 1 => {
-                                self.supply_row(step, units, 0, q)
-                            }
-                            _ => self.loss_tangent(step, q),
-                        });
-                    }
-                    q *= 2. / 3.;
-                }
-            }
-        }
-        let planes = |unit: &UnitRows| {
-            let mut rows = Vec::new();
-            for (t, step) in unit.steps.iter().enumerate() {
-                let Some(step) = step else { continue };
-                let reach = step.above(unit.outlet[t]);
-                for load in [0.55, 0.8, 0.98] {
-                    let q =
-                        step.reach.flow.min + load * (step.reach.flow.max - step.reach.flow.min);
-                    let z = reach.top(q).max(reach.head.min);
-                    let (energy, slope) = unit.surface.slopes(q, z, f64::INFINITY);
-                    let plane = unit.surface.plane(&reach, step.limit, energy, slope);
-                    rows.extend(plane.map(|p| self.plane_row(unit, step, unit.outlet[t], p)));
-                }
-            }
-            rows
-        };
-        std::thread::scope(|scope| {
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let share = self.passages.len().div_ceil(threads).max(1);
-            let passages: Vec<_> = self
-                .passages
-                .chunks(share)
-                .map(|steps| {
-                    let planes = |step: &PassageStep| step.initial(self.flow_scale);
-                    scope.spawn(move || steps.iter().flat_map(planes).collect::<Vec<_>>())
-                })
-                .collect();
-            for planes in passages {
-                rows.extend(planes.join().expect("passage planes"));
-            }
-            let units: Vec<_> = self
-                .units
-                .iter()
-                .flatten()
-                .map(|unit| scope.spawn(|| planes(unit)))
-                .collect();
-            for unit in units {
-                rows.extend(unit.join().expect("power planes"));
-            }
-        });
+        let planes = self.unit_steps();
+        rows.extend(planes.filter_map(|(unit, t, step)| {
+            let reach = step.above(unit.outlet[t]);
+            self.violated_plane(unit, t, reach, point, excess(t))
+        }));
         rows.into_iter().map(Cut).collect()
     }
 
@@ -265,19 +255,39 @@ impl EnergyRows {
         }
     }
 
-    /// The plane through the concave envelope of power near the solution's
-    /// own flow and head. Its slopes come from samples of the surface and
-    /// may be inexact; its constant is a bound over the whole surface.
+    /// Planes over the ranges of a node that its solution violates by more than their
+    /// part of `budget`, unless those over the whole case are as close.
+    pub(super) fn closer(&self, node: &Node, budget: f64) -> Vec<LocalCut> {
+        let Region { point, ranges } = &node.region;
+        let laws = self.exceeded(point, budget).into_iter();
+        let laws = laws.filter_map(|(law, tolerance)| law.closer(node, tolerance));
+        let energy = self.part(budget) / self.price;
+        let units = self.unit_steps().filter_map(|(unit, t, step)| {
+            let (reach, tolerance) = (step.above(unit.outlet[t]), self.power(t, energy));
+            let violated = |reach| self.violated_plane(unit, t, reach, point, tolerance);
+            // The flow of a unit that runs, as no other needs a plane.
+            let here = ranges[step.flow.index()];
+            let least = reach.flow.min.max(here.min * self.flow_scale);
+            let most = reach.flow.max.min(here.max * self.flow_scale);
+            let flow = Bounds::new(least, most.max(least));
+            let row = violated(Reach { flow, ..reach })?;
+            violated(reach).is_none().then(|| node.confine(row))
+        });
+        laws.chain(units).collect()
+    }
+
+    /// The plane over `reach` that is lowest at the flow and head of a point of the
+    /// master, if the point violates it.
     fn violated_plane(
         &self,
         unit: &UnitRows,
-        step: &UnitStep,
-        outlet: f64,
-        x: impl Fn(VarId) -> f64,
+        t: usize,
+        reach: Reach,
+        point: &[f64],
         tolerance: f64,
     ) -> Option<Inequality> {
-        const FLOWS: usize = 40;
-        const HEADS: usize = 12;
+        let (step, outlet) = (unit.steps[t].as_ref()?, unit.outlet[t]);
+        let x = |v: VarId| point[v.index()];
         let on = x(step.on);
         if on < PHYSICAL {
             return None;
@@ -285,204 +295,15 @@ impl EnergyRows {
         let power = x(step.power) * unit.power_scale;
         let flow = x(step.flow) * self.flow_scale;
         let energy = x(step.energy) * self.energy_scale - outlet * flow;
-        let reach = step.above(outlet);
-        let (q_min, q_max) = (reach.flow.min, reach.flow.max);
-        let q = (flow / on).clamp(q_min, q_max);
+        let q = (flow / on).clamp(reach.flow.min, reach.flow.max);
         let z = (energy / flow.max(LINEAR)).clamp(reach.head.min, reach.top(q).max(reach.head.min));
         if power <= on * unit.surface.power(q, z, step.limit) + tolerance {
             return None;
         }
-        // For a fixed α, maximize over head and take the upper envelope in
-        // discharge at `q`: the highest chord between points on either side.
-        let sample = |i: usize| q_min + (q_max - q_min) * i as f64 / FLOWS as f64;
-        let grid: Vec<Vec<(f64, f64)>> = (0..=FLOWS)
-            .map(|i| {
-                let q = sample(i);
-                let top = reach.top(q).max(reach.head.min);
-                (0..=HEADS)
-                    .map(|k| {
-                        let z = reach.head.min + (top - reach.head.min) * k as f64 / HEADS as f64;
-                        (z, unit.surface.power(q, z, step.limit))
-                    })
-                    .collect()
-            })
-            .collect();
-        let below = (((q - q_min) / (q_max - q_min).max(1e-12)) * FLOWS as f64) as usize;
-        let below = below.min(FLOWS - 1);
-        let mut best: Option<(f64, f64, f64)> = None;
-        let candidates = (0..=6).map(|k| k * FLOWS / 6).chain([below]);
-        for i in candidates {
-            let (low, high) = (grid[i][0], grid[i][HEADS]);
-            let rise = high.0 - low.0;
-            if rise <= LINEAR || sample(i) <= 0. {
-                continue;
-            }
-            let alpha = ((high.1 - low.1) / rise / sample(i)).max(0.);
-            let top: Vec<f64> = grid
-                .iter()
-                .enumerate()
-                .map(|(i, row)| {
-                    row.iter()
-                        .map(|&(z, p)| p - alpha * sample(i) * z)
-                        .fold(f64::NEG_INFINITY, f64::max)
-                })
-                .collect();
-            let mut chord = (f64::NEG_INFINITY, 0.);
-            for a in 0..=below {
-                for b in below + 1..=FLOWS {
-                    let slope = (top[b] - top[a]) / (sample(b) - sample(a));
-                    let value = top[a] + slope * (q - sample(a));
-                    if value > chord.0 {
-                        chord = (value, slope);
-                    }
-                }
-            }
-            let value = alpha * energy + on * chord.0;
-            if best.is_none_or(|(v, _, _)| value < v) {
-                best = Some((value, alpha, chord.1));
-            }
-        }
-        let (alpha, slope) = match best {
-            Some((_, alpha, slope)) => (alpha, slope),
-            None => unit.surface.slopes(q, z, step.limit),
-        };
-        let plane = unit.surface.plane(&reach, step.limit, alpha, slope)?;
+        let surface = &unit.surface;
+        let plane = surface.touching(&reach, step.limit, [q, z], tolerance)?;
         (power > plane.energy * energy + plane.flow * flow + plane.on * on + tolerance)
             .then(|| self.plane_row(unit, step, outlet, plane))
-    }
-
-    /// One plane for all units of a plant, which share the head `z`:
-    ///
-    /// ```text
-    ///   Σ P ≤ α Σ x + Σ a_g q_g + Σ c_g on_g + c₀,   Σ_{g ∈ S} c_g + c₀ ≥ C(S)
-    ///   C(S) = max over z of Σ_{g ∈ S} max over q of (P_g − α q z − a_g q)
-    /// ```
-    ///
-    /// for every set `S` of running units. Running units also share the
-    /// tunnel flow, so more units reach less head.
-    fn violated_station_plane(
-        &self,
-        units: &[usize],
-        t: usize,
-        x: impl Fn(VarId) -> f64,
-        tolerance: f64,
-    ) -> Option<Inequality> {
-        const BINS: usize = 48;
-        let members: Vec<_> = units
-            .iter()
-            .filter_map(|&g| {
-                let unit = self.units[g].as_ref()?;
-                Some((unit, unit.steps[t].as_ref()?))
-            })
-            .collect();
-        let n = members.len();
-        if n < 2 {
-            return None;
-        }
-        let outlet = members[0].0.outlet[t];
-        let on: Vec<f64> = members.iter().map(|(_, s)| x(s.on)).collect();
-        if on.iter().all(|&v| v < PHYSICAL) {
-            return None;
-        }
-        let flow: Vec<f64> = members
-            .iter()
-            .map(|(_, s)| x(s.flow) * self.flow_scale)
-            .collect();
-        let total: f64 = flow.iter().sum();
-        let energy = members
-            .iter()
-            .map(|(_, s)| x(s.energy) * self.energy_scale)
-            .sum::<f64>()
-            - outlet * total;
-        let power: f64 = members
-            .iter()
-            .map(|(u, s)| x(s.power) * u.power_scale)
-            .sum();
-        let reach = members[0].1.above(outlet);
-        let head = Bounds::new(reach.head.min, reach.top(0.).max(reach.head.min + 1e-6));
-        let z = (energy / total.max(LINEAR)).clamp(head.min, head.max);
-        // Slopes of the plant's output at the shared head.
-        let (mut by_head, mut drawn, mut actual) = (0., 0., 0.);
-        let mut by_flow = Vec::with_capacity(n);
-        for ((unit, step), (&on, &flow)) in members.iter().zip(on.iter().zip(&flow)) {
-            let limits = step.reach.flow;
-            let load = if on > PHYSICAL {
-                flow / on
-            } else {
-                limits.min + 0.8 * (limits.max - limits.min)
-            };
-            let margin = 1e-3 * (limits.max - limits.min);
-            let q = load.clamp(limits.min + margin, limits.max - margin);
-            let (alpha, slope) = unit.surface.slopes(q, z, step.limit);
-            by_head += on * alpha * q;
-            drawn += on * q;
-            actual += on * unit.surface.power(q, z, step.limit);
-            by_flow.push(slope + alpha * z);
-        }
-        if power <= actual + tolerance {
-            return None;
-        }
-        let alpha = by_head / drawn.max(LINEAR);
-        let slopes: Vec<f64> = by_flow.iter().map(|d| d - alpha * z).collect();
-        let width = (head.max - head.min) / BINS as f64;
-        let bin = |z: f64| (((z - head.min) / width).max(0.) as usize).min(BINS - 1);
-        let mut cover = Vec::with_capacity((1 << n) - 1);
-        for running in 1_usize..1 << n {
-            let least: f64 = (0..n)
-                .filter(|i| running >> i & 1 == 1)
-                .map(|i| members[i].1.reach.flow.min)
-                .sum();
-            let mut sum = vec![0.; BINS];
-            for i in (0..n).filter(|i| running >> i & 1 == 1) {
-                let (unit, step) = members[i];
-                let reach = Reach {
-                    others: least - step.reach.flow.min,
-                    ..step.above(outlet)
-                };
-                let mut most = [f64::NEG_INFINITY; BINS];
-                unit.surface
-                    .excess(&reach, step.limit, alpha, slopes[i], |z, value| {
-                        for m in &mut most[bin(z.min)..=bin(z.max)] {
-                            *m = m.max(value);
-                        }
-                    });
-                for (s, m) in sum.iter_mut().zip(most) {
-                    *s += m;
-                }
-            }
-            let value = sum.into_iter().fold(f64::NEG_INFINITY, f64::max);
-            // No shared head allows these units together: any value covers it.
-            cover.push((running, value));
-        }
-        let (each, common) = covering_line(&on, &cover);
-        let margin = LINEAR * power.abs().max(1.);
-        let ceiling = alpha * energy
-            + slopes.iter().zip(&flow).map(|(a, q)| a * q).sum::<f64>()
-            + each.iter().zip(&on).map(|(c, z)| c * z).sum::<f64>()
-            + common;
-        if power <= ceiling + tolerance {
-            return None;
-        }
-        let scale: f64 = members
-            .iter()
-            .map(|(u, _)| u.power_scale)
-            .fold(1., f64::max);
-        let mut terms = Vec::with_capacity(4 * n);
-        for (i, (unit, step)) in members.iter().enumerate() {
-            terms.extend([
-                (step.power, unit.power_scale / scale),
-                (step.energy, -alpha * self.energy_scale / scale),
-                (
-                    step.flow,
-                    -(slopes[i] - alpha * outlet) * self.flow_scale / scale,
-                ),
-                (step.on, -each[i] / scale),
-            ]);
-        }
-        Some(Inequality {
-            terms,
-            upper: (common + margin) / scale,
-        })
     }
 
     /// The friction row for units that run for a fraction of the step, if a
@@ -574,57 +395,6 @@ impl UnitStep {
             ..self.reach
         }
     }
-}
-
-/// `min Σ c_g on_g + c₀` with `Σ_{g ∈ S} c_g + c₀ ≥ C(S)` for every listed
-/// set and `c₀ ≥ 0`. A solution that misses a set by a rounding error is
-/// raised by the largest miss, so the result always covers.
-fn covering_line(on: &[f64], cover: &[(usize, f64)]) -> (Vec<f64>, f64) {
-    let n = on.len();
-    let cover: Vec<_> = cover.iter().filter(|(_, v)| v.is_finite()).collect();
-    let size = cover.iter().map(|(_, v)| v.abs()).fold(1., f64::max);
-    let mut columns = vec![Vec::new(); n + 1];
-    for (row, (running, _)) in cover.iter().enumerate() {
-        for (i, column) in columns.iter_mut().enumerate() {
-            if i == n || running >> i & 1 == 1 {
-                column.push((row, 1.));
-            }
-        }
-    }
-    let mut cost = on.to_vec();
-    cost.push(1.);
-    let limit = 4. * n as f64;
-    let mut low = vec![-limit; n + 1];
-    low[n] = 0.;
-    let target: Vec<f64> = cover.iter().map(|(_, v)| v / size).collect();
-    let above = vec![f64::INFINITY; target.len()];
-    let mut line = quadratic::matrix(target.len(), &columns)
-        .and_then(|rows| {
-            let program = Problem::new(CscMatrix::zeros(n + 1, n + 1), cost)
-                .inequalities(rows, target, above)
-                .bounds(low, vec![limit; n + 1]);
-            quadratic::solve(&program, quadratic::settings())
-        })
-        .ok()
-        .map(|s| s.x)
-        .filter(|x| x.iter().all(|v| v.is_finite()))
-        .unwrap_or_else(|| vec![0.; n + 1]);
-    for v in &mut line {
-        *v *= size;
-    }
-    let mut common = line.pop().unwrap().max(0.);
-    let miss = cover
-        .iter()
-        .map(|&&(running, value)| {
-            let sum: f64 = (0..n)
-                .filter(|i| running >> i & 1 == 1)
-                .map(|i| line[i])
-                .sum();
-            value - sum - common
-        })
-        .fold(0., f64::max);
-    common += miss;
-    (line, common)
 }
 
 #[cfg(test)]
