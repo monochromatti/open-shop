@@ -47,11 +47,11 @@ def certain(*prices: float) -> op.Outlook:
     return op.Outlook({price: [op.Ensemble([[p]]) for p in prices]}, CERTAIN, bands=WHOLE)
 
 
-def test_solve_until_returns_a_schedule_and_the_requested_certificate() -> None:
-    result = hours_from(0, 3).expect({price: [30.0, 90.0, 60.0]}).solve_until(absolute_gap=0.05)
-    assert result.reason == "gap_reached"
-    assert result.schedule is not None and result.schedule.verified
-    bound = result.schedule.bound
+def test_solve_returns_a_schedule_and_the_requested_certificate() -> None:
+    schedule = hours_from(0, 3).expect({price: [30.0, 90.0, 60.0]}).solve(absolute_gap=0.05)
+    assert schedule.stop_reason == "gap_reached"
+    assert schedule.verified
+    bound = schedule.bound
     assert bound is not None and bound.absolute_gap is not None
     assert bound.absolute_gap <= 0.05
 

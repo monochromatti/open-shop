@@ -1,7 +1,9 @@
 """Native kernel. Cases, controls and accuracies are JSON; times are hours."""
 
 from collections.abc import Callable
-from typing import Literal, final
+from typing import final
+
+from .schedule import StopReason
 
 type Event = tuple[float, str, float | None, bool, str]
 """Seconds, step, objective, whether verified, and all of it as one line."""
@@ -25,17 +27,7 @@ def solve(
     start: Solution | None = None,
     shift: float = 0.0,
     progress: Callable[[Event], object] | None = None,
-) -> Solution: ...
-def solve_until(
-    case: str,
-    *,
-    seconds: float,
-    gap: float | None,
-    absolute_gap: float | None,
-    accuracy: str | None,
-    start: Solution | None,
-    shift: float,
-) -> tuple[Solution | None, Literal["gap_reached", "time_limit", "search_finished"]]: ...
+) -> tuple[Solution, StopReason]: ...
 def check(case: str) -> None: ...
 
 type Cuts = tuple[list[tuple[float, list[tuple[float, float]]]], list[float]]

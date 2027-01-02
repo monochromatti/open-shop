@@ -31,7 +31,6 @@ Units: m³, m³/s, m, MW, hours, and one currency.
 from . import quantities
 from ._clock import Duration, Time
 from ._errors import (
-    GapNotReachedError,
     InfeasibleError,
     InputError,
     NoSolutionError,
@@ -50,7 +49,7 @@ from ._limits import (
     wait_after_closing,
 )
 from ._past import Past
-from .case import Accuracy, Case, Decision, Expectable, SolveResult
+from .case import Accuracy, Case, Decision, Expectable
 from .components import (
     Boundary,
     Component,
@@ -128,7 +127,6 @@ __all__ = [
     "Expected",
     "Forecast",
     "FutureValue",
-    "GapNotReachedError",
     "Gate",
     "Hill",
     "Income",
@@ -171,7 +169,6 @@ __all__ = [
     "Section",
     "Series",
     "Sill",
-    "SolveResult",
     "Spread",
     "StraumError",
     "Strickler",

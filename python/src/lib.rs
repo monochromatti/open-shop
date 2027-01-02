@@ -74,7 +74,7 @@ fn raise_failed(problem: Arc<Problem<'static>>, error: SolveError) -> PyErr {
         let nearest = nearest.map(|attempt| Solution {
             problem,
             schedule: attempt.schedule,
-            bound: Err("the search found no verified schedule".into()),
+            bound: None,
             log,
         });
         (message, nearest, upper_bound, out_of_time, steps)
@@ -94,7 +94,9 @@ fn interruptible<T: Send + 'static>(
     py: Python<'_>,
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> PyResult<T> {
-    watched(py, |_| work(), |_: Event| Ok(()))?.map_err(raise)
+    watched(py, None, |_| work(), |_: Event| Ok(()))?
+        .expect("unlimited wait")
+        .map_err(raise)
 }
 
 /// What the thread of a computation sends.
@@ -103,28 +105,33 @@ enum Message<T, E = Event> {
     Result(T),
 }
 
-/// Like `interruptible`, and pass on the events that `work` sends to `hear`.
+/// Pass each event to `hear` while waiting, or return None at the deadline.
 fn watched<T: Send + 'static, E: Send + 'static>(
     py: Python<'_>,
+    deadline: Option<Instant>,
     work: impl FnOnce(&mpsc::Sender<Message<T, E>>) -> T + Send + 'static,
     hear: impl Fn(E) -> PyResult<()>,
-) -> PyResult<T> {
+) -> PyResult<Option<T>> {
     let (sender, receiver) = mpsc::channel();
     thread::Builder::new()
         .name("straum".into())
         .stack_size(16 << 20)
         .spawn(move || {
             let result = work(&sender);
-            sender.send(Message::Result(result)).ok()
+            if deadline.is_none_or(|end| Instant::now() < end) {
+                let _ = sender.send(Message::Result(result));
+            }
         })?;
     let receiver = std::sync::Mutex::new(receiver);
     loop {
-        let wait = || {
-            let receiver = receiver.lock().unwrap();
-            receiver.recv_timeout(Duration::from_millis(50))
-        };
-        match py.detach(wait) {
-            Ok(Message::Result(result)) => return Ok(result),
+        let mut wait = Duration::from_millis(50);
+        if let Some(end) = deadline {
+            wait = wait.min(end.saturating_duration_since(Instant::now()));
+        }
+        let received = py.detach(|| receiver.lock().unwrap().recv_timeout(wait));
+        match received {
+            Ok(Message::Result(result)) => return Ok(Some(result)),
+            _ if deadline.is_some_and(|end| Instant::now() >= end) => return Ok(None),
             Ok(Message::Event(event)) => hear(event)?,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -143,8 +150,7 @@ type Measured = (Vec<(f64, f64)>, Vec<f64>);
 struct Solution {
     problem: Arc<Problem<'static>>,
     schedule: Schedule,
-    /// Or why there is none.
-    bound: Result<ObjectiveBound, String>,
+    bound: Option<ObjectiveBound>,
     log: SearchLog,
 }
 
@@ -210,8 +216,7 @@ impl Solution {
             "verified": s.is_verified(),
             "limits": s.limits,
             "income": self.problem.objective_components(s).map_err(raise)?,
-            "bound": self.bound.as_ref().ok(),
-            "bound_failure": self.bound.as_ref().err(),
+            "bound": self.bound,
             "reserves": reserves,
         })
         .to_string())
@@ -263,62 +268,12 @@ fn options(
     })
 }
 
-/// Solve a case. A starting schedule, whose times map by `t_case = t_start + shift`
-/// (`shift = origin_start - origin_case`), supplies controls where the horizons overlap.
-/// `progress` is called with each step of the search as it finishes.
+/// Solve a case and return the verified incumbent and stop reason. `shift` maps a
+/// starting schedule's times by `t_case = t_start + shift`.
 #[pyfunction]
 #[pyo3(signature = (case, *, seconds, gap=None, absolute_gap=None, accuracy=None, start=None, shift=0.0, progress=None))]
 #[allow(clippy::too_many_arguments)]
 fn solve(
-    py: Python<'_>,
-    case: &str,
-    seconds: f64,
-    gap: Option<f64>,
-    absolute_gap: Option<f64>,
-    accuracy: Option<&str>,
-    start: Option<&Bound<'_, Solution>>,
-    shift: f64,
-    progress: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Solution> {
-    let case: ScheduleCase = serde_json::from_str(case).map_err(malformed)?;
-    let options = options(seconds, gap, absolute_gap, accuracy)?;
-    let start = start.map(|s| {
-        let earlier = s.get();
-        (earlier.problem).start_for(&earlier.schedule, &case, shift)
-    });
-    let start = start.transpose().map_err(raise)?;
-    let watching = progress.is_some();
-    let work = move |sender: &mpsc::Sender<Message<Result<_, Error>>>| {
-        let problem = Arc::new(Problem::from_owned(case)?);
-        let mut search = problem.search(&options);
-        if let Some(start) = start {
-            search = search.start(start);
-        }
-        if watching {
-            search = search.progress(|e| drop(sender.send(Message::Event(event(e)))));
-        }
-        let result = search.run();
-        Ok((problem, result))
-    };
-    let hear = |event| progress.map_or(Ok(()), |f| f.call1((event,)).map(drop));
-    let (problem, result) = watched(py, work, hear)?.map_err(raise)?;
-    match result {
-        Ok(solution) => Ok(Solution {
-            problem,
-            schedule: solution.schedule.into_inner(),
-            bound: solution.bound,
-            log: solution.log,
-        }),
-        Err(error) => Err(raise_failed(problem, error)),
-    }
-}
-
-/// Return a verified incumbent at the wall deadline without waiting for a
-/// native solver call to unwind. The solver itself receives the same deadline.
-#[pyfunction]
-#[pyo3(signature = (case, *, seconds, gap, absolute_gap, accuracy, start, shift))]
-#[allow(clippy::too_many_arguments)]
-fn solve_until(
     py: Python<'_>,
     case: String,
     seconds: f64,
@@ -327,9 +282,18 @@ fn solve_until(
     accuracy: Option<&str>,
     start: Option<Py<Solution>>,
     shift: f64,
-) -> PyResult<(Option<Solution>, &'static str)> {
+    progress: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(Solution, &'static str)> {
+    let timed_out = || {
+        NoSolutionError::new_err((
+            "time limit reached without a verified schedule",
+            None::<Py<Solution>>,
+            None::<f64>,
+            true,
+        ))
+    };
     if seconds <= 0. {
-        return Ok((None, "time_limit"));
+        return Err(timed_out());
     }
     let allowance = Duration::try_from_secs_f64(seconds)
         .map_err(|_| InputError::new_err("time limit must be finite and positive"))?;
@@ -339,105 +303,76 @@ fn solve_until(
     let options = options(seconds, gap, absolute_gap, accuracy)?;
     let last = Arc::new(Mutex::new(None::<Solution>));
     let saved = Arc::clone(&last);
-    let (send, receive) = mpsc::sync_channel(1);
-    thread::Builder::new()
-        .name("straum".into())
-        .stack_size(16 << 20)
-        .spawn(move || {
-            let work = || {
-                let case: ScheduleCase = serde_json::from_str(&case).map_err(malformed)?;
-                let start = start
-                    .as_ref()
-                    .map(|s| {
-                        let earlier = s.get();
-                        earlier.problem.start_for(&earlier.schedule, &case, shift)
-                    })
-                    .transpose()
-                    .map_err(raise)?;
-                let problem = match Problem::from_owned_before(case, end) {
-                    Ok(problem) => Arc::new(problem),
-                    Err(Error::TimeLimit) => return Ok((None, "time_limit")),
-                    Err(error) => return Err(raise(error)),
+    let watching = progress.is_some();
+    let work = move |sender: &mpsc::Sender<Message<PyResult<_>>>| {
+        let case: ScheduleCase = serde_json::from_str(&case).map_err(malformed)?;
+        let start = start
+            .as_ref()
+            .map(|s| {
+                let earlier = s.get();
+                earlier.problem.start_for(&earlier.schedule, &case, shift)
+            })
+            .transpose()
+            .map_err(raise)?;
+        let problem = match Problem::from_owned_before(case, end) {
+            Ok(problem) => Arc::new(problem),
+            Err(Error::TimeLimit) => return Err(timed_out()),
+            Err(error) => return Err(raise(error)),
+        };
+        let mut search = problem
+            .search(&options)
+            .until(end)
+            .incumbent(|schedule, log| {
+                let incumbent = Solution {
+                    problem: Arc::clone(&problem),
+                    schedule: schedule.clone(),
+                    bound: None,
+                    log: log.clone(),
                 };
-                let mut search = problem
-                    .search(&options)
-                    .until(end)
-                    .incumbent(|schedule, log| {
-                        let incumbent = Solution {
-                            problem: Arc::clone(&problem),
-                            schedule: schedule.clone(),
-                            bound: Err(
-                                "the search had not returned its upper bound at the deadline"
-                                    .into(),
-                            ),
-                            log: log.clone(),
-                        };
-                        if Instant::now() < end {
-                            let old = saved.lock().unwrap().replace(incumbent);
-                            drop(old);
-                        }
-                    });
-                if let Some(start) = start {
-                    search = search.start(start);
+                let mut last = saved.lock().unwrap();
+                if Instant::now() < end {
+                    let old = last.replace(incumbent);
+                    drop(last);
+                    drop(old);
                 }
-                match search.run() {
-                    Ok(solution) => {
-                        let reached = solution
-                            .bound
-                            .as_ref()
-                            .ok()
-                            .and_then(|b| b.gap)
-                            .is_some_and(|g| {
-                                gap.is_some_and(|asked| g.relative <= asked)
-                                    || absolute_gap.is_some_and(|asked| g.absolute <= asked)
-                            });
-                        let reason = if reached {
-                            "gap_reached"
-                        } else if Instant::now() >= end {
-                            "time_limit"
-                        } else {
-                            "search_finished"
-                        };
-                        Ok((
-                            Some(Solution {
-                                problem,
-                                schedule: solution.schedule.into_inner(),
-                                bound: solution.bound,
-                                log: solution.log,
-                            }),
-                            reason,
-                        ))
-                    }
-                    Err(SolveError::NoSolution(search)) if search.out_of_time => {
-                        Ok((None, "time_limit"))
-                    }
-                    Err(error) => Err(raise_failed(problem, error)),
-                }
-            };
-            let result = work();
-            if Instant::now() < end {
-                let _ = send.send(result);
-            }
-        })?;
-    let receive = Mutex::new(receive);
-    loop {
-        let remaining = end.saturating_duration_since(Instant::now());
-        let reply = py.detach(|| {
-            receive
-                .lock()
-                .unwrap()
-                .recv_timeout(remaining.min(Duration::from_millis(50)))
-        });
-        match reply {
-            Ok(result) => return result,
-            Err(_) if Instant::now() >= end => {
-                return Ok((last.lock().unwrap().take(), "time_limit"));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(NumericalError::new_err("the solver stopped unexpectedly"));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => py.check_signals()?,
+            });
+        if let Some(start) = start {
+            search = search.start(start);
         }
+        if watching {
+            search = search.progress(|step| drop(sender.send(Message::Event(event(step)))));
+        }
+        let solution = search
+            .run()
+            .map_err(|error| raise_failed(Arc::clone(&problem), error))?;
+        let bound = solution.bound.ok();
+        let reached = bound.as_ref().and_then(|b| b.gap).is_some_and(|g| {
+            gap.is_some_and(|asked| g.relative <= asked)
+                || absolute_gap.is_some_and(|asked| g.absolute <= asked)
+        });
+        Ok((
+            Solution {
+                problem,
+                schedule: solution.schedule.into_inner(),
+                bound,
+                log: solution.log,
+            },
+            if reached {
+                "gap_reached"
+            } else {
+                "search_finished"
+            },
+        ))
+    };
+    let hear = |event| progress.map_or(Ok(()), |f| f.call1((event,)).map(drop));
+    match watched(py, Some(end), work, hear)? {
+        Some(result) => result,
+        None => last
+            .lock()
+            .unwrap()
+            .take()
+            .map(|solution| (solution, "time_limit"))
+            .ok_or_else(timed_out),
     }
 }
 
@@ -659,7 +594,9 @@ fn value_future(
         straum::value_future(&outlook, case_of, &volumes, &options, &heard)
     };
     let hear = |step| progress.map_or(Ok(()), |f| f.call1(step).map(drop));
-    let found = watched(py, work, hear)?.map_err(raise_future)?;
+    let found = watched(py, None, work, hear)?
+        .expect("unlimited wait")
+        .map_err(raise_future)?;
     let later = found.later.iter();
     Ok((
         samples.plain(&found.tonight),
@@ -684,7 +621,7 @@ fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
         Ok(Solution {
             problem: Arc::new(problem),
             schedule: checked.map_or_else(|broken| broken.schedule, |s| s.into_inner()),
-            bound: Err("a simulation has no bound".into()),
+            bound: None,
             log: SearchLog::default(),
         })
     })
@@ -702,6 +639,6 @@ mod _native {
     #[pymodule_export]
     use super::{
         Forecast, Outlook, Persistence, Solution, StorageSamples, check, circle, simulate, solve,
-        solve_until, value_future,
+        value_future,
     };
 }

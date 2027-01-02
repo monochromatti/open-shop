@@ -25,9 +25,9 @@ def test_preparation_cannot_hold_up_the_result(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(st.Case, "_for_core", delayed)
     start = monotonic()
     try:
-        result = case.solve_until(time_limit="20ms", absolute_gap=1)
-        assert result.reason == "time_limit"
-        assert result.schedule is None
+        with pytest.raises(st.NoSolutionError, match="time limit") as caught:
+            case.solve(time_limit="20ms", absolute_gap=1)
+        assert caught.value.out_of_time and caught.value.nearest is None
         assert monotonic() - start < 0.5
     finally:
         finished.set()
@@ -36,7 +36,7 @@ def test_preparation_cannot_hold_up_the_result(monkeypatch: pytest.MonkeyPatch) 
 def test_invalid_budget_is_not_a_failed_search() -> None:
     case = st.Watercourse([]).case(0, 1, every="1h")
     with pytest.raises(st.InputError, match="time limit"):
-        case.solve_until(time_limit="0s")
+        case.solve(time_limit="0s")
 
 
 def test_deadline_returns_a_verified_incumbent_without_a_certificate() -> None:
@@ -54,12 +54,12 @@ def test_deadline_returns_a_verified_incumbent_without_a_certificate() -> None:
     )
     seed = case.simulate({valley.g1.flow: 0.0})
     assert seed.verified
+    assert seed.stop_reason is None
     started = monotonic()
-    result = case.solve_until(time_limit="1s", absolute_gap=1e-12, start=seed)
+    schedule = case.solve(time_limit="1s", absolute_gap=1e-12, start=seed)
     assert monotonic() - started < 1.4
-    assert result.reason == "time_limit"
-    schedule = result.schedule
-    assert schedule is not None and schedule.verified
+    assert schedule.stop_reason == "time_limit"
+    assert schedule.verified
     assert schedule.objective >= seed.objective - 1e-6
     if (bound := schedule.bound) is not None and bound.absolute_gap is not None:
         assert bound.absolute_gap > 1e-12
@@ -71,4 +71,4 @@ def test_proven_infeasibility_is_not_a_deadline() -> None:
         full=example.valley.lake.storage.at(example.start + timedelta(hours=2)) >= 4e6
     )
     with pytest.raises(st.InfeasibleError):
-        case.solve_until(time_limit="10s")
+        case.solve(time_limit="10s")
