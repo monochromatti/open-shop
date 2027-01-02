@@ -2,10 +2,11 @@
 //! head and a forward water budget only to guess commands; the normal physical
 //! reconstruction and independent replay still decide if they are admissible.
 
-use crate::{Controls, PreparedProblem, UnitMode, model::Node};
+use crate::{Controls, PreparedProblem, UnitMode, deadline::Deadline, model::Node};
 
 impl PreparedProblem<'_> {
-    pub(super) fn price_start(&self) -> Option<Controls> {
+    pub(super) fn price_start(&self, deadline: Deadline) -> Option<Controls> {
+        deadline.check().ok()?;
         let case = self.case();
         let system = &case.system;
         let topology = &self.data.topology;
@@ -25,6 +26,7 @@ impl PreparedProblem<'_> {
             let mut seen = vec![false; topology.nodes.len()];
             let mut reservoir = None;
             while let Some(node) = pending.pop() {
+                deadline.check().ok()?;
                 if std::mem::replace(&mut seen[node], true) {
                     continue;
                 }
@@ -84,6 +86,7 @@ impl PreparedProblem<'_> {
         };
         let mut command = vec![vec![(0., 0.); intervals]; system.units.len()];
         for (g, machine) in system.units.iter().enumerate() {
+            deadline.check().ok()?;
             let reservoir = sources[g];
             let plant = &topology.plants[topology.unit_plants[g]];
             let draw = &system.reservoirs[reservoir];
@@ -91,6 +94,7 @@ impl PreparedProblem<'_> {
                 source(plant.ends[1]).map_or(0., |r| system.reservoirs[r].water_value);
             let marginal_water = draw.water_value - tailwater_value;
             for (t, interval) in operating.units[g].iter().enumerate() {
+                deadline.check().ok()?;
                 let target = match topology.nodes.node(plant.ends[1]) {
                     Node::Boundary(b) => operating.boundaries[b][t],
                     _ => heads[plant.ends[1]],
@@ -154,6 +158,7 @@ impl PreparedProblem<'_> {
             }
         }
         for (t, span) in case.grid.windows(2).enumerate() {
+            deadline.check().ok()?;
             let dt = 3600. * (span[1] - span[0]);
             for (v, lake) in storage.iter_mut().zip(&operating.reservoirs) {
                 *v += lake.inflow[t] * dt;

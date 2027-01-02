@@ -868,7 +868,9 @@ fn price_start_waits_for_a_profitable_block_and_respects_an_outage() {
             .max(Series::on_grid(&case.grid, availability)),
     );
     let problem = Problem::new(&case).unwrap();
-    let controls = problem.problem.price_start().unwrap();
+    let expired = Deadline::after(std::time::Instant::now(), 0.);
+    assert!(problem.problem.price_start(expired).is_none());
+    let controls = problem.problem.price_start(Deadline::default()).unwrap();
     let on = &controls.commitment[0];
     assert!(!on[..11].iter().any(|&on| on));
     assert!(on[11..20].iter().all(|&on| on));
@@ -889,7 +891,7 @@ fn dispatch_repairs_a_price_start_as_the_reservoir_fills() {
     case.system.reservoirs[0].inflow = 22.0.into();
     case.system.units[0].power.max = 12.;
     let problem = PreparedProblem::new(&case).unwrap();
-    let controls = problem.price_start().unwrap();
+    let controls = problem.price_start(Deadline::default()).unwrap();
     let guessed = problem.reconstruct(&controls).unwrap();
     assert!(!guessed.validation.feasible);
 

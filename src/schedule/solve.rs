@@ -328,7 +328,7 @@ impl PreparedProblem<'_> {
                 let _ = std::thread::Builder::new()
                     .stack_size(16 << 20)
                     .spawn_scoped(scope, move || {
-                        if let Some(controls) = self.price_start() {
+                        if let Some(controls) = self.price_start(attempt) {
                             let mut found = |plan: &Schedule| {
                                 if plan.is_verified() {
                                     observe(SearchStep::WarmStart, plan);
