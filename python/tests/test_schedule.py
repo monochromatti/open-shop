@@ -352,7 +352,7 @@ def test_an_interrupt_during_progress_reaches_the_caller() -> None:
     previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
     try:
         with pytest.raises(KeyboardInterrupt):
-            market.case.solve(time_limit="3s", progress=interrupt)
+            base.solve(time_limit="3s", progress=interrupt)
     finally:
         signal.signal(signal.SIGALRM, previous)
 
