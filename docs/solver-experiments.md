@@ -551,3 +551,9 @@ projection verified first (income −3,189.56 after about 10 ms), but the
 cold repeats verified a better commitment first (income 7,144.63 after
 about 15 ms). All four returned plans independently replayed and respected
 the outage.
+
+On the fourteen-day `mixed-valley` case (1,344 quarters, 20 s native
+allowance), two alternating release runs per version received the first
+verified event at 3.40–3.41 s on the baseline and 3.44–3.45 s with the
+change. All four returned after about 20.48 s with income 1,316,483.55
+and the same bound.
