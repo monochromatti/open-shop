@@ -23,7 +23,7 @@ fn volume(rates: &[f64], grid: &[f64]) -> f64 {
 /// schedule arrays alone: storage change equals natural inflow, machine and
 /// tunnel transfers, river withdrawals and routed arrivals; a reach's initial
 /// inventory plus its releases equals its arrivals plus final inventory.
-fn check_water(case: &ScheduleCase, s: &Schedule) -> Result<(), String> {
+pub(super) fn check_water(case: &ScheduleCase, s: &Schedule) -> Result<(), String> {
     let sys = &case.system;
     let rates = |q: &Series| -> Vec<f64> {
         let hours = &case.grid[..case.grid.len() - 1];

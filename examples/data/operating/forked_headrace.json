@@ -1,0 +1,42 @@
+{
+  "grid": [0, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5],
+  "prices": {"times": [0, 1, 2], "values": [110, 180, 125]},
+  "limits": [
+    {"name": "Main unit outage", "quantity": {"running": "Main unit"}, "max": {"times": [0, 1, 2], "values": [1, 0, 1]}}
+  ],
+  "system": {
+    "reservoirs": [
+      {"name": "Lake", "storage": {"min": 1000000, "max": 4000000}, "initial_storage": 2500000,
+       "inflow": 7.0, "water_value": 0.012,
+       "level": {"kind": "table", "x": [1000000, 2000000, 3000000, 4000000], "y": [106, 113, 117, 120]}}
+    ],
+    "boundaries": [{"name": "Main tailwater", "head": 27}, {"name": "Side tailwater", "head": 36}],
+    "tunnels": [
+      {"name": "Headrace", "source": "Lake", "target": "Fork", "capacity": 26,
+       "passage": [{"kind": "loss", "factor": 0.012}]},
+      {"name": "Main branch", "source": "Fork", "target": "Main inlet", "capacity": 20,
+       "passage": [{"kind": "loss", "factor": 0.004}]},
+      {"name": "Side branch", "source": "Fork", "target": "Side inlet", "capacity": 7,
+       "passage": [{"kind": "loss", "factor": 0.03}]}
+    ],
+    "plants": [
+      {"name": "Main station", "source": "Main inlet", "target": "Main tailwater"},
+      {"name": "Side station", "source": "Side inlet", "target": "Side tailwater"}
+    ],
+    "units": [
+      {"name": "Main unit", "plant": "Main station", "flow": {"min": 6, "max": 20},
+       "head": {"min": 60, "max": 95}, "power": {"min": 2, "max": 15},
+       "efficiency": {"kind": "table", "heads": [60, 95],
+       "flow": [{"min": 6, "max": 19}, {"min": 6, "max": 20}], "curves": [
+         {"x": [6, 13, 20], "y": [0.79, 0.91, 0.87]}, {"x": [6, 13, 20], "y": [0.82, 0.93, 0.89]}
+       ]},
+       "history": {"on": {"times": [-2, 0], "values": [1]}, "flow": {"times": [-2, 0], "values": [12]}},
+       "switching": {"startup_cost": 60, "shutdown_cost": 25}},
+      {"name": "Side unit", "plant": "Side station", "flow": {"min": 2, "max": 7},
+       "head": {"min": 54, "max": 88}, "power": {"min": 0.7, "max": 5},
+       "efficiency": {"kind": "quadratic", "peak": 0.89, "best_flow": 5, "flow_curvature": 0.009},
+       "history": {"on": {"times": [-2, 0], "values": [0]}},
+       "switching": {"startup_cost": 15, "shutdown_cost": 5}}
+    ]
+  }
+}

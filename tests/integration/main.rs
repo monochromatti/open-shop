@@ -14,6 +14,7 @@ mod level_windows;
 mod machines;
 mod objective_bound;
 mod operating_series;
+mod operating_watercourses;
 mod parity_fixtures;
 mod passages;
 mod ponds;
