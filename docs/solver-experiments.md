@@ -507,3 +507,14 @@ a cold solve did not dispatch a plan within 75 native seconds, and a 30 s
 seeded solve did not complete finer-step verification. The 96-step
 `release_history_retains_arrivals_after_the_planning_horizon` case solves
 and checks the retained water and delayed tail against the transport law.
+
+A second public case uses 672 quarters, two discharge references and 16
+nonuniform delay bins over three hours. It independently replays prescribed
+alternating releases of 0.5 and 1.5 m³/s, then optimizes from that schedule
+with a 45 s search allowance. On the same host, the replay plus solve took
+48.41 s / 11.19 GB peak RSS before sharing storage and 46.93 s / 4.11 GB
+with a 16-term storage recurrence. Both returned verified schedules;
+1,599,221.55 m³ in the receiving reservoir plus 5,578.45 m³ in transit equals
+the initial receiving storage plus all releases. These peaks include the
+master and further physical dispatch. Even this smaller solve has not yet
+been demonstrated below the 3.34 GiB benchmark ceiling.
