@@ -516,3 +516,38 @@ and 31.19–31.44 s respectively. These overlaps do not establish a reliable
 speed-up on either watercourse. Running the cold guess serially before the
 complete search was discarded: it delayed that search without a repeatable
 gain. The small outage and rolling-start tests check feasibility, not speed.
+
+To exercise a forecast change without private inputs, start from the
+Python `reservoir` example. Repeat its daily price curve for seven days
+and hold each hourly price over four quarter-hour intervals. Solve once
+with 0.5 m³/s of inflow and an 8 s allowance. Advance the horizon by a day,
+move the first 17 prices to the end, raise inflow to 0.65 m³/s, and
+force the generator off in the first 12 intervals. Keep the initial
+level at 100 m and water value at 0.009 per m³. Give each cold and rolling
+solve 5 s. Replay the returned discharge against the changed case and
+check that the generator was off throughout the outage.
+
+The hydraulic-repair prototype was also compared with the same `mixed-valley`
+and Tokke–Vinje files. For each, fix the target before the comparison at
+100 below the best returned income in the preceding baseline runs (rounded
+to the nearest whole unit). Measure when Python receives a verified event
+at or above the target, measured from the solve call including preparation.
+An event reports the objective but does not deliver the dispatch itself.
+
+| Case and allowance | Time to target, baseline → repair (s) | Returned income, baseline → repair |
+| --- | --- | --- |
+| `mixed-valley`, 10 s; target 658,096 | 2.04–2.08 → 2.44–3.38 | 658,196 → 658,196–658,752 |
+| Tokke–Vinje, 30 s; target 5,767,959 | 22.68–22.78 → 23.81–26.36 | 5,768,059 → 5,768,059 |
+
+All eight solves returned verified schedules. The candidate helped in the
+controlled cold outage trial (two returned schedules versus two misses),
+but did not reach the fixed income target sooner on either larger case in
+these repeats. First feasible and first economically competitive are
+different measurements.
+
+With the forecast guess enabled alongside the rolling start, the outage
+case returned 9,355.82 in both rolling and both cold repeats. The rolling
+projection verified first (income −3,189.56 after about 10 ms), but the
+cold repeats verified a better commitment first (income 7,144.63 after
+about 15 ms). All four returned plans independently replayed and respected
+the outage.
