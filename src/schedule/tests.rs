@@ -851,6 +851,35 @@ fn shallow_lake_case(prices: Vec<f64>) -> ScheduleCase {
     case
 }
 
+#[test]
+fn price_start_waits_for_a_profitable_block_and_respects_an_outage() {
+    let mut case = reservoir_case();
+    case.grid = (0..=96).map(|i| f64::from(i) / 4.).collect();
+    let mut prices = vec![-10.; 96];
+    prices[6] = 16.; // Less than the startup cost even at full discharge.
+    prices[10..20].fill(100.);
+    case.prices = Series::on_grid(&case.grid, prices);
+    case.limits.clear();
+    case.system.units[0].switching.startup_cost = 100.0.into();
+    let mut availability = vec![1.; 96];
+    availability[10] = 0.;
+    case.limits.push(
+        Limit::new("availability", Quantity::running("Unit"))
+            .max(Series::on_grid(&case.grid, availability)),
+    );
+    let problem = Problem::new(&case).unwrap();
+    let controls = problem.problem.price_start().unwrap();
+    let on = &controls.commitment[0];
+    assert!(!on[..11].iter().any(|&on| on));
+    assert!(on[11..20].iter().all(|&on| on));
+    assert!(!on[20..].iter().any(|&on| on));
+    let candidate = problem.reconstruct(&controls).unwrap();
+    let verified = problem
+        .verify(&candidate, &TimeAccuracy::default())
+        .unwrap();
+    assert!(verified.is_ok());
+}
+
 /// The bound and the income of the best schedule found, both on the steps of the
 /// case, if a search of half a second believes that every plan earns 0.2% less.
 /// Only the bound can then tell what the best one earns, so a row that cuts it

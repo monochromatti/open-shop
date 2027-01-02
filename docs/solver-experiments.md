@@ -489,3 +489,28 @@ lifting, so structural dumps need not match: check the original arrival rows
 at fixed releases, the water balance, and the verified dispatches. These
 measurements cover preparation; constructing and solving the resulting
 optimization problem can still take longer.
+
+## Early verified starts
+
+For suitable generating stations, guess a commitment from quarter-hour
+prices, water values, switching costs, and a forward reservoir budget.
+The first relaxation can run while the guess is replayed. The guess is
+retained only if independent replay verifies it, and it does not provide
+an upper bound. A previous schedule still uses the ordinary rolling start
+and projection, with a bounded initial attempt before dispatch takes over.
+
+On a release build on an Apple M1 Max, alternating twice per build on the
+same 672-quarter-hour files gave the following native search results. The
+hourly forecasts are held on the finer control grid. First times come from
+the verified search event; wall times include case preparation and return.
+
+| Case and allowance | First verified, previous → new (s) | Returned income, previous → new |
+| --- | --- | --- |
+| `mixed-valley`, 10 s | 1.64–1.71 → 1.61–1.72 | 658,196 → 658,196–658,752 |
+| Tokke–Vinje, 1 September 2024, 30 s | 24.37–24.86 → 23.50–24.56 | 5,763,344–5,768,059 → 5,768,059 |
+
+All eight runs returned verified schedules. Wall times were 10.17–10.31 s
+and 31.19–31.44 s respectively. These overlaps do not establish a reliable
+speed-up on either watercourse. Running the cold guess serially before the
+complete search was discarded: it delayed that search without a repeatable
+gain. The small outage and rolling-start tests check feasibility, not speed.
