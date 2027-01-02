@@ -94,7 +94,7 @@ impl RiverWave {
         // A short block limits the number of changed releases that can enter
         // any one row. Re-anchor with the local integral, not the previous
         // block's terminal rate, to avoid carrying integration error forward.
-        const PIECES_PER_BLOCK: usize = 32;
+        const PIECES_PER_BLOCK: usize = 8;
         let mut rows = Vec::with_capacity(grid.len() - 1);
         let mut next_event = 0;
         for first in (0..grid.len() - 1).step_by(PIECES_PER_BLOCK) {

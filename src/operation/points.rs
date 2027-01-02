@@ -165,13 +165,11 @@ impl OperatingPoint {
                 let f = ((time - grid.grid[t]) / grid.dt[t]).clamp(0., 1.);
                 let correction = match row[t].binary_search_by(|(x, _)| x.total_cmp(&f)) {
                     Ok(j) => row[t][j].1.clone(),
-                    Err(_) => routing.paths.storage_correction(
-                        r,
-                        t,
-                        [grid.grid[t], grid.grid[t + 1]],
-                        time,
-                        &row[t],
-                    ),
+                    Err(_) => {
+                        routing
+                            .paths
+                            .storage_correction(r, grid.grid[t], grid.grid[t + 1], time)
+                    }
                 };
                 (t, f, correction)
             })

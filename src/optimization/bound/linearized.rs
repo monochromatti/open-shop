@@ -317,29 +317,23 @@ impl<'p> LocalLaws<'p> {
         let mut linear = true;
         problem
             .routing
-            .paths
-            .storage_control_points(
-                &problem.layout,
-                &problem.routing,
-                deadline,
-                |r, t, f, change| {
-                    let volume = problem.case().system.reservoirs[r].storage;
-                    let limits = problem.data.operating.reservoirs[r].interval_storage
-                        [problem.mesh.interval[t]];
-                    let range = volume.max - volume.min;
-                    let ends = &network.storage[r];
-                    let share = ends[t] * (1. - f)
-                        + ends[t + 1] * f
-                        + linear_expression(change, network.columns, network.zero) / range;
-                    let Some(share) = terms(share) else {
-                        linear = false;
-                        return;
-                    };
-                    let limit = |v: f64| (v - volume.min) / range - share.constant;
-                    let row = share.coeffs.iter().map(|&(v, a)| (v.index(), a)).collect();
-                    storage.push(Row::between(row, limit(limits.min), limit(limits.max)));
-                },
-            )
+            .storage_control_points(&problem.layout, deadline, |r, t, f, change| {
+                let volume = problem.case().system.reservoirs[r].storage;
+                let limits =
+                    problem.data.operating.reservoirs[r].interval_storage[problem.mesh.interval[t]];
+                let range = volume.max - volume.min;
+                let ends = &network.storage[r];
+                let share = ends[t] * (1. - f)
+                    + ends[t + 1] * f
+                    + linear_expression(change, network.columns, network.zero) / range;
+                let Some(share) = terms(share) else {
+                    linear = false;
+                    return;
+                };
+                let limit = |v: f64| (v - volume.min) / range - share.constant;
+                let row = share.coeffs.iter().map(|&(v, a)| (v.index(), a)).collect();
+                storage.push(Row::between(row, limit(limits.min), limit(limits.max)));
+            })
             .ok()?;
         linear.then_some(Self {
             machines,

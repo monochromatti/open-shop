@@ -25,7 +25,6 @@ pub(crate) struct RiverPaths {
     /// Inlet wave before a flow-dependent response projects it to held rates.
     inlet: Vec<Option<RiverWave>>,
     reservoir: Vec<Option<RiverWave>>,
-    storage_means: Vec<Option<Vec<LinearForm>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,7 +167,6 @@ pub(super) fn build(
     let mut reservoir_net = Vec::new();
     let mut storage_shape = Vec::new();
     let mut head_rules = Vec::new();
-    let mut storage_means = Vec::new();
     for (r, lake) in system.reservoirs.iter().enumerate() {
         deadline.check()?;
         let inputs: Vec<_> = topology
@@ -189,7 +187,6 @@ pub(super) fn build(
         let mut net = Vec::new();
         let mut path = Vec::new();
         let mut rules = Vec::new();
-        let mut means = share_storage.then(Vec::new);
         let nodes = wave
             .as_ref()
             .filter(|w| w.varies_within_intervals())
@@ -209,9 +206,8 @@ pub(super) fn build(
             let mut mean = wave.as_ref().map_or_else(LinearForm::default, |wave| {
                 wave.integral(a, b).scaled(1. / (b - a))
             });
-            let (observations, rule) = if let Some(means) = &mut means {
+            let (observations, rule) = if share_storage {
                 mean = lift_rate(mean, columns.len, &mut transfers);
-                means.push(mean.clone());
                 shared_storage_samples(
                     wave.as_ref().unwrap(),
                     &mean,
@@ -240,7 +236,6 @@ pub(super) fn build(
         reservoir_net.push(net);
         storage_shape.push(path);
         head_rules.push(rules);
-        storage_means.push(means);
     }
     let paths = RiverPaths {
         release: waves.into_iter().map(Option::unwrap).collect(),
@@ -248,7 +243,6 @@ pub(super) fn build(
         shared,
         inlet,
         reservoir,
-        storage_means,
     };
     let has_dispersion = system
         .rivers
@@ -514,73 +508,76 @@ impl RiverPaths {
     }
 
     /// Storage relative to the chord between hydraulic endpoint volumes.
-    pub(crate) fn storage_correction(
-        &self,
-        r: usize,
-        cell: usize,
-        [a, b]: [f64; 2],
-        time: f64,
-        samples: &[(f64, LinearForm)],
-    ) -> LinearForm {
+    pub(crate) fn storage_correction(&self, r: usize, a: f64, b: f64, time: f64) -> LinearForm {
         self.reservoir[r]
             .as_ref()
             .map_or_else(LinearForm::default, |wave| {
                 if time == a || time == b {
                     return LinearForm::default();
                 }
-                if let Some(means) = &self.storage_means[r] {
-                    return shared_correction(wave, &means[cell], [a, b], time, samples);
-                }
                 let mean = wave.integral(a, b).scaled(1. / (b - a));
                 correction(wave, &mean, a, time)
             })
     }
+}
 
+impl Routing {
     /// Storage within each step, as changes from the straight line between the
     /// volumes at its ends. `add` receives the reservoir, the step, the place
-    /// in it from 0 to 1 and the change of every inner Bernstein coefficient.
-    /// The storage curve lies between the least and greatest of them.
+    /// in it from 0 to 1 and the change of each Bernstein coefficient between
+    /// arrival knots. Storage at the knots is already bounded by the master.
     pub(crate) fn storage_control_points(
         &self,
         layout: &HydraulicLayout,
-        routing: &Routing,
         deadline: Deadline,
         mut add: impl FnMut(usize, usize, f64, &LinearForm),
     ) -> Result<(), Error> {
-        for (r, wave) in self.reservoir.iter().enumerate() {
+        for (r, (wave, paths)) in self
+            .paths
+            .reservoir
+            .iter()
+            .zip(&self.storage_shape)
+            .enumerate()
+        {
             let Some(wave) = wave else {
                 continue;
             };
-            for (t, w) in layout.node(r).grid.windows(2).enumerate() {
+            for (t, (w, samples)) in layout.node(r).grid.windows(2).zip(paths).enumerate() {
                 deadline.check()?;
                 let [a, b] = [w[0], w[1]];
-                let samples = &routing.storage_shape[r][t];
-                if self.storage_means[r].is_some() {
-                    shared_control_points(wave, [a, b], samples, |f, volume| add(r, t, f, volume));
-                    continue;
-                }
-                let mean = wave.integral(a, b).scaled(1. / (b - a));
-                let mut left = a;
-                for right in interior_knots(wave, a, b).iter().copied().chain([b]) {
-                    let rates = wave.coefficients_on(left, right);
+                let fraction = |time| (time - a) / (b - a);
+                let mut end = &samples[0].1;
+                let mut samples = samples.iter().skip(1).peekable();
+                for ([left, right], rates) in pieces(wave, a, b) {
+                    let begin = end;
+                    while let Some((_, volume)) = samples.next_if(|(f, _)| *f <= fraction(right)) {
+                        end = volume;
+                    }
                     let n = rates.len();
                     let dt = (right - left) * 3600. / n as f64;
-                    let mut volume = correction(wave, &mean, a, left);
-                    for (i, rate) in rates.iter().enumerate() {
-                        volume.add_scaled(rate, dt);
-                        volume.add_scaled(&mean, -dt);
-                        let f = (left - a + (right - left) * (i + 1) as f64 / n as f64) / (b - a);
-                        if f < 1. {
-                            add(r, t, f, &volume);
-                        }
+                    let mut total = LinearForm::default();
+                    for rate in &rates {
+                        total.add_scaled(rate, dt);
                     }
-                    left = right;
+                    // Only the local arrival shape departs from the chord.
+                    let mut partial = LinearForm::default();
+                    for (i, rate) in rates.iter().take(n - 1).enumerate() {
+                        partial.add_scaled(rate, dt);
+                        let f = (i + 1) as f64 / n as f64;
+                        let mut volume = partial.clone();
+                        volume.add_scaled(&total, -f);
+                        volume.add_scaled(begin, 1. - f);
+                        volume.add_scaled(end, f);
+                        add(r, t, fraction(left + (right - left) * f), &volume);
+                    }
                 }
             }
         }
         Ok(())
     }
+}
 
+impl RiverPaths {
     pub(super) fn storage_paths(
         &self,
         layout: &HydraulicLayout,
@@ -781,69 +778,6 @@ impl RiverPaths {
     }
 }
 
-/// An operating point from another hydraulic group can fall between the
-/// stored samples. Extend the closest preceding integral instead of expanding
-/// the arrival history from the beginning of this cell again.
-fn shared_correction(
-    wave: &RiverWave,
-    mean: &LinearForm,
-    [a, b]: [f64; 2],
-    time: f64,
-    samples: &[(f64, LinearForm)],
-) -> LinearForm {
-    let f = (time - a) / (b - a);
-    let i = samples.partition_point(|(x, _)| *x <= f);
-    let (x, prefix) = &samples[i.saturating_sub(1)];
-    let left = a + *x * (b - a);
-    let mut volume = prefix.clone();
-    volume.add_scaled(&correction(wave, mean, left, time), 1.);
-    volume
-}
-
-/// A Bernstein coefficient of integrated inflow differs from the chord
-/// between the piece endpoints only by the local shape of the arrival rate.
-/// Reuse the stored endpoint corrections instead of expanding the prefix.
-fn shared_control_points(
-    wave: &RiverWave,
-    [a, b]: [f64; 2],
-    samples: &[(f64, LinearForm)],
-    mut add: impl FnMut(f64, &LinearForm),
-) {
-    let fraction = |time| (time - a) / (b - a);
-    let mut begin = &samples[0].1;
-    let mut end = begin;
-    let mut samples = samples.iter().skip(1).peekable();
-    let mut left = a;
-    for right in interior_knots(wave, a, b).iter().copied().chain([b]) {
-        let f = fraction(right);
-        while let Some((_, volume)) = samples.next_if(|(time, _)| *time <= f) {
-            end = volume;
-        }
-        let rates = wave.coefficients_on(left, right);
-        let count = rates.len();
-        let scale = (right - left) * 3600. / count as f64;
-        let mut full = LinearForm::default();
-        for rate in &rates {
-            full.add_scaled(rate, scale);
-        }
-        let mut partial = LinearForm::default();
-        for (i, rate) in rates.iter().take(count - 1).enumerate() {
-            partial.add_scaled(rate, scale);
-            let part = (i + 1) as f64 / count as f64;
-            let mut volume = partial.clone();
-            volume.add_scaled(&full, -part);
-            volume.add_scaled(begin, 1. - part);
-            volume.add_scaled(end, part);
-            add(fraction(left + (right - left) * part), &volume);
-        }
-        if f < 1. {
-            add(f, end);
-        }
-        begin = end;
-        left = right;
-    }
-}
-
 fn derivative(coefficients: &[f64]) -> Vec<f64> {
     // Positive degree factor is unnecessary for the roots.
     coefficients.windows(2).map(|w| w[1] - w[0]).collect()
@@ -933,7 +867,6 @@ mod tests {
             columns.len(),
             &mut transfers,
         );
-        assert!(transfers.len() > 1, "exercise a prefix anchor too");
         for transfer in transfers {
             let TransferEquation::Linear { flow, .. } = transfer else {
                 unreachable!();
@@ -943,33 +876,6 @@ mod tests {
         for (time, volume) in &samples {
             let exact = correction(&wave, &mean, a, *time).value(&columns);
             assert!((volume.value(&columns) - exact).abs() < 1e-8);
-        }
-        for pair in samples.windows(2) {
-            let time = (pair[0].0 + 2. * pair[1].0) / 3.;
-            let anchored = shared_correction(&wave, &lifted, [a, b], time, &samples);
-            let exact = correction(&wave, &mean, a, time);
-            assert!((anchored.value(&columns) - exact.value(&columns)).abs() < 1e-8);
-        }
-
-        let mut coefficients = vec![0.];
-        shared_control_points(&wave, [a, b], &samples, |_, row| {
-            coefficients.push(row.value(&columns));
-        });
-        coefficients.push(0.);
-        for (piece, values) in wave
-            .knots()
-            .iter()
-            .copied()
-            .take_while(|t| *t < b)
-            .chain([b])
-            .collect::<Vec<_>>()
-            .windows(2)
-            .zip(coefficients.windows(3).step_by(2))
-        {
-            let middle = (piece[0] + piece[1]) / 2.;
-            let integrated = correction(&wave, &mean, a, middle).value(&columns);
-            let quadratic = 0.25 * (values[0] + 2. * values[1] + values[2]);
-            assert!((quadratic - integrated).abs() < 1e-8);
         }
     }
 }

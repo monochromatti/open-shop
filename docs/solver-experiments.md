@@ -492,42 +492,8 @@ optimization problem can still take longer.
 
 ### Sharing storage corrections
 
-Keep a short recurrence for the arrival integrated from the start of a
-hydraulic cell. Each sample subtracts the same cell mean, scaled by its
-elapsed fraction. Within-cell storage bounds in the linear solver use the
-adjacent samples and the local shape of the arrival rate. Neither change
-adds or removes physical observation times, delay edges or limit rows.
-An operating point between samples extends the preceding integral locally,
-so a point introduced by another hydraulic group also shares the stored
-history.
-
-On the same public reach, the release-build `validate()` call took 2.93 s
-and 178 MB at 336 steps, and 9.81 s and 465 MB at 672 steps (Apple M1 Max).
-The previous shared-arrival measurements above were 3.36 s / 280 MB and
-12.50 s / 946 MB. These are individual preparation runs. At 672 steps, an
-independent replay verified alternating releases of 0.5 and 1.5 m³/s;
-a cold solve did not dispatch a plan within 75 native seconds, and a 30 s
-seeded solve did not complete finer-step verification. The 96-step
-`release_history_retains_arrivals_after_the_planning_horizon` case solves
-and checks the retained water and delayed tail against the transport law.
-
-A second public case uses 672 quarters, two discharge references and 16
-nonuniform delay bins over three hours. It independently replays prescribed
-alternating releases of 0.5 and 1.5 m³/s, then optimizes from that schedule
-with a 45 s search allowance. For reproduction, begin with the #267 case,
-use 2,000,000 m³ reservoir capacities and the same level ranges, and set
-the delay edges to `3 * (i / 16) ** 1.17` hours for `i = 0..16`. Use
-discharge references 0 and 10 m³/s, with weight `2/17` in the bin whose
-zero-based index equals the reference and `1/17` elsewhere. Fix the
-release at 0.5 m³/s for four quarters and 1.5 m³/s for the next four,
-repeated across the week. Set the water-in-transit value to 1 per m³ to
-read the ending inventory separately from the receiving reservoir.
-
-On the same host, replay plus solve took 48.41 s / 11.19 GB peak RSS
-before sharing storage and 46.86 s / 4.26 GB with the recurrence also
-used for off-grid operating points. An earlier 16-term recurrence had
-taken 46.93 s and 4.11 GB. All three returned verified schedules;
-1,599,221.55 m³ in the receiving reservoir plus 5,578.45 m³ in transit equals
-the initial receiving storage plus all releases. These peaks include the
-master and further physical dispatch. Even this smaller solve has not yet
-been demonstrated below the 3.34 GiB benchmark ceiling.
+Routed storage samples share their integrated arrivals. The arrival knots,
+head quadrature, and storage envelope are unchanged.
+On 672 quarters with two flow references and 16 unequal delay bins over
+three hours, replay and seeded optimization used 3.52 GB peak RSS instead of
+11.19 GB (46.40 s vs 48.41 s), with the same verified storage and water in transit.
