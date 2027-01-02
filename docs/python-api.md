@@ -229,8 +229,9 @@ A search that fails says why, and the error has the evidence: the `nearest` atte
 steps, when available. What the nearest attempt breaks is a clue, not a proof.
 `case.solve(time_limit="30s", absolute_gap=500)` returns the best verified schedule by the
 wall-clock deadline, including preparation, and can stop early when either requested gap is
-certified. The returned `schedule.stop_reason` says `gap_reached`, `time_limit`, or
-`search_finished`. The last two can return useful schedules without the requested proof.
+certified. The returned `schedule.stop_reason` is a `StopReason` enum member:
+`GAP_REACHED`, `TIME_LIMIT`, or `SEARCH_FINISHED`. The last two can return useful
+schedules without the requested proof. Simulated schedules have no stop reason (`None`).
 
 `schedule.bound` holds for the time steps of the case. A schedule that needs finer steps has
 no `gap` there, and `schedule.find_bound(time_limit="30s")` calculates one on its own steps.

@@ -3,8 +3,6 @@
 from collections.abc import Callable
 from typing import final
 
-from .schedule import StopReason
-
 type Event = tuple[float, str, float | None, bool, str]
 """Seconds, step, objective, whether verified, and all of it as one line."""
 
@@ -27,7 +25,7 @@ def solve(
     start: Solution | None = None,
     shift: float = 0.0,
     progress: Callable[[Event], object] | None = None,
-) -> tuple[Solution, StopReason]: ...
+) -> tuple[Solution, str]: ...
 def check(case: str) -> None: ...
 
 type Cuts = tuple[list[tuple[float, list[tuple[float, float]]]], list[float]]

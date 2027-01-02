@@ -58,7 +58,7 @@ def test_deadline_returns_a_verified_incumbent_without_a_certificate() -> None:
     started = monotonic()
     schedule = case.solve(time_limit="1s", absolute_gap=1e-12, start=seed)
     assert monotonic() - started < 1.4
-    assert schedule.stop_reason == "time_limit"
+    assert schedule.stop_reason is st.StopReason.TIME_LIMIT
     assert schedule.verified
     assert schedule.objective >= seed.objective - 1e-6
     if (bound := schedule.bound) is not None and bound.absolute_gap is not None:

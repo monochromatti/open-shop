@@ -60,7 +60,7 @@ from .quantities import (
     TerminalValue,
     WaterValue,
 )
-from .schedule import Schedule
+from .schedule import Schedule, StopReason
 from .tables import Series
 
 type Expectable = Expected | Worth | FutureIncome
@@ -380,7 +380,7 @@ class Case[T: Time = datetime]:
             if isinstance(error.nearest, _native.Solution):
                 error.nearest = Schedule[T](error.nearest, core)
             raise
-        return Schedule[T](solution, core, stop_reason=reason)
+        return Schedule[T](solution, core, stop_reason=StopReason(reason))
 
     def _start(self, core: CoreCase, start: Schedule[T] | None) -> tuple[Schedule[T] | None, float]:
         earlier = start if start is not None else self._earlier

@@ -170,8 +170,9 @@ match solution.bound.as_ref().map(|bound| bound.gap) {
 In Python, `schedule = case.solve(time_limit="30s", absolute_gap=500)`
 includes case preparation in the wall-clock allowance and returns the best
 independently verified schedule available. Read `schedule.stop_reason`:
-`gap_reached` means the requested gap was certified; `time_limit` means the
-wall-clock allowance expired; `search_finished` means the search ended without
+`StopReason.GAP_REACHED` means the requested gap was certified;
+`StopReason.TIME_LIMIT` means the wall-clock allowance expired;
+`StopReason.SEARCH_FINISHED` means the search ended without
 certifying a requested gap (or no gap was requested). A returned schedule can
 have no bound. If no verified schedule was found, `solve` raises
 `NoSolutionError`; proven infeasibility and invalid input have their own

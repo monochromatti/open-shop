@@ -104,7 +104,7 @@ from .quantities import (
     minimum,
     sum,
 )
-from .schedule import Bound, Income, Outcome, Readable, Schedule, Violation
+from .schedule import Bound, Income, Outcome, Readable, Schedule, StopReason, Violation
 from .tables import Series, Table
 from .watercourse import Watercourse
 
@@ -170,6 +170,7 @@ __all__ = [
     "Series",
     "Sill",
     "Spread",
+    "StopReason",
     "StraumError",
     "Strickler",
     "Table",

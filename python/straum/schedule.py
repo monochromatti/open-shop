@@ -9,9 +9,10 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from enum import StrEnum
 from functools import cached_property
 from itertools import pairwise
-from typing import Literal, TypedDict, cast
+from typing import TypedDict, cast
 
 from . import _native
 from ._clock import Clock, Duration, Time, hours, seconds
@@ -37,7 +38,14 @@ from .tables import Cell, Series, Table
 
 type Readable = Observation[Limit] | AtMost[Limit] | Allocation | Expected
 type Windows = Sequence[tuple[float, float]]
-type StopReason = Literal["gap_reached", "time_limit", "search_finished"]
+
+
+class StopReason(StrEnum):
+    """Why a search returned a verified schedule."""
+
+    GAP_REACHED = "gap_reached"
+    TIME_LIMIT = "time_limit"
+    SEARCH_FINISHED = "search_finished"
 
 
 @dataclass(frozen=True)
@@ -208,7 +216,7 @@ class Schedule[T: Time = datetime]:
 
     @property
     def stop_reason(self) -> StopReason | None:
-        """`gap_reached`, `time_limit` or `search_finished`; None for simulations."""
+        """Why the search stopped; None for simulations and unverified attempts."""
         return self._stop_reason
 
     @cached_property

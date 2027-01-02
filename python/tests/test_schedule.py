@@ -278,6 +278,7 @@ def test_a_failed_search_leaves_its_nearest_attempt() -> None:
 def test_a_search_tells_its_progress() -> None:
     heard: list[op.SearchEvent] = []
     schedule = base.solve(progress=heard.append)
+    assert schedule.stop_reason is op.StopReason.SEARCH_FINISHED
     assert tuple(heard) == schedule.log
     assert any(event.verified for event in heard)
     assert "dispatch" in str(heard[0])
@@ -355,7 +356,7 @@ def test_an_interrupt_during_progress_reaches_the_caller() -> None:
 def test_a_gap_that_is_not_reached_is_reported() -> None:
     schedule = market.case.solve(gap=1e-9, time_limit="3s")
     assert schedule.verified and schedule.log
-    assert schedule.stop_reason != "gap_reached"
+    assert schedule.stop_reason is not op.StopReason.GAP_REACHED
     if (bound := schedule.bound) is not None:
         assert bound.gap is not None and 1e-9 < bound.gap < 1
         assert bound.upper > 1000

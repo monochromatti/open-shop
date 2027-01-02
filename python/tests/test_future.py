@@ -49,7 +49,7 @@ def certain(*prices: float) -> op.Outlook:
 
 def test_solve_returns_a_schedule_and_the_requested_certificate() -> None:
     schedule = hours_from(0, 3).expect({price: [30.0, 90.0, 60.0]}).solve(absolute_gap=0.05)
-    assert schedule.stop_reason == "gap_reached"
+    assert schedule.stop_reason is op.StopReason.GAP_REACHED
     assert schedule.verified
     bound = schedule.bound
     assert bound is not None and bound.absolute_gap is not None
