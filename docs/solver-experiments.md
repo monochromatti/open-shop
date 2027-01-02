@@ -489,3 +489,21 @@ lifting, so structural dumps need not match: check the original arrival rows
 at fixed releases, the water balance, and the verified dispatches. These
 measurements cover preparation; constructing and solving the resulting
 optimization problem can still take longer.
+
+### Sharing storage corrections
+
+Keep a short recurrence for the arrival integrated from the start of a
+hydraulic cell. Each sample subtracts the same cell mean, scaled by its
+elapsed fraction. Within-cell storage bounds in the linear solver use the
+adjacent samples and the local shape of the arrival rate. Neither change
+adds or removes physical observation times, delay edges or limit rows.
+
+On the same public reach, the release-build `validate()` call took 2.93 s
+and 178 MB at 336 steps, and 9.81 s and 465 MB at 672 steps (Apple M1 Max).
+The previous shared-arrival measurements above were 3.36 s / 280 MB and
+12.50 s / 946 MB. These are individual preparation runs. At 672 steps, an
+independent replay verified alternating releases of 0.5 and 1.5 m³/s;
+a cold solve did not dispatch a plan within 75 native seconds, and a 30 s
+seeded solve did not complete finer-step verification. The 96-step
+`release_history_retains_arrivals_after_the_planning_horizon` case solves
+and checks the retained water and delayed tail against the transport law.
