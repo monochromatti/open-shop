@@ -1,9 +1,7 @@
 """Synthetic watercourses for benchmarks, as native case JSON.
 
-`CASES` maps a name to a function of the horizon in whole hours. All cases use
-the same hourly prices with two daily harmonics (EUR/MWh, mean 60). Most cases
-use constant inflows; `mixed-valley` has varying inflows and a flow-dependent
-river delay. Volumes are in m³, levels in m, flows in m³/s, delays in hours.
+`CASES` maps a name to a function of the horizon in whole hours. Prices are in
+EUR/MWh, volumes in m³, levels in m, flows in m³/s, and delays in hours.
 
 Water left at the end is worth what it can still produce at the mean price:
 9.81 * head * efficiency / 3600 kWh/m³ for every plant below the reservoir.
@@ -373,6 +371,42 @@ def mixed_valley(hours):
     )
 
 
+def operating_case(name, hours):
+    """Extend a short quarter-hour fixture without repeating its initial state."""
+    data = json.loads((DATA / "operating" / f"{name}.json").read_text())
+    data["grid"] = [step / 4 for step in range(4 * hours + 1)]
+    data["prices"] = prices(hours)
+    # Weekends are cheaper; the second week has a different price level.
+    data["prices"]["values"] = [
+        price - (16 if hour // 24 % 7 >= 5 else 0) + 4 * (hour // 168)
+        for hour, price in enumerate(data["prices"]["values"])
+    ]
+    if name == "forked_headrace":
+        data["limits"][0]["max"] = weekly_events(hours, [(0, 1), (18.25, 0), (22.75, 1)])
+    else:
+        upper, lower = data["system"]["reservoirs"]
+        upper["inflow"] = weekly_events(hours, [(0, 4), (0.75, 26), (6.5, 7), (42, 4)])
+        lower["inflow"] = weekly_events(hours, [(0, 2), (1.5, 3), (18.25, 2)])
+    return data
+
+
+def weekly_events(hours, events):
+    changes = [
+        (week + offset, value)
+        for week in range(0, hours, 168)
+        for offset, value in events
+        if week + offset < hours
+    ]
+    times, values = zip(*changes)
+    return {"times": list(times), "values": list(values)}
+
+
+QUARTER_HOUR_CASES = {
+    "forked-headrace": lambda hours: operating_case("forked_headrace", hours),
+    "routed-cascade": lambda hours: operating_case("routed_cascade", hours),
+}
+
+
 CASES = {
     "fixed": cascade,
     "distributed": lambda hours: cascade(hours, True),
@@ -383,4 +417,5 @@ CASES = {
     "river-lakes": river_lakes,
     "adjustable-gates": adjustable_gates,
     "mixed-valley": mixed_valley,
+    **QUARTER_HOUR_CASES,
 }

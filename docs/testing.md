@@ -99,9 +99,9 @@ python3 scripts/benchmark.py /tmp/baseline/schedule /tmp/candidate/schedule \
   --input /tmp/tokke/tokke_vinje_168h.json > /tmp/comparison.jsonl
 ```
 
-The script generates hourly 24, 168 and 336 hour cases from
-[`scripts/watercourses.py`](../scripts/watercourses.py), with two daily price
-harmonics (and constant inflows, except `mixed-valley`):
+The script generates 24, 168 and 336 hour cases from
+[`scripts/watercourses.py`](../scripts/watercourses.py). By default it runs the
+hourly cases. Select either quarter-hour case explicitly with `--watercourse`.
 
 | Name | Watercourse |
 | --- | --- |
@@ -113,6 +113,8 @@ harmonics (and constant inflows, except `mixed-valley`):
 | `river-lakes` | Three lakes in series, joined by delayed rivers, four units |
 | `adjustable-gates` | Two lakes feeding two units through continuously adjustable gates |
 | `mixed-valley` | Pressure tunnels, a river whose travel time shortens with flow, and varying inflows |
+| `forked-headrace` | Two stations share a lossy headrace; the main unit has a hill table and scheduled outages |
+| `routed-cascade` | A storm drives an ungated spill crest and a flow-dependent delay of up to three days, with water already in transit and a receiving-level ramp limit |
 
 Pass `--watercourse NAME`, repeated as needed, to run only some of them.
 The script also accepts other JSON inputs. Pass an empty `--hours` list to run
@@ -123,6 +125,8 @@ submerged two-reservoir cascade, a reservoir outlet into a dispersed reach with
 pre-horizon release, and a reversible pump/turbine with a listed-position gate.
 `tests/integration/parity_fixtures.rs` checks their water balances, reach
 inventory and objective from the schedule arrays.
+The short operating fixtures in `examples/data/operating` also check shared
+head loss, outage enforcement, and spill water that arrives or remains in transit.
 
 Every record carries an `outcome`: `verified`, `replay_failure` (a schedule that
 fails validation or replay) or `expired_unverified`, with `first_verified_seconds`

@@ -13,11 +13,11 @@ process.
 import argparse
 import json
 import re
-from pathlib import Path
 import subprocess
 import time
+from pathlib import Path
 
-from watercourses import CASES
+from watercourses import CASES, QUARTER_HOUR_CASES
 
 
 def classify(schedule):
@@ -108,7 +108,7 @@ def main():
         "--watercourse",
         action="append",
         choices=CASES,
-        help="synthetic watercourse to run; repeat for several, default all",
+        help="synthetic watercourse to run; repeat for several, default hourly cases only",
     )
     parser.add_argument("--seconds", type=float, default=30)
     parser.add_argument("--repeat", type=int, default=1)
@@ -123,8 +123,9 @@ def main():
         cases += sorted(
             (Path(__file__).resolve().parents[1] / "examples/data/parity").glob("*.json")
         )
+    watercourses = args.watercourse or [name for name in CASES if name not in QUARTER_HOUR_CASES]
     for hours in args.hours:
-        for kind in args.watercourse or CASES:
+        for kind in watercourses:
             path = args.output / f"{kind}-{hours}.json"
             path.write_text(json.dumps(CASES[kind](hours)))
             cases.append(path)

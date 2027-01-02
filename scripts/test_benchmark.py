@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from benchmark import classify, first_verified, parse_bounded  # noqa: E402
-from watercourses import CASES  # noqa: E402
+from benchmark import classify, first_verified, parse_bounded
+from watercourses import CASES, QUARTER_HOUR_CASES
 
 
 class Outcomes(unittest.TestCase):
@@ -53,15 +53,21 @@ class Watercourses(unittest.TestCase):
             with self.subTest(name=name):
                 case = build(48)
                 system = case["system"]
-                self.assertEqual(case["grid"], list(range(49)))
+                steps_per_hour = 4 if name in QUARTER_HOUR_CASES else 1
+                self.assertEqual(
+                    case["grid"], [step / steps_per_hour for step in range(48 * steps_per_hour + 1)]
+                )
                 self.assertEqual(len(case["prices"]["values"]), 48)
                 lakes = {r["name"]: r for r in system["reservoirs"]}
                 for lake in lakes.values():
                     self.assertLessEqual(lake["storage"]["min"], lake["initial_storage"])
                     self.assertLessEqual(lake["initial_storage"], lake["storage"]["max"])
                     if isinstance(lake.get("inflow"), dict):
-                        self.assertEqual(lake["inflow"]["times"], list(range(48)))
-                        self.assertEqual(len(lake["inflow"]["values"]), 48)
+                        times = lake["inflow"]["times"]
+                        self.assertEqual(times[0], 0)
+                        self.assertLess(times[-1], case["grid"][-1])
+                        self.assertEqual(times, sorted(set(times)))
+                        self.assertEqual(len(lake["inflow"]["values"]), len(times))
                 plants = {p["name"] for p in system["plants"]}
                 rivers = {r["name"] for r in system.get("rivers", [])}
                 self.assertTrue(all(u["plant"] in plants for u in system["units"]))
@@ -72,6 +78,24 @@ class Watercourses(unittest.TestCase):
                         if "discharge_river" in p
                     )
                 )
+
+    def test_forked_headrace_has_an_outage_in_each_week_on_the_control_grid(self):
+        case = CASES["forked-headrace"](336)
+        availability = case["limits"][0]["max"]
+        outages = [
+            (start, end)
+            for start, end, available in zip(
+                availability["times"], availability["times"][1:], availability["values"]
+            )
+            if not available
+        ]
+        self.assertEqual(len(outages), 2)
+        for week, (start, end) in enumerate(outages):
+            self.assertIn(start, case["grid"])
+            self.assertIn(end, case["grid"])
+            self.assertLess(week * 168, start)
+            self.assertLess(start, end)
+            self.assertLess(end, (week + 1) * 168)
 
     def test_only_the_stress_case_has_a_tiny_forebay(self):
         def seconds(name):
