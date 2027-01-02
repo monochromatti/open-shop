@@ -497,6 +497,9 @@ hydraulic cell. Each sample subtracts the same cell mean, scaled by its
 elapsed fraction. Within-cell storage bounds in the linear solver use the
 adjacent samples and the local shape of the arrival rate. Neither change
 adds or removes physical observation times, delay edges or limit rows.
+An operating point between samples extends the preceding integral locally,
+so a point introduced by another hydraulic group also shares the stored
+history.
 
 On the same public reach, the release-build `validate()` call took 2.93 s
 and 178 MB at 336 steps, and 9.81 s and 465 MB at 672 steps (Apple M1 Max).

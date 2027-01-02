@@ -25,7 +25,7 @@ pub(crate) struct RiverPaths {
     /// Inlet wave before a flow-dependent response projects it to held rates.
     inlet: Vec<Option<RiverWave>>,
     reservoir: Vec<Option<RiverWave>>,
-    shared_storage: Vec<bool>,
+    storage_means: Vec<Option<Vec<LinearForm>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,7 +168,7 @@ pub(super) fn build(
     let mut reservoir_net = Vec::new();
     let mut storage_shape = Vec::new();
     let mut head_rules = Vec::new();
-    let mut shared_storage = Vec::new();
+    let mut storage_means = Vec::new();
     for (r, lake) in system.reservoirs.iter().enumerate() {
         deadline.check()?;
         let inputs: Vec<_> = topology
@@ -189,6 +189,7 @@ pub(super) fn build(
         let mut net = Vec::new();
         let mut path = Vec::new();
         let mut rules = Vec::new();
+        let mut means = share_storage.then(Vec::new);
         let nodes = wave
             .as_ref()
             .filter(|w| w.varies_within_intervals())
@@ -208,8 +209,9 @@ pub(super) fn build(
             let mut mean = wave.as_ref().map_or_else(LinearForm::default, |wave| {
                 wave.integral(a, b).scaled(1. / (b - a))
             });
-            let (observations, rule) = if share_storage {
+            let (observations, rule) = if let Some(means) = &mut means {
                 mean = lift_rate(mean, columns.len, &mut transfers);
+                means.push(mean.clone());
                 shared_storage_samples(
                     wave.as_ref().unwrap(),
                     &mean,
@@ -238,7 +240,7 @@ pub(super) fn build(
         reservoir_net.push(net);
         storage_shape.push(path);
         head_rules.push(rules);
-        shared_storage.push(share_storage);
+        storage_means.push(means);
     }
     let paths = RiverPaths {
         release: waves.into_iter().map(Option::unwrap).collect(),
@@ -246,7 +248,7 @@ pub(super) fn build(
         shared,
         inlet,
         reservoir,
-        shared_storage,
+        storage_means,
     };
     let has_dispersion = system
         .rivers
@@ -422,7 +424,7 @@ fn shared_storage_samples(
 ) -> (Vec<(f64, LinearForm)>, HeadRule) {
     // Short blocks avoid a column for each observation without duplicating long
     // arrival histories. A new anchor depends only on earlier coordinates.
-    const PREFIX_WIDTH: usize = 16;
+    const PREFIX_WIDTH: usize = 8;
     let mut previous = a;
     let mut prefix = LinearForm::default();
     let hours = b - a;
@@ -512,12 +514,22 @@ impl RiverPaths {
     }
 
     /// Storage relative to the chord between hydraulic endpoint volumes.
-    pub(crate) fn storage_correction(&self, r: usize, a: f64, b: f64, time: f64) -> LinearForm {
+    pub(crate) fn storage_correction(
+        &self,
+        r: usize,
+        cell: usize,
+        [a, b]: [f64; 2],
+        time: f64,
+        samples: &[(f64, LinearForm)],
+    ) -> LinearForm {
         self.reservoir[r]
             .as_ref()
             .map_or_else(LinearForm::default, |wave| {
                 if time == a || time == b {
                     return LinearForm::default();
+                }
+                if let Some(means) = &self.storage_means[r] {
+                    return shared_correction(wave, &means[cell], [a, b], time, samples);
                 }
                 let mean = wave.integral(a, b).scaled(1. / (b - a));
                 correction(wave, &mean, a, time)
@@ -543,7 +555,7 @@ impl RiverPaths {
                 deadline.check()?;
                 let [a, b] = [w[0], w[1]];
                 let samples = &routing.storage_shape[r][t];
-                if self.shared_storage[r] {
+                if self.storage_means[r].is_some() {
                     shared_control_points(wave, [a, b], samples, |f, volume| add(r, t, f, volume));
                     continue;
                 }
@@ -769,6 +781,25 @@ impl RiverPaths {
     }
 }
 
+/// An operating point from another hydraulic group can fall between the
+/// stored samples. Extend the closest preceding integral instead of expanding
+/// the arrival history from the beginning of this cell again.
+fn shared_correction(
+    wave: &RiverWave,
+    mean: &LinearForm,
+    [a, b]: [f64; 2],
+    time: f64,
+    samples: &[(f64, LinearForm)],
+) -> LinearForm {
+    let f = (time - a) / (b - a);
+    let i = samples.partition_point(|(x, _)| *x <= f);
+    let (x, prefix) = &samples[i.saturating_sub(1)];
+    let left = a + *x * (b - a);
+    let mut volume = prefix.clone();
+    volume.add_scaled(&correction(wave, mean, left, time), 1.);
+    volume
+}
+
 /// A Bernstein coefficient of integrated inflow differs from the chord
 /// between the piece endpoints only by the local shape of the arrival rate.
 /// Reuse the stored endpoint corrections instead of expanding the prefix.
@@ -779,11 +810,15 @@ fn shared_control_points(
     mut add: impl FnMut(f64, &LinearForm),
 ) {
     let fraction = |time| (time - a) / (b - a);
-    let mut samples = samples.iter();
-    let mut begin = &samples.next().unwrap().1;
+    let mut begin = &samples[0].1;
+    let mut end = begin;
+    let mut samples = samples.iter().skip(1).peekable();
     let mut left = a;
     for right in interior_knots(wave, a, b).iter().copied().chain([b]) {
-        let end = &samples.find(|(f, _)| *f == fraction(right)).unwrap().1;
+        let f = fraction(right);
+        while let Some((_, volume)) = samples.next_if(|(time, _)| *time <= f) {
+            end = volume;
+        }
         let rates = wave.coefficients_on(left, right);
         let count = rates.len();
         let scale = (right - left) * 3600. / count as f64;
@@ -801,8 +836,8 @@ fn shared_control_points(
             volume.add_scaled(end, part);
             add(fraction(left + (right - left) * part), &volume);
         }
-        if right < b {
-            add(fraction(right), end);
+        if f < 1. {
+            add(f, end);
         }
         begin = end;
         left = right;
@@ -908,6 +943,12 @@ mod tests {
         for (time, volume) in &samples {
             let exact = correction(&wave, &mean, a, *time).value(&columns);
             assert!((volume.value(&columns) - exact).abs() < 1e-8);
+        }
+        for pair in samples.windows(2) {
+            let time = (pair[0].0 + 2. * pair[1].0) / 3.;
+            let anchored = shared_correction(&wave, &lifted, [a, b], time, &samples);
+            let exact = correction(&wave, &mean, a, time);
+            assert!((anchored.value(&columns) - exact.value(&columns)).abs() < 1e-8);
         }
 
         let mut coefficients = vec![0.];
