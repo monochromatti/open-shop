@@ -514,9 +514,19 @@ and checks the retained water and delayed tail against the transport law.
 A second public case uses 672 quarters, two discharge references and 16
 nonuniform delay bins over three hours. It independently replays prescribed
 alternating releases of 0.5 and 1.5 m³/s, then optimizes from that schedule
-with a 45 s search allowance. On the same host, the replay plus solve took
-48.41 s / 11.19 GB peak RSS before sharing storage and 46.93 s / 4.11 GB
-with a 16-term storage recurrence. Both returned verified schedules;
+with a 45 s search allowance. For reproduction, begin with the #267 case,
+use 2,000,000 m³ reservoir capacities and the same level ranges, and set
+the delay edges to `3 * (i / 16) ** 1.17` hours for `i = 0..16`. Use
+discharge references 0 and 10 m³/s, with weight `2/17` in the bin whose
+zero-based index equals the reference and `1/17` elsewhere. Fix the
+release at 0.5 m³/s for four quarters and 1.5 m³/s for the next four,
+repeated across the week. Set the water-in-transit value to 1 per m³ to
+read the ending inventory separately from the receiving reservoir.
+
+On the same host, replay plus solve took 48.41 s / 11.19 GB peak RSS
+before sharing storage and 46.86 s / 4.26 GB with the recurrence also
+used for off-grid operating points. An earlier 16-term recurrence had
+taken 46.93 s and 4.11 GB. All three returned verified schedules;
 1,599,221.55 m³ in the receiving reservoir plus 5,578.45 m³ in transit equals
 the initial receiving storage plus all releases. These peaks include the
 master and further physical dispatch. Even this smaller solve has not yet
