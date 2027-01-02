@@ -880,6 +880,32 @@ fn price_start_waits_for_a_profitable_block_and_respects_an_outage() {
     assert!(verified.is_ok());
 }
 
+#[test]
+fn dispatch_repairs_a_price_start_as_the_reservoir_fills() {
+    let mut case = reservoir_case();
+    case.grid = (0..=96).map(|i| f64::from(i) / 4.).collect();
+    case.prices = 100.0.into();
+    case.limits.clear();
+    case.system.reservoirs[0].inflow = 22.0.into();
+    case.system.units[0].power.max = 12.;
+    let problem = PreparedProblem::new(&case).unwrap();
+    let controls = problem.price_start().unwrap();
+    let guessed = problem.reconstruct(&controls).unwrap();
+    assert!(!guessed.validation.feasible);
+
+    let options = SolveOptions {
+        time_limit: 2.,
+        ..Default::default()
+    };
+    let deadline = Deadline::after(std::time::Instant::now(), options.time_limit);
+    let repaired = problem
+        .refine_until(&controls, None, &options, deadline, &mut |_| {})
+        .unwrap();
+    assert!(repaired.is_verified());
+    assert_eq!(repaired.commitment, guessed.commitment);
+    assert!(repaired.unit_flow[0].last().unwrap() < guessed.unit_flow[0].last().unwrap());
+}
+
 /// The bound and the income of the best schedule found, both on the steps of the
 /// case, if a search of half a second believes that every plan earns 0.2% less.
 /// Only the bound can then tell what the best one earns, so a row that cuts it

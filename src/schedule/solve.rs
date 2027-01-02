@@ -154,7 +154,9 @@ impl PreparedProblem<'_> {
                 Search::Cold(seed.map(Box::new))
             }
         };
-        let (mut relaxation, found) = self.search_plans(first, options, goal, trace, None, cold);
+        // A projected schedule can be feasible but no longer worth much after
+        // a price or availability change. Try the current forecasts too.
+        let (mut relaxation, found) = self.search_plans(first, options, goal, trace, None, true);
         best = found.filter(|plan| better(plan, &best)).or(best);
         // The first schedule narrows the volumes that a better one can reach.
         if cold
@@ -327,11 +329,20 @@ impl PreparedProblem<'_> {
                     .stack_size(16 << 20)
                     .spawn_scoped(scope, move || {
                         if let Some(controls) = self.price_start() {
-                            let result = self.warm_start(&controls, None, attempt).and_then(|s| {
-                                self.resolve_controls(s, &controls, &options.time_accuracy, attempt)
-                            });
-                            match result {
-                                Ok(plan) => observe(SearchStep::WarmStart, &plan),
+                            let mut found = |plan: &Schedule| {
+                                if plan.is_verified() {
+                                    observe(SearchStep::WarmStart, plan);
+                                }
+                            };
+                            let mut budget = options.clone();
+                            budget.time_limit = attempt.remaining();
+                            if budget.time_limit <= 0.01 {
+                                return;
+                            }
+                            // Hydraulic dispatch repairs the guessed flows while keeping
+                            // the price-based commitment. It performs independent replay.
+                            match self.refine_until(&controls, None, &budget, attempt, &mut found) {
+                                Ok(plan) => found(&plan),
                                 Err(error) => failed(SearchStep::WarmStart, error),
                             }
                         }

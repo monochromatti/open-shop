@@ -494,13 +494,15 @@ optimization problem can still take longer.
 
 For suitable generating stations, guess a commitment from quarter-hour
 prices, water values, switching costs, and a forward reservoir budget.
-The first relaxation can run while the guess is replayed. The guess is
-retained only if independent replay verifies it, and it does not provide
-an upper bound. A previous schedule still uses the ordinary rolling start
-and projection, with a bounded initial attempt before dispatch takes over.
+While the first relaxation runs, dispatch has a short allowance to repair
+the discharges at that commitment and verify them by independent replay.
+The guess does not provide an upper bound. A previous schedule still uses
+the ordinary rolling projection, with a bounded initial replay. The
+current-forecast guess also runs if that projection verifies: a feasible
+schedule can still be poor after a change in price, inflow or availability.
 
-On a release build on an Apple M1 Max, alternating twice per build on the
-same 672-quarter-hour files gave the following native search results. The
+For the initial replay-only prototype, alternating twice per release build
+on an Apple M1 Max gave these results on the same 672-quarter-hour files. The
 hourly forecasts are held on the finer control grid. First times come from
 the verified search event; wall times include case preparation and return.
 
