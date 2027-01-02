@@ -489,3 +489,12 @@ lifting, so structural dumps need not match: check the original arrival rows
 at fixed releases, the water balance, and the verified dispatches. These
 measurements cover preparation; constructing and solving the resulting
 optimization problem can still take longer.
+
+### Sharing storage corrections
+
+Routed storage samples share integrated arrivals. The solver builds affine rows
+without retaining partial sums and writes coefficients directly into sparse columns.
+Arrival knots, head quadrature, and storage limits are unchanged. On 672 quarters
+with two flow references and 16 unequal delay bins over three hours, replay and
+seeded optimization used 2.39–2.41 GB peak RSS in 46.2 s, down from 11.19 GB in
+48.4 s, with the same verified storage and water in transit.
