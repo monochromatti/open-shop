@@ -10,7 +10,7 @@ use crate::{
     ScheduleTime, SolveOptions, VerifiedSchedule,
     optimization::bound::{Candidate, Goal, Search, Value},
 };
-use std::convert::Infallible;
+use std::{convert::Infallible, time::Instant};
 
 /// What a search starts from: the decisions of an earlier schedule.
 ///
@@ -119,9 +119,12 @@ pub struct SearchBuilder<'p> {
     options: &'p SolveOptions,
     start: Option<Result<Start, Error>>,
     progress: Option<Progress<'p>>,
+    until: Option<Instant>,
+    incumbent: Option<Incumbent<'p>>,
 }
 
 pub(super) type Progress<'p> = Box<dyn FnMut(&SearchEvent) + Send + 'p>;
+pub(super) type Incumbent<'p> = Box<dyn FnMut(&Schedule, &super::SearchLog) + Send + 'p>;
 
 impl<'p> SearchBuilder<'p> {
     pub(super) fn new(problem: &'p PreparedProblem<'p>, options: &'p SolveOptions) -> Self {
@@ -130,6 +133,8 @@ impl<'p> SearchBuilder<'p> {
             options,
             start: None,
             progress: None,
+            until: None,
+            incumbent: None,
         }
     }
 
@@ -157,15 +162,37 @@ impl<'p> SearchBuilder<'p> {
         self
     }
 
+    /// Limit this search to an absolute deadline, even if preparation has
+    /// already used some of the allowance in the options.
+    pub fn until(mut self, deadline: Instant) -> Self {
+        self.until = Some(deadline);
+        self
+    }
+
+    /// Copy a strictly improving, independently verified schedule before search
+    /// continues. The callback runs on a search thread and should return quickly.
+    pub fn incumbent(
+        mut self,
+        incumbent: impl FnMut(&Schedule, &super::SearchLog) + Send + 'p,
+    ) -> Self {
+        self.incumbent = Some(Box::new(incumbent));
+        self
+    }
+
     /// Search until the gap to the upper bound is small enough or the time is
     /// up. A schedule outside the requested gap is returned too, so check
     /// [`Solution::bound`].
     pub fn run(self) -> Result<Solution, SolveError> {
         let Self {
-            problem, options, ..
+            problem,
+            options,
+            start,
+            progress,
+            until,
+            incumbent,
         } = self;
         options.validate()?;
-        let start = self.start.transpose()?;
+        let start = start.transpose()?;
         if let Some(Start { controls, times }) = &start {
             if times
                 .as_ref()
@@ -183,7 +210,7 @@ impl<'p> SearchBuilder<'p> {
                 "ScheduleUnitCommitment requires a starting schedule or controls".into(),
             ));
         }
-        let mut trace = Trace::new(options.time_limit, self.progress);
+        let mut trace = Trace::new(options.time_limit, until, progress, incumbent);
         let found = problem.find_and_bound(start.as_ref(), options, &mut trace);
         trace.log.elapsed = trace.started.elapsed();
         problem.conclude_search(found, options.scope, trace)

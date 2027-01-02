@@ -7,7 +7,12 @@
 
 use pyo3::prelude::*;
 use serde_json::json;
-use std::{collections::BTreeMap, sync::mpsc, thread, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
 use straum::{
     BoundScope, Controls, DayForecast, Error, FailedSearch, FutureError, Limit, Morning,
     ObjectiveBound, Problem, SampledIncome, Schedule, ScheduleCase, SearchEvent, SearchLog,
@@ -56,7 +61,7 @@ fn events(log: &SearchLog) -> Vec<Event> {
 }
 
 /// What a failed search leaves behind, as the arguments of an exception.
-fn raise_failed(problem: Problem<'static>, error: SolveError) -> PyErr {
+fn raise_failed(problem: Arc<Problem<'static>>, error: SolveError) -> PyErr {
     let message = error.to_string();
     let evidence = |search: Box<FailedSearch>| {
         let FailedSearch {
@@ -136,7 +141,7 @@ type Measured = (Vec<(f64, f64)>, Vec<f64>);
 /// A schedule with the problem that it solves.
 #[pyclass(frozen, module = "straum._native")]
 struct Solution {
-    problem: Problem<'static>,
+    problem: Arc<Problem<'static>>,
     schedule: Schedule,
     /// Or why there is none.
     bound: Result<ObjectiveBound, String>,
@@ -284,7 +289,7 @@ fn solve(
     let start = start.transpose().map_err(raise)?;
     let watching = progress.is_some();
     let work = move |sender: &mpsc::Sender<Message<Result<_, Error>>>| {
-        let problem = Problem::from_owned(case)?;
+        let problem = Arc::new(Problem::from_owned(case)?);
         let mut search = problem.search(&options);
         if let Some(start) = start {
             search = search.start(start);
@@ -305,6 +310,134 @@ fn solve(
             log: solution.log,
         }),
         Err(error) => Err(raise_failed(problem, error)),
+    }
+}
+
+/// Return a verified incumbent at the wall deadline without waiting for a
+/// native solver call to unwind. The solver itself receives the same deadline.
+#[pyfunction]
+#[pyo3(signature = (case, *, seconds, gap, absolute_gap, accuracy, start, shift))]
+#[allow(clippy::too_many_arguments)]
+fn solve_until(
+    py: Python<'_>,
+    case: String,
+    seconds: f64,
+    gap: Option<f64>,
+    absolute_gap: Option<f64>,
+    accuracy: Option<&str>,
+    start: Option<Py<Solution>>,
+    shift: f64,
+) -> PyResult<(Option<Solution>, &'static str)> {
+    if seconds <= 0. {
+        return Ok((None, "time_limit"));
+    }
+    let allowance = Duration::try_from_secs_f64(seconds)
+        .map_err(|_| InputError::new_err("time limit must be finite and positive"))?;
+    let end = Instant::now()
+        .checked_add(allowance)
+        .ok_or_else(|| InputError::new_err("time limit is too large"))?;
+    let options = options(seconds, gap, absolute_gap, accuracy)?;
+    let last = Arc::new(Mutex::new(None::<Solution>));
+    let saved = Arc::clone(&last);
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("straum".into())
+        .stack_size(16 << 20)
+        .spawn(move || {
+            let work = || {
+                let case: ScheduleCase = serde_json::from_str(&case).map_err(malformed)?;
+                let start = start
+                    .as_ref()
+                    .map(|s| {
+                        let earlier = s.get();
+                        earlier.problem.start_for(&earlier.schedule, &case, shift)
+                    })
+                    .transpose()
+                    .map_err(raise)?;
+                let problem = match Problem::from_owned_before(case, end) {
+                    Ok(problem) => Arc::new(problem),
+                    Err(Error::TimeLimit) => return Ok((None, "time_limit")),
+                    Err(error) => return Err(raise(error)),
+                };
+                let mut search = problem
+                    .search(&options)
+                    .until(end)
+                    .incumbent(|schedule, log| {
+                        let incumbent = Solution {
+                            problem: Arc::clone(&problem),
+                            schedule: schedule.clone(),
+                            bound: Err(
+                                "the search had not returned its upper bound at the deadline"
+                                    .into(),
+                            ),
+                            log: log.clone(),
+                        };
+                        if Instant::now() < end {
+                            let old = saved.lock().unwrap().replace(incumbent);
+                            drop(old);
+                        }
+                    });
+                if let Some(start) = start {
+                    search = search.start(start);
+                }
+                match search.run() {
+                    Ok(solution) => {
+                        let reached = solution
+                            .bound
+                            .as_ref()
+                            .ok()
+                            .and_then(|b| b.gap)
+                            .is_some_and(|g| {
+                                gap.is_some_and(|asked| g.relative <= asked)
+                                    || absolute_gap.is_some_and(|asked| g.absolute <= asked)
+                            });
+                        let reason = if reached {
+                            "gap_reached"
+                        } else if Instant::now() >= end {
+                            "time_limit"
+                        } else {
+                            "search_finished"
+                        };
+                        Ok((
+                            Some(Solution {
+                                problem,
+                                schedule: solution.schedule.into_inner(),
+                                bound: solution.bound,
+                                log: solution.log,
+                            }),
+                            reason,
+                        ))
+                    }
+                    Err(SolveError::NoSolution(search)) if search.out_of_time => {
+                        Ok((None, "time_limit"))
+                    }
+                    Err(error) => Err(raise_failed(problem, error)),
+                }
+            };
+            let result = work();
+            if Instant::now() < end {
+                let _ = send.send(result);
+            }
+        })?;
+    let receive = Mutex::new(receive);
+    loop {
+        let remaining = end.saturating_duration_since(Instant::now());
+        let reply = py.detach(|| {
+            receive
+                .lock()
+                .unwrap()
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+        });
+        match reply {
+            Ok(result) => return result,
+            Err(_) if Instant::now() >= end => {
+                return Ok((last.lock().unwrap().take(), "time_limit"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(NumericalError::new_err("the solver stopped unexpectedly"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => py.check_signals()?,
+        }
     }
 }
 
@@ -549,7 +682,7 @@ fn simulate(py: Python<'_>, case: &str, controls: &str) -> PyResult<Solution> {
         let schedule = problem.reconstruct(&controls)?;
         let checked = problem.verify(&schedule, &TimeAccuracy::default())?;
         Ok(Solution {
-            problem,
+            problem: Arc::new(problem),
             schedule: checked.map_or_else(|broken| broken.schedule, |s| s.into_inner()),
             bound: Err("a simulation has no bound".into()),
             log: SearchLog::default(),
@@ -569,6 +702,6 @@ mod _native {
     #[pymodule_export]
     use super::{
         Forecast, Outlook, Persistence, Solution, StorageSamples, check, circle, simulate, solve,
-        value_future,
+        solve_until, value_future,
     };
 }

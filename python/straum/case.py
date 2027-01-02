@@ -6,11 +6,14 @@ import html
 import json
 import math
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future, wait
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from itertools import pairwise
 from numbers import Real
-from typing import Self, cast
+from threading import Thread
+from time import monotonic
+from typing import Literal, Self, cast
 
 from . import _native
 from ._clock import Clock, Duration, Time, moment, seconds, times
@@ -75,6 +78,16 @@ class Accuracy:
     level: float = 1e-2
     """m."""
     relative_objective: float = 1e-3
+
+
+@dataclass(frozen=True)
+class SolveResult[T: Time = datetime]:
+    """The best verified schedule and why the solve stopped."""
+
+    schedule: Schedule[T] | None
+    """None when the deadline passed without a verified schedule."""
+    reason: Literal["gap_reached", "time_limit", "search_finished"]
+    """The search can finish without satisfying a gap, for example without a bound."""
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -326,15 +339,7 @@ class Case[T: Time = datetime]:
                 is in the `schedule` of the error.
         """
         case, core = self._for_core()
-        earlier = start if start is not None else self._earlier
-        shift = 0.0
-        if earlier is not None:
-            if (earlier._clock.origin is None) != (core.expected.clock.origin is None):
-                raise InputError(
-                    "the starting schedule and the case must use the same kind of time"
-                )
-            if earlier._clock.origin is not None:
-                shift = core.expected.clock.hours(earlier._clock.origin)
+        earlier, shift = self._start(core, start)
         try:
             solution = _native.solve(
                 json.dumps(case),
@@ -371,6 +376,79 @@ class Case[T: Time = datetime]:
                 message = f"objective gap {found}, or {amount} in all, exceeds requested {asked}"
                 raise GapNotReachedError(message, schedule)
         return schedule
+
+    def solve_until(
+        self,
+        *,
+        time_limit: Duration = "60s",
+        gap: float | None = None,
+        absolute_gap: float | None = None,
+        accuracy: Accuracy | None = None,
+        start: Schedule[T] | None = None,
+    ) -> SolveResult[T]:
+        """Return at a certified gap or the end-to-end wall-clock deadline.
+
+        The budget includes preparing the case. If it expires first, return the
+        best independently verified schedule available, whether or not it has a
+        bound. No schedule at the deadline is not proof of infeasibility. Invalid
+        input and proven infeasibility raise the same errors as :meth:`solve`.
+        The caller need not wait for a native call to unwind after the deadline.
+        """
+        entered = monotonic()
+        allowance = seconds(time_limit)
+        if not math.isfinite(allowance) or allowance <= 0:
+            raise InputError("time limit must be finite and positive")
+        deadline = entered + allowance
+        prepared: Future[tuple[str, CoreCase, Schedule[T] | None, float, str | None] | None] = (
+            Future()
+        )
+
+        def prepare() -> None:
+            try:
+                case, core = self._for_core()
+                earlier, shift = self._start(core, start)
+                encoded_accuracy = json.dumps(asdict(accuracy)) if accuracy is not None else None
+                # The one-shot C encoder can hold the GIL for a large case's
+                # entire encoding. Stream chunks and check the same cutoff.
+                chunks = []
+                for i, chunk in enumerate(json.JSONEncoder().iterencode(case)):
+                    if i % 1024 == 0 and monotonic() >= deadline:
+                        prepared.set_result(None)
+                        return
+                    chunks.append(chunk)
+                prepared.set_result(("".join(chunks), core, earlier, shift, encoded_accuracy))
+            except BaseException as error:
+                prepared.set_exception(error)
+
+        Thread(target=prepare, name="straum-case", daemon=True).start()
+        if not wait([prepared], timeout=max(0.0, deadline - monotonic())).done:
+            return SolveResult(None, "time_limit")
+        encoding = prepared.result()
+        if encoding is None or monotonic() >= deadline:
+            return SolveResult(None, "time_limit")
+        case, core, earlier, shift, encoded_accuracy = encoding
+        solution, reason = _native.solve_until(
+            case,
+            seconds=deadline - monotonic(),
+            gap=gap,
+            absolute_gap=absolute_gap,
+            accuracy=encoded_accuracy,
+            start=earlier._solution if earlier is not None else None,
+            shift=shift,
+        )
+        return SolveResult(Schedule[T](solution, core) if solution is not None else None, reason)
+
+    def _start(self, core: CoreCase, start: Schedule[T] | None) -> tuple[Schedule[T] | None, float]:
+        earlier = start if start is not None else self._earlier
+        shift = 0.0
+        if earlier is not None:
+            if (earlier._clock.origin is None) != (core.expected.clock.origin is None):
+                raise InputError(
+                    "the starting schedule and the case must use the same kind of time"
+                )
+            if earlier._clock.origin is not None:
+                shift = core.expected.clock.hours(earlier._clock.origin)
+        return earlier, shift
 
     def simulate[D: Decision](self, decisions: Mapping[D, Values]) -> Schedule[T]:
         """Simulate given decisions without optimizing them.

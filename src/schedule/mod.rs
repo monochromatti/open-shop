@@ -16,7 +16,7 @@ use crate::{
     PreparedProblem, RiverReleaseHistory, Schedule, ScheduleCase, SolveOptions, TimeAccuracy,
     TimeIntegrationError, VerifiedSchedule,
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, time::Instant};
 
 pub(crate) mod solution;
 mod solve;
@@ -47,6 +47,15 @@ impl<'a> Problem<'a> {
     /// Like `new`, but the problem owns its case.
     pub fn from_owned(case: ScheduleCase) -> Result<Self, Error> {
         let problem = PreparedProblem::prepare(Cow::Owned(case))?;
+        Ok(Self { problem })
+    }
+
+    /// Like [`Self::from_owned`], but stop preparation at a shared deadline.
+    pub fn from_owned_before(case: ScheduleCase, deadline: Instant) -> Result<Self, Error> {
+        let problem = PreparedProblem::prepare_before(
+            Cow::Owned(case),
+            crate::deadline::Deadline::at(deadline),
+        )?;
         Ok(Self { problem })
     }
 

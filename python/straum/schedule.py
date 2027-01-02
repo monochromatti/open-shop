@@ -201,8 +201,11 @@ class Schedule[T: Time = datetime]:
         self._expected = case.expected
         self._past = case.past
         self._limits = case.limits
-        self._summary = cast(_Summary, json.loads(solution.summary()))
         self._read: dict[tuple[object, str], tuple[Windows, Sequence[float]]] = {}
+
+    @cached_property
+    def _summary(self) -> _Summary:
+        return cast(_Summary, json.loads(self._solution.summary()))
 
     @property
     def _clock(self) -> Clock:

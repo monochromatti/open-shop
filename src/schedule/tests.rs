@@ -975,7 +975,7 @@ fn a_verified_schedule_is_a_solution_whatever_became_of_the_bound() {
             schedule: schedule.cloned(),
             relaxation: Err(error),
         };
-        let trace = Trace::new(options.time_limit, None);
+        let trace = Trace::new(options.time_limit, None, None, None);
         problem
             .problem
             .conclude_search(Ok(found), options.scope, trace)
