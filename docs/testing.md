@@ -100,8 +100,8 @@ python3 scripts/benchmark.py /tmp/baseline/schedule /tmp/candidate/schedule \
 ```
 
 The script generates 24, 168 and 336 hour cases from
-[`scripts/watercourses.py`](../scripts/watercourses.py). The last two use
-quarter-hour controls; the others use hourly controls.
+[`scripts/watercourses.py`](../scripts/watercourses.py). By default it runs the
+hourly cases. Select either quarter-hour case explicitly with `--watercourse`.
 
 | Name | Watercourse |
 | --- | --- |
