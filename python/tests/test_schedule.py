@@ -1,7 +1,6 @@
 """Reading, simulating and bounding schedules, and what errors say."""
 
 import pickle
-import signal
 from datetime import timedelta
 
 import pytest
@@ -347,14 +346,10 @@ def test_a_period_that_is_dropped_is_not_read(schedule: op.Schedule) -> None:
 
 def test_an_interrupt_during_progress_reaches_the_caller() -> None:
     def interrupt(_: op.SearchEvent) -> None:
-        signal.raise_signal(signal.SIGALRM)
+        raise KeyboardInterrupt
 
-    previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            base.solve(time_limit="3s", progress=interrupt)
-    finally:
-        signal.signal(signal.SIGALRM, previous)
+    with pytest.raises(KeyboardInterrupt):
+        base.solve(time_limit="3s", progress=interrupt)
 
 
 def test_a_gap_that_is_not_reached_is_reported() -> None:
