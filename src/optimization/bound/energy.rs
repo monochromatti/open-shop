@@ -196,11 +196,34 @@ impl<'m> Network<'_, 'm> {
         t: usize,
         terms: &[(usize, usize, f64)],
     ) -> Expr<'m> {
-        let volume = |k: usize| self.path_volume(problem, r, t, k);
         let whole: f64 = terms.iter().map(|&(_, _, weight)| weight).sum();
-        terms.iter().fold(self.zero, |sum, &(left, right, weight)| {
-            sum + (volume(left) + volume(right)) * (weight / whole / 2.)
-        })
+        let terms = terms.iter().map(|&(a, b, weight)| (a, b, weight / whole));
+        let storage = problem.case().system.reservoirs[r].storage;
+        self.path_share(problem, r, t, terms) * (storage.max - storage.min) + storage.min
+    }
+
+    /// Integrate the storage chord and its arrival corrections separately.
+    pub(super) fn path_share(
+        &self,
+        problem: &PreparedProblem<'_>,
+        r: usize,
+        t: usize,
+        terms: impl Iterator<Item = (usize, usize, f64)>,
+    ) -> Expr<'m> {
+        let storage = problem.case().system.reservoirs[r].storage;
+        let range = storage.max - storage.min;
+        let path = &problem.routing.storage_shape[r][t];
+        let (mut before, mut after) = (0., 0.);
+        let mut change = LinearForm::default();
+        for (left, right, weight) in terms {
+            let fraction = (path[left].0 + path[right].0) / 2.;
+            before += weight * (1. - fraction);
+            after += weight * fraction;
+            change.add_scaled(&path[left].1, weight / 2.);
+            change.add_scaled(&path[right].1, weight / 2.);
+        }
+        let chord = self.storage[r][t] * before + self.storage[r][t + 1] * after;
+        linear_expression(&change.scaled(1. / range), self.columns, chord)
     }
 
     /// Volume at point `k` of the path of reservoir `r` over step `t`.
@@ -974,7 +997,7 @@ impl<'a, 'm> Account<'a, 'm> {
         let terms: Vec<_> = rule.terms(path).collect();
         // Rate, its range at every instant, mean head and share of the step.
         let mut pieces: Vec<(LinearForm, Bounds, Head<'m>, f64)> = Vec::new();
-        let mut total = network.zero;
+        let mut total = self.model.affine_builder();
         if matches!(rule, crate::river::HeadRule::Chords) {
             for term in &terms {
                 let &(left, right, weight) = term;
@@ -1008,7 +1031,7 @@ impl<'a, 'm> Account<'a, 'm> {
                 h: h + away * unit,
                 range: Bounds::new(range.min - error, range.max + error),
             };
-            total = total + pressurized * error;
+            total.add_constant(pressurized * error);
             pieces.push((arrivals, rate, head, 1.));
         }
         for (form, bounds, head, weight) in
@@ -1020,7 +1043,10 @@ impl<'a, 'm> Account<'a, 'm> {
             })
         {
             if form.coefficients.is_empty() {
-                total = total + head.h * (form.constant * weight);
+                total.add_term(
+                    form.constant * weight,
+                    head.h.try_affine().expect("affine reservoir head"),
+                );
                 continue;
             }
             let most = greatest(bounds);
@@ -1031,9 +1057,9 @@ impl<'a, 'm> Account<'a, 'm> {
             let span = (most + pad) * high / s;
             let arriving = column(self.model, Bounds::new(-span, span))?;
             self.product(t, arriving * s, (q, bounds), head, Side::Below)?;
-            total = total + arriving * (s * weight);
+            total.add_term(s * weight, arriving.try_affine().expect("affine energy"));
         }
-        Ok(total)
+        Ok(total.build().erase())
     }
 
     /// The units that draw all water of tunnel `e`, in interval `j`.

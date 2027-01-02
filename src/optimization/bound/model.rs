@@ -125,6 +125,8 @@ impl PreparedProblem<'_> {
             && let Some(rough) = cuts.priced(deadline)?
         {
             let known = Some(learn(value, &rough));
+            drop(cuts);
+            drop(model);
             return self.relax(search, deadline, goal, dispatch, known);
         }
         let known_bound = known.as_ref().map(|k| k.upper);
@@ -181,6 +183,8 @@ impl PreparedProblem<'_> {
             && deadline.remaining() > 0.
         {
             let known = Some(learn(value, bound).and(known));
+            drop(cuts);
+            drop(model);
             return self.relax(search, deadline, goal, dispatch, known);
         }
         let mut solver = Scip::new();

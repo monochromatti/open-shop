@@ -492,8 +492,9 @@ optimization problem can still take longer.
 
 ### Sharing storage corrections
 
-Routed storage samples share their integrated arrivals. The arrival knots,
-head quadrature, and storage envelope are unchanged.
-On 672 quarters with two flow references and 16 unequal delay bins over
-three hours, replay and seeded optimization used 3.52 GB peak RSS instead of
-11.19 GB (46.40 s vs 48.41 s), with the same verified storage and water in transit.
+Routed storage samples share integrated arrivals. The solver builds affine rows
+without retaining partial sums and writes coefficients directly into sparse columns.
+Arrival knots, head quadrature, and storage limits are unchanged. On 672 quarters
+with two flow references and 16 unequal delay bins over three hours, replay and
+seeded optimization used 2.39–2.41 GB peak RSS in 46.2 s, down from 11.19 GB in
+48.4 s, with the same verified storage and water in transit.

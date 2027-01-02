@@ -36,10 +36,12 @@ impl Inequality {
 
     /// Add the row to a model, unless it has no terms.
     pub fn add(self, model: &Model) {
-        let terms = self.terms.iter();
-        let terms = terms.map(|&(v, a)| model.variable_handle(v) * a);
-        if let Some(sum) = terms.reduce(|a, b| a + b) {
-            constraint!(model, sum <= self.upper);
+        if !self.terms.is_empty() {
+            let mut sum = model.affine_builder();
+            for (v, a) in self.terms {
+                sum.add_term(a, model.variable_handle(v));
+            }
+            constraint!(model, sum.build() <= self.upper);
         }
     }
 }

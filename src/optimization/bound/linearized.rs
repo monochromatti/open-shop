@@ -83,7 +83,6 @@ use crate::{
     hydraulics::passage::{LossLaw, PassageLaw},
     model::Node,
     numerics::{accuracy::GAP_SHARE, time_grid::TimeDiscretization},
-    optimization::nlp::linear_expression,
 };
 use oximo::{
     expr::{LinearTerms, extract_linear},
@@ -313,8 +312,18 @@ impl<'p> LocalLaws<'p> {
                 }
             }
         }
+        let columns = network
+            .columns
+            .iter()
+            .copied()
+            .map(terms)
+            .collect::<Option<Vec<_>>>()?;
+        let shares = network
+            .storage
+            .iter()
+            .map(|ends| ends.iter().copied().map(terms).collect::<Option<Vec<_>>>())
+            .collect::<Option<Vec<_>>>()?;
         let mut storage = Vec::new();
-        let mut linear = true;
         problem
             .routing
             .storage_control_points(&problem.layout, deadline, |r, t, f, change| {
@@ -322,20 +331,22 @@ impl<'p> LocalLaws<'p> {
                 let limits =
                     problem.data.operating.reservoirs[r].interval_storage[problem.mesh.interval[t]];
                 let range = volume.max - volume.min;
-                let ends = &network.storage[r];
-                let share = ends[t] * (1. - f)
-                    + ends[t + 1] * f
-                    + linear_expression(change, network.columns, network.zero) / range;
-                let Some(share) = terms(share) else {
-                    linear = false;
-                    return;
-                };
-                let limit = |v: f64| (v - volume.min) / range - share.constant;
-                let row = share.coeffs.iter().map(|&(v, a)| (v.index(), a)).collect();
-                storage.push(Row::between(row, limit(limits.min), limit(limits.max)));
+                let offset = volume.min + change.constant;
+                let mut row = Row::between(
+                    vec![],
+                    (limits.min - offset) / range,
+                    (limits.max - offset) / range,
+                );
+                row.add_change(1. - f, &shares[r][t], 0.);
+                row.add_change(f, &shares[r][t + 1], 0.);
+                for (&i, &a) in &change.coefficients {
+                    row.add_change(a / range, &columns[i], 0.);
+                }
+                row.merge();
+                storage.push(row);
             })
             .ok()?;
-        linear.then_some(Self {
+        Some(Self {
             machines,
             storage,
             problem,

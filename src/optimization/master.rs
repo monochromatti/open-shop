@@ -619,8 +619,7 @@ impl<'m> Master<'m> {
                             let state = storage[[node, t]] * (1. - fraction)
                                 + storage[[node, t + 1]] * *fraction
                                 + linear_expression(correction, columns, zero) / range;
-                            constraint!(model, state >= (bounds.min - volume.min) / range);
-                            constraint!(model, state <= (bounds.max - volume.min) / range);
+                            constraint!(model, (bounds.min - volume.min) / range <= state <= (bounds.max - volume.min) / range);
                         }
                     }
                 } else {

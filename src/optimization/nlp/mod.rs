@@ -15,7 +15,10 @@ use crate::optimization::constitutive::{Equation, Nlp};
 use oximo::{
     Model,
     core::{Domain, ObjectiveSense},
-    expr::{ExprArena, ExprId, ExprNode, UnaryOp as OximoUnary, extract_linear, split_linear},
+    expr::{
+        AffineBuilder, ExprArena, ExprId, ExprNode, UnaryOp as OximoUnary, extract_linear,
+        split_linear,
+    },
 };
 use pounce_nl::nl_reader::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp, UnaryOp};
 
@@ -81,9 +84,13 @@ pub(crate) fn linear_expression<'a>(
     columns: &[oximo::expr::Expr<'a>],
     zero: oximo::expr::Expr<'a>,
 ) -> oximo::expr::Expr<'a> {
-    form.coefficients
-        .iter()
-        .fold(zero + form.constant, |sum, (&i, &a)| sum + columns[i] * a)
+    let mut expression = AffineBuilder::with_capacity(zero.arena(), form.coefficients.len() + 1);
+    expression.add_term(1., zero.try_affine().expect("affine starting expression"));
+    expression.add_constant(form.constant);
+    for (&i, &a) in &form.coefficients {
+        expression.add_term(a, columns[i].try_affine().expect("affine discharge"));
+    }
+    expression.build().erase()
 }
 
 #[cfg(test)]

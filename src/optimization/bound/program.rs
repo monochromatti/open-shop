@@ -278,8 +278,8 @@ impl Program {
         }
         let cost: Vec<_> = free.iter().map(|&j| self.cost[j] * width(j)).collect();
         let (lb, ub): (Vec<_>, Vec<_>) = free.iter().map(|_| narrow(0., 1.)).unzip();
-        let equalities = quadratic::matrix(rhs.len(), &equalities).ok()?;
-        let inequalities = quadratic::matrix(lower.len(), &inequalities).ok()?;
+        let equalities = ordered_matrix(rhs.len(), equalities).ok()?;
+        let inequalities = ordered_matrix(lower.len(), inequalities).ok()?;
         let program = Problem::new(CscMatrix::zeros(free.len(), free.len()), cost)
             .equalities(equalities, rhs)
             .inequalities(inequalities, lower, upper)
@@ -344,6 +344,24 @@ impl Program {
         let (least, _) = sum.range(&self.lb, &self.ub);
         (least > sum.upper).then_some(sum)
     }
+}
+
+/// `solve` visits rows in order and each row has at most one term per column.
+/// Move those entries into compressed columns without sorting triplets.
+fn ordered_matrix(nrows: usize, columns: Vec<Vec<(usize, f64)>>) -> Result<CscMatrix, piqp::Error> {
+    let nonzeros = columns.iter().map(Vec::len).sum();
+    let ncols = columns.len();
+    let mut pointers = Vec::with_capacity(ncols + 1);
+    let (mut rows, mut values) = (Vec::with_capacity(nonzeros), Vec::with_capacity(nonzeros));
+    pointers.push(0);
+    for column in columns {
+        for (row, value) in column {
+            rows.push(row);
+            values.push(value);
+        }
+        pointers.push(rows.len());
+    }
+    CscMatrix::new(nrows, ncols, pointers, rows, values)
 }
 
 #[cfg(test)]
