@@ -226,8 +226,12 @@ of the rest.
 
 A search that fails says why, and the error has the evidence: the `nearest` attempt with its
 `violations`, any `upper_bound`, whether the search was `out_of_time`, and the `log` of its
-steps. What the nearest attempt breaks is a clue, not a proof. If a `gap` was asked for and
-not reached, `GapNotReachedError` has the verified `schedule` with its `bound`.
+steps, when available. What the nearest attempt breaks is a clue, not a proof.
+`case.solve(time_limit="30s", absolute_gap=500)` returns the best verified schedule by the
+wall-clock deadline, including preparation, and can stop early when either requested gap is
+certified. The returned `schedule.stop_reason` is a `StopReason` enum member:
+`GAP_REACHED`, `TIME_LIMIT`, or `SEARCH_FINISHED`. The last two can return useful
+schedules without the requested proof. Simulated schedules have no stop reason (`None`).
 
 `schedule.bound` holds for the time steps of the case. A schedule that needs finer steps has
 no `gap` there, and `schedule.find_bound(time_limit="30s")` calculates one on its own steps.
@@ -240,8 +244,8 @@ except op.NoSolutionError as error:
         print(broken)  # pond.storage is 12.4 m³ above its limit at 2026-01-05 07:00:00
 ```
 
-`progress` is called with each step of the search as it finishes, and `schedule.log` keeps
-them.
+`progress` receives search steps on the caller's thread, so the callback should return promptly.
+`schedule.log` keeps the steps available when the schedule is returned.
 
 The power of a pump counts as positive, as its consumption, also in a sum with turbines. A
 sum over all plants is thus what they generate and consume together, and there is no net

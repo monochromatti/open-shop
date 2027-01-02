@@ -6,18 +6,21 @@ import html
 import json
 import math
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future, wait
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from itertools import pairwise
 from numbers import Real
+from threading import Thread
+from time import monotonic
 from typing import Self, cast
 
 from . import _native
 from ._clock import Clock, Duration, Time, moment, seconds, times
 from ._core_case import CoreCase, Decision, Network, levels
 from ._errors import (
-    GapNotReachedError,
     InputError,
+    NoSolutionError,
     SearchError,
     SearchEvent,
     about,
@@ -57,7 +60,7 @@ from .quantities import (
     TerminalValue,
     WaterValue,
 )
-from .schedule import Schedule
+from .schedule import Schedule, StopReason
 from .tables import Series
 
 type Expectable = Expected | Worth | FutureIncome
@@ -295,13 +298,15 @@ class Case[T: Time = datetime]:
     ) -> Schedule[T]:
         """Find a schedule that earns as much as possible.
 
-        The result is verified: an independent simulation on finer time steps
-        keeps every limit.
+        Return the best independently verified schedule found by the deadline.
+        A requested gap can stop the search early, but an unmet gap does not
+        discard a verified schedule. See `Schedule.stop_reason` and `Schedule.bound`.
 
         Args:
-            time_limit: Time for the search. The solver can overrun it a little.
-            gap: Require a bound within this share of the objective, such as 0.02.
-            absolute_gap: Require a bound within this amount, in the currency. It suits a
+            time_limit: Wall-clock allowance, including case preparation, search and
+                verification. Work in progress may unwind after the call returns.
+            gap: Stop when the bound is within this share of the objective, such as 0.02.
+            absolute_gap: Stop when the bound is within this amount, in the currency. It suits a
                 case whose objective can be near zero. With `gap` too, either is enough.
             accuracy: Accuracy of the simulation in time.
             start: Earlier schedule to warm-start from, even when forecasts,
@@ -312,20 +317,72 @@ class Case[T: Time = datetime]:
                 replaces the warm-start schedule while keeping the continued
                 observations and history.
             progress: Called with each step of the search as it finishes, such as
-                `print`. An exception that it raises ends the wait, and the solver
-                thread runs on until its time limit.
+                `print`. A callback runs on the caller's thread and should return
+                promptly. An exception from it ends the wait.
 
         Raises:
             InputError: The case or starting schedule is invalid (for example,
                 mismatched clock types or time zones, or no shared components).
             InfeasibleError: No schedule on the time steps of the case can keep every
                 limit.
-            NoSolutionError: No verified schedule was found. Like the other errors
-                of a search, it has the `nearest` attempt and its violations.
-            GapNotReachedError: The schedule was not shown to be within the gap. It
-                is in the `schedule` of the error.
+            NoSolutionError: No verified schedule was found. It has the nearest
+                attempt and its violations if the search could return them.
         """
-        case, core = self._for_core()
+        entered = monotonic()
+        allowance = seconds(time_limit)
+        if not math.isfinite(allowance) or allowance <= 0:
+            raise InputError("time limit must be finite and positive")
+        deadline = entered + allowance
+        prepared: Future[tuple[str, CoreCase, Schedule[T] | None, float, str | None] | None] = (
+            Future()
+        )
+
+        def prepare() -> None:
+            try:
+                case, core = self._for_core()
+                earlier, shift = self._start(core, start)
+                encoded_accuracy = json.dumps(asdict(accuracy)) if accuracy is not None else None
+                # The one-shot C encoder can hold the GIL for a large case's
+                # entire encoding. Stream chunks and check the same cutoff.
+                chunks = []
+                for i, chunk in enumerate(json.JSONEncoder().iterencode(case)):
+                    if i % 1024 == 0 and monotonic() >= deadline:
+                        prepared.set_result(None)
+                        return
+                    chunks.append(chunk)
+                prepared.set_result(("".join(chunks), core, earlier, shift, encoded_accuracy))
+            except BaseException as error:
+                prepared.set_exception(error)
+
+        Thread(target=prepare, name="straum-case", daemon=True).start()
+        encoding = (
+            prepared.result()
+            if wait([prepared], timeout=max(0.0, deadline - monotonic())).done
+            else None
+        )
+        if encoding is None or monotonic() >= deadline:
+            raise NoSolutionError("time limit reached while preparing the case", out_of_time=True)
+        case, core, earlier, shift, encoded_accuracy = encoding
+        try:
+            solution, reason = _native.solve(
+                case,
+                seconds=deadline - monotonic(),
+                gap=gap,
+                absolute_gap=absolute_gap,
+                accuracy=encoded_accuracy,
+                start=earlier._solution if earlier is not None else None,
+                shift=shift,
+                progress=(lambda event: progress(SearchEvent(*event)))
+                if progress is not None
+                else None,
+            )
+        except SearchError as error:
+            if isinstance(error.nearest, _native.Solution):
+                error.nearest = Schedule[T](error.nearest, core)
+            raise
+        return Schedule[T](solution, core, stop_reason=StopReason(reason))
+
+    def _start(self, core: CoreCase, start: Schedule[T] | None) -> tuple[Schedule[T] | None, float]:
         earlier = start if start is not None else self._earlier
         shift = 0.0
         if earlier is not None:
@@ -335,42 +392,7 @@ class Case[T: Time = datetime]:
                 )
             if earlier._clock.origin is not None:
                 shift = core.expected.clock.hours(earlier._clock.origin)
-        try:
-            solution = _native.solve(
-                json.dumps(case),
-                seconds=seconds(time_limit),
-                gap=gap,
-                absolute_gap=absolute_gap,
-                accuracy=json.dumps(asdict(accuracy)) if accuracy is not None else None,
-                start=earlier._solution if earlier is not None else None,
-                shift=shift,
-                progress=(lambda event: progress(SearchEvent(*event))) if progress else None,
-            )
-        except SearchError as error:
-            if isinstance(error.nearest, _native.Solution):
-                error.nearest = Schedule[T](error.nearest, core)
-            raise
-        schedule = Schedule[T](solution, core)
-        if gap is not None or absolute_gap is not None:
-            if schedule.bound is None:
-                reason = schedule._bound_failure
-                message = f"the gap is unknown, without an upper bound: {reason}"
-                raise GapNotReachedError(message, schedule)
-            found, amount = schedule.bound.gap, schedule.bound.absolute_gap
-            if found is None or amount is None:
-                message = (
-                    "the gap is unknown, as the schedule needs finer time steps than the case: "
-                    "try `find_bound` of the schedule"
-                )
-                raise GapNotReachedError(message, schedule)
-            within = (gap is not None and found <= gap) or (
-                absolute_gap is not None and amount <= absolute_gap
-            )
-            if not within:
-                asked = " or ".join(f"{g}" for g in (gap, absolute_gap) if g is not None)
-                message = f"objective gap {found}, or {amount} in all, exceeds requested {asked}"
-                raise GapNotReachedError(message, schedule)
-        return schedule
+        return earlier, shift
 
     def simulate[D: Decision](self, decisions: Mapping[D, Values]) -> Schedule[T]:
         """Simulate given decisions without optimizing them.

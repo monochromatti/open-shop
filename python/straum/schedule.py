@@ -9,6 +9,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from enum import StrEnum
 from functools import cached_property
 from itertools import pairwise
 from typing import TypedDict, cast
@@ -37,6 +38,14 @@ from .tables import Cell, Series, Table
 
 type Readable = Observation[Limit] | AtMost[Limit] | Allocation | Expected
 type Windows = Sequence[tuple[float, float]]
+
+
+class StopReason(StrEnum):
+    """Why a search returned a verified schedule."""
+
+    GAP_REACHED = "gap_reached"
+    TIME_LIMIT = "time_limit"
+    SEARCH_FINISHED = "search_finished"
 
 
 @dataclass(frozen=True)
@@ -175,7 +184,6 @@ class _Summary(TypedDict):
     verified: bool
     income: _Components
     bound: _Bound | None
-    bound_failure: str | None
     limits: list[_Outcome]
     reserves: dict[str, _Reserve]
 
@@ -194,6 +202,8 @@ class Schedule[T: Time = datetime]:
         self,
         solution: _native.Solution,
         case: CoreCase,
+        *,
+        stop_reason: StopReason | None = None,
     ) -> None:
         self._solution = solution
         self._case = case
@@ -201,8 +211,17 @@ class Schedule[T: Time = datetime]:
         self._expected = case.expected
         self._past = case.past
         self._limits = case.limits
-        self._summary = cast(_Summary, json.loads(solution.summary()))
         self._read: dict[tuple[object, str], tuple[Windows, Sequence[float]]] = {}
+        self._stop_reason = stop_reason
+
+    @property
+    def stop_reason(self) -> StopReason | None:
+        """Why the search stopped; None for simulations and unverified attempts."""
+        return self._stop_reason
+
+    @cached_property
+    def _summary(self) -> _Summary:
+        return cast(_Summary, json.loads(self._solution.summary()))
 
     @property
     def _clock(self) -> Clock:
@@ -277,10 +296,6 @@ class Schedule[T: Time = datetime]:
         """
         found = self._solution.find_bound(seconds(time_limit))
         return Bound(found[0], *(found[1] or (None, None))) if found else None
-
-    @property
-    def _bound_failure(self) -> str | None:
-        return self._summary["bound_failure"]
 
     @cached_property
     def violations(self) -> tuple[Violation[T], ...]:

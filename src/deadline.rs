@@ -9,6 +9,10 @@ pub(crate) struct Deadline {
 }
 
 impl Deadline {
+    pub fn at(end: Instant) -> Self {
+        Self { end: Some(end) }
+    }
+
     pub fn after(start: Instant, seconds: f64) -> Self {
         let end = start.checked_add(Duration::from_secs_f64(seconds));
         Self { end }

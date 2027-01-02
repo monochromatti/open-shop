@@ -31,7 +31,6 @@ Units: m³, m³/s, m, MW, hours, and one currency.
 from . import quantities
 from ._clock import Duration, Time
 from ._errors import (
-    GapNotReachedError,
     InfeasibleError,
     InputError,
     NoSolutionError,
@@ -105,7 +104,7 @@ from .quantities import (
     minimum,
     sum,
 )
-from .schedule import Bound, Income, Outcome, Readable, Schedule, Violation
+from .schedule import Bound, Income, Outcome, Readable, Schedule, StopReason, Violation
 from .tables import Series, Table
 from .watercourse import Watercourse
 
@@ -128,7 +127,6 @@ __all__ = [
     "Expected",
     "Forecast",
     "FutureValue",
-    "GapNotReachedError",
     "Gate",
     "Hill",
     "Income",
@@ -172,6 +170,7 @@ __all__ = [
     "Series",
     "Sill",
     "Spread",
+    "StopReason",
     "StraumError",
     "Strickler",
     "Table",

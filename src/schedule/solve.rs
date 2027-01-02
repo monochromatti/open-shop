@@ -15,7 +15,7 @@
 
 use super::{
     outcome::{SearchEvent, SearchLog, SearchStep, Trial, excess},
-    search::{Progress, Start},
+    search::{Incumbent, Progress, Start},
 };
 use crate::optimization::bound::{Candidate, Goal, Known, Relaxation, Search, Value};
 use crate::{
@@ -37,17 +37,28 @@ pub(super) struct Trace<'o> {
     /// The unverified schedule that lies least far outside its limits.
     pub nearest: Option<Schedule>,
     progress: Option<Progress<'o>>,
+    incumbent: Option<Incumbent<'o>>,
+    incumbent_value: Option<f64>,
 }
 
 impl<'o> Trace<'o> {
-    pub(super) fn new(time_limit: f64, progress: Option<Progress<'o>>) -> Self {
+    pub(super) fn new(
+        time_limit: f64,
+        until: Option<Instant>,
+        progress: Option<Progress<'o>>,
+        incumbent: Option<Incumbent<'o>>,
+    ) -> Self {
         let started = Instant::now();
         Self {
             started,
-            deadline: Deadline::after(started, time_limit),
+            deadline: until
+                .map_or_else(Deadline::default, Deadline::at)
+                .within(started, time_limit),
             log: SearchLog::default(),
             nearest: None,
             progress,
+            incumbent,
+            incumbent_value: None,
         }
     }
 
@@ -55,7 +66,17 @@ impl<'o> Trace<'o> {
         if !trial.verified && (self.nearest.as_ref()).is_none_or(|s| excess(schedule) < excess(s)) {
             self.nearest = Some(schedule.clone());
         }
+        let improved = trial.verified
+            && self.incumbent.is_some()
+            && self.deadline.remaining() > 0.
+            && self
+                .incumbent_value
+                .is_none_or(|best| schedule.objective > best);
         self.record(step, Ok(trial));
+        if improved && let Some(incumbent) = &mut self.incumbent {
+            self.incumbent_value = Some(schedule.objective);
+            incumbent(schedule, &self.log);
+        }
     }
 
     fn record(&mut self, step: SearchStep, result: Result<Trial, String>) {
@@ -97,7 +118,11 @@ impl PreparedProblem<'_> {
         if let Some(Start { controls, times }) = start {
             let time = times.as_ref().map(|(_, steps)| steps);
             // Keep the second half of the time for commitment and dispatch.
-            let half = Deadline::after(trace.started, options.time_limit * INITIALIZATION_SHARE);
+            let half = deadline.within(
+                trace.started,
+                (deadline.remaining() + trace.started.elapsed().as_secs_f64())
+                    * INITIALIZATION_SHARE,
+            );
             if let Some(mut projected) = controls.adapt(self) {
                 let mut reconstructed = self.warm_start(&projected, time, half);
                 if reconstructed.as_ref().is_err_and(unusable_start)
@@ -178,6 +203,16 @@ impl PreparedProblem<'_> {
             let result = self.dispatch(controls, None, &budget, deadline);
             self.conclude(SearchStep::Dispatch, result, trace)?
         } else if let Some(plan) = best.as_deref().or(reference.as_ref()) {
+            if trace.incumbent.is_some()
+                && goal.tighten
+                && let (Some(verified), Ok(bound)) = (&best, &relaxation)
+                && goal.reached(bound.upper_bound, self.compared(verified).on_case)
+            {
+                return Ok(Found {
+                    schedule: best,
+                    relaxation,
+                });
+            }
             // The search values plans only as accurately as it needs to compare them.
             let refined = match self.refine_final(plan, options, trace, deadline) {
                 // The log tells of it.

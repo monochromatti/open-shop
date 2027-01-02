@@ -73,7 +73,16 @@ impl<'a> PreparedProblem<'a> {
     }
 
     pub fn prepare(case: Cow<'a, ScheduleCase>) -> Result<Self, Error> {
+        Self::prepare_before(case, Deadline::default())
+    }
+
+    pub(crate) fn prepare_before(
+        case: Cow<'a, ScheduleCase>,
+        deadline: Deadline,
+    ) -> Result<Self, Error> {
+        deadline.check()?;
         let topology = case.topology()?;
+        deadline.check()?;
         let mesh = TimeDiscretization::new(&case.grid, &case.grid)?;
         let operating = OperatingData::new(&case, &topology)?;
         let terminal = crate::terminal::TerminalValues::new(&case, &operating)?;
@@ -94,7 +103,7 @@ impl<'a> PreparedProblem<'a> {
             }),
             layout,
             substeps,
-            Deadline::default(),
+            deadline,
         )
     }
 
@@ -205,8 +214,11 @@ impl<'a> PreparedProblem<'a> {
         let mesh = layout.common_mesh()?;
         let time = layout.schedule_time(topology, routing.transport_substeps);
         let limits = LimitEquations::new(case, &routing, topology, operating, &layout)?;
+        deadline.check()?;
         let level_windows = LevelEquations::new(case, &operating.limits, &routing, &layout)?;
+        deadline.check()?;
         let operating_points = OperatingPoints::new(case, &routing, &mesh, &layout, topology);
+        deadline.check()?;
         let water_value =
             water_value_change(topology, &routing, operating, &layout, &data.terminal);
         Ok(Self {

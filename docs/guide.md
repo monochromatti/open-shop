@@ -167,6 +167,18 @@ match solution.bound.as_ref().map(|bound| bound.gap) {
 
 `max_absolute_gap` asks for an amount in the case currency instead. With both, either is enough.
 
+In Python, `schedule = case.solve(time_limit="30s", absolute_gap=500)`
+includes case preparation in the wall-clock allowance and returns the best
+independently verified schedule available. Read `schedule.stop_reason`:
+`StopReason.GAP_REACHED` means the requested gap was certified;
+`StopReason.TIME_LIMIT` means the wall-clock allowance expired;
+`StopReason.SEARCH_FINISHED` means the search ended without
+certifying a requested gap (or no gap was requested). A returned schedule can
+have no bound. If no verified schedule was found, `solve` raises
+`NoSolutionError`; proven infeasibility and invalid input have their own
+errors. Work already in progress at the deadline may take longer to unwind;
+the caller does not wait for it.
+
 The gap is `(upper_bound - value) / max(1, abs(value))`, where `value` is
 `gap.objective`, the income of the schedule's controls on the time steps of the
 case. The solution holds the best verified schedule even outside the gap, and the

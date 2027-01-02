@@ -83,15 +83,6 @@ class NoSolutionError(SearchError):
     """The search ended without a verified schedule. One may still exist."""
 
 
-class GapNotReachedError(StraumError):
-    """The search found a verified schedule, but did not show it to be within the gap."""
-
-    def __init__(self, message: str, schedule: Schedule[Any]) -> None:
-        super().__init__(message)
-        self.schedule = schedule
-        """With its `bound`, or None if there is no upper bound, and `log`."""
-
-
 class NumericalError(SearchError):
     """An equation or a solver library failed."""
 
