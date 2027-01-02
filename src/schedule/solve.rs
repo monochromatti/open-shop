@@ -73,6 +73,8 @@ impl<'o> Trace<'o> {
 
 /// The warm start finishes by this share of the allowance.
 const INITIALIZATION_SHARE: f64 = 0.5;
+/// Do not let a speculative replay or repair delay the complete search.
+const START_ATTEMPT_SECONDS: f64 = 1.;
 
 /// Result of a search: the best verified schedule, and an upper bound for the
 /// time steps of the case or the reason why there is none.
@@ -97,7 +99,10 @@ impl PreparedProblem<'_> {
         if let Some(Start { controls, times }) = start {
             let time = times.as_ref().map(|(_, steps)| steps);
             // Keep the second half of the time for commitment and dispatch.
-            let half = Deadline::after(trace.started, options.time_limit * INITIALIZATION_SHARE);
+            let half = deadline.within(
+                trace.started,
+                (options.time_limit * INITIALIZATION_SHARE).min(START_ATTEMPT_SECONDS),
+            );
             if let Some(mut projected) = controls.adapt(self) {
                 let mut reconstructed = self.warm_start(&projected, time, half);
                 if reconstructed.as_ref().is_err_and(unusable_start)
@@ -113,8 +118,13 @@ impl PreparedProblem<'_> {
                     Ok(schedule) if !schedule.validation.feasible => reference = Some(schedule),
                     Ok(schedule) => {
                         let accuracy = &options.time_accuracy;
-                        reference =
-                            Some(self.resolve_controls(schedule, &projected, accuracy, half)?);
+                        match self.resolve_controls(schedule, &projected, accuracy, half) {
+                            Ok(schedule) => reference = Some(schedule),
+                            Err(error) if unusable_start(&error) => {
+                                trace.record(SearchStep::WarmStart, Err(error.to_string()));
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                     Err(error) if unusable_start(&error) => {
                         trace.record(SearchStep::WarmStart, Err(error.to_string()));
@@ -144,8 +154,9 @@ impl PreparedProblem<'_> {
                 Search::Cold(seed.map(Box::new))
             }
         };
-        let (mut relaxation, found) =
-            self.search_plans(first, options, goal, trace, deadline, None);
+        // A projected schedule can be feasible but no longer worth much after
+        // a price or availability change. Try the current forecasts too.
+        let (mut relaxation, found) = self.search_plans(first, options, goal, trace, None, true);
         best = found.filter(|plan| better(plan, &best)).or(best);
         // The first schedule narrows the volumes that a better one can reach.
         if cold
@@ -155,7 +166,7 @@ impl PreparedProblem<'_> {
             && deadline.remaining() > 0.
         {
             let (again, known) = (Search::Improve(compared, options.scope), bound.known.take());
-            let (closer, found) = self.search_plans(again, options, goal, trace, deadline, known);
+            let (closer, found) = self.search_plans(again, options, goal, trace, known, false);
             if let Ok(closer) = closer
                 && closer.upper_bound < bound.upper_bound
             {
@@ -250,11 +261,26 @@ impl PreparedProblem<'_> {
         options: &SolveOptions,
         goal: Goal,
         trace: &mut Trace<'_>,
-        deadline: Deadline,
         known: Option<Known>,
+        try_price_start: bool,
     ) -> (Result<Relaxation, Error>, Option<VerifiedSchedule>) {
         // The search values plans here, on other threads.
+        let deadline = trace.deadline;
         let shared = std::sync::Mutex::new((trace, None::<VerifiedSchedule>));
+        let observe = |step, plan: &Schedule| {
+            let trial = Trial::of(self, plan);
+            let (trace, best) = &mut *shared.lock().unwrap();
+            trace.found(step, plan, trial);
+            if let Ok(plan) = VerifiedSchedule::new(plan.clone())
+                && better(&plan, best)
+            {
+                *best = Some(plan);
+            }
+        };
+        let failed = |step, error: Error| {
+            let (trace, _) = &mut *shared.lock().unwrap();
+            trace.record(step, Err(error.to_string()));
+        };
         let dispatch = |candidate: &Candidate| -> Value {
             let mut budget = options.clone();
             budget.time_limit = deadline.remaining();
@@ -263,20 +289,13 @@ impl PreparedProblem<'_> {
             }
             let mut value = Value::default();
             let mut consider = |plan: &Schedule| {
-                let trial = Trial::of(self, plan);
                 if plan.is_verified() {
                     value = value.max(Value {
                         income: Some(plan.objective),
                         on_case: self.compared(plan).on_case,
                     });
                 }
-                let (trace, best) = &mut *shared.lock().unwrap();
-                trace.found(SearchStep::Dispatch, plan, trial);
-                if let Ok(plan) = VerifiedSchedule::new(plan.clone())
-                    && better(&plan, best)
-                {
-                    *best = Some(plan);
-                }
+                observe(SearchStep::Dispatch, plan);
             };
             let result = match &candidate.controls {
                 Some(controls) => self.refine_until(
@@ -294,14 +313,43 @@ impl PreparedProblem<'_> {
                 // `consider` has seen each verified plan.
                 Ok(plan) if plan.is_verified() => {}
                 Ok(plan) => consider(&plan),
-                Err(error) => {
-                    let (trace, _) = &mut *shared.lock().unwrap();
-                    trace.record(SearchStep::Dispatch, Err(error.to_string()));
-                }
+                Err(error) => failed(SearchStep::Dispatch, error),
             }
             value
         };
-        let relaxation = self.relax(search, deadline, goal, &dispatch, known);
+        let relaxation = std::thread::scope(|scope| {
+            if try_price_start
+                && std::thread::available_parallelism().is_ok_and(|cores| cores.get() >= 3)
+            {
+                let attempt = deadline.within(
+                    Instant::now(),
+                    (deadline.remaining() / 5.).min(START_ATTEMPT_SECONDS),
+                );
+                let _ = std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        if let Some(controls) = self.price_start(attempt) {
+                            let mut found = |plan: &Schedule| {
+                                if plan.is_verified() {
+                                    observe(SearchStep::WarmStart, plan);
+                                }
+                            };
+                            let mut budget = options.clone();
+                            budget.time_limit = attempt.remaining();
+                            if budget.time_limit <= 0.01 {
+                                return;
+                            }
+                            // Hydraulic dispatch repairs the guessed flows while keeping
+                            // the price-based commitment. It performs independent replay.
+                            match self.refine_until(&controls, None, &budget, attempt, &mut found) {
+                                Ok(plan) => found(&plan),
+                                Err(error) => failed(SearchStep::WarmStart, error),
+                            }
+                        }
+                    });
+            }
+            self.relax(search, deadline, goal, &dispatch, known)
+        });
         (relaxation, shared.into_inner().unwrap().1)
     }
 

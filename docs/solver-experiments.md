@@ -489,3 +489,71 @@ lifting, so structural dumps need not match: check the original arrival rows
 at fixed releases, the water balance, and the verified dispatches. These
 measurements cover preparation; constructing and solving the resulting
 optimization problem can still take longer.
+
+## Early verified starts
+
+For suitable generating stations, guess a commitment from quarter-hour
+prices, water values, switching costs, and a forward reservoir budget.
+While the first relaxation runs, dispatch has a short allowance to repair
+the discharges at that commitment and verify them by independent replay.
+The guess does not provide an upper bound. A previous schedule still uses
+the ordinary rolling projection, with a bounded initial replay. The
+current-forecast guess also runs if that projection verifies: a feasible
+schedule can still be poor after a change in price, inflow or availability.
+
+For the initial replay-only prototype, alternating twice per release build
+on an Apple M1 Max gave these results on the same 672-quarter-hour files. The
+hourly forecasts are held on the finer control grid. First times come from
+the verified search event; wall times include case preparation and return.
+
+| Case and allowance | First verified, previous → new (s) | Returned income, previous → new |
+| --- | --- | --- |
+| `mixed-valley`, 10 s | 1.64–1.71 → 1.61–1.72 | 658,196 → 658,196–658,752 |
+| Tokke–Vinje, 1 September 2024, 30 s | 24.37–24.86 → 23.50–24.56 | 5,763,344–5,768,059 → 5,768,059 |
+
+All eight runs returned verified schedules. Wall times were 10.17–10.31 s
+and 31.19–31.44 s respectively. These overlaps do not establish a reliable
+speed-up on either watercourse. Running the cold guess serially before the
+complete search was discarded: it delayed that search without a repeatable
+gain. The small outage and rolling-start tests check feasibility, not speed.
+
+To exercise a forecast change without private inputs, start from the
+Python `reservoir` example. Repeat its daily price curve for seven days
+and hold each hourly price over four quarter-hour intervals. Solve once
+with 0.5 m³/s of inflow and an 8 s allowance. Advance the horizon by a day,
+move the first 17 prices to the end, raise inflow to 0.65 m³/s, and
+force the generator off in the first 12 intervals. Keep the initial
+level at 100 m and water value at 0.009 per m³. Give each cold and rolling
+solve 5 s. Replay the returned discharge against the changed case and
+check that the generator was off throughout the outage.
+
+The hydraulic-repair prototype was also compared with the same `mixed-valley`
+and Tokke–Vinje files. For each, fix the target before the comparison at
+100 below the best returned income in the preceding baseline runs (rounded
+to the nearest whole unit). Measure when Python receives a verified event
+at or above the target, measured from the solve call including preparation.
+An event reports the objective but does not deliver the dispatch itself.
+
+| Case and allowance | Time to target, baseline → repair (s) | Returned income, baseline → repair |
+| --- | --- | --- |
+| `mixed-valley`, 10 s; target 658,096 | 2.04–2.08 → 2.44–3.38 | 658,196 → 658,196–658,752 |
+| Tokke–Vinje, 30 s; target 5,767,959 | 22.68–22.78 → 23.81–26.36 | 5,768,059 → 5,768,059 |
+
+All eight solves returned verified schedules. The candidate helped in the
+controlled cold outage trial (two returned schedules versus two misses),
+but did not reach the fixed income target sooner on either larger case in
+these repeats. First feasible and first economically competitive are
+different measurements.
+
+With the forecast guess enabled alongside the rolling start, the outage
+case returned 9,355.82 in both rolling and both cold repeats. The rolling
+projection verified first (income −3,189.56 after about 10 ms), but the
+cold repeats verified a better commitment first (income 7,144.63 after
+about 15 ms). All four returned plans independently replayed and respected
+the outage.
+
+On the fourteen-day `mixed-valley` case (1,344 quarters, 20 s native
+allowance), two alternating release runs per version received the first
+verified event at 3.40–3.41 s on the baseline and 3.44–3.45 s with the
+change. All four returned after about 20.48 s with income 1,316,483.55
+and the same bound.

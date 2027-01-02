@@ -1,6 +1,7 @@
 //! Rust interface to scheduling a prepared watercourse.
 
 mod bounded;
+mod cold_start;
 mod continuation;
 mod dispatch;
 mod observe;

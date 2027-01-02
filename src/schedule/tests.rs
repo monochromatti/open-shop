@@ -851,6 +851,63 @@ fn shallow_lake_case(prices: Vec<f64>) -> ScheduleCase {
     case
 }
 
+#[test]
+fn price_start_waits_for_a_profitable_block_and_respects_an_outage() {
+    let mut case = reservoir_case();
+    case.grid = (0..=96).map(|i| f64::from(i) / 4.).collect();
+    let mut prices = vec![-10.; 96];
+    prices[6] = 16.; // Less than the startup cost even at full discharge.
+    prices[10..20].fill(100.);
+    case.prices = Series::on_grid(&case.grid, prices);
+    case.limits.clear();
+    case.system.units[0].switching.startup_cost = 100.0.into();
+    let mut availability = vec![1.; 96];
+    availability[10] = 0.;
+    case.limits.push(
+        Limit::new("availability", Quantity::running("Unit"))
+            .max(Series::on_grid(&case.grid, availability)),
+    );
+    let problem = Problem::new(&case).unwrap();
+    let expired = Deadline::after(std::time::Instant::now(), 0.);
+    assert!(problem.problem.price_start(expired).is_none());
+    let controls = problem.problem.price_start(Deadline::default()).unwrap();
+    let on = &controls.commitment[0];
+    assert!(!on[..11].iter().any(|&on| on));
+    assert!(on[11..20].iter().all(|&on| on));
+    assert!(!on[20..].iter().any(|&on| on));
+    let candidate = problem.reconstruct(&controls).unwrap();
+    let verified = problem
+        .verify(&candidate, &TimeAccuracy::default())
+        .unwrap();
+    assert!(verified.is_ok());
+}
+
+#[test]
+fn dispatch_repairs_a_price_start_as_the_reservoir_fills() {
+    let mut case = reservoir_case();
+    case.grid = (0..=96).map(|i| f64::from(i) / 4.).collect();
+    case.prices = 100.0.into();
+    case.limits.clear();
+    case.system.reservoirs[0].inflow = 22.0.into();
+    case.system.units[0].power.max = 12.;
+    let problem = PreparedProblem::new(&case).unwrap();
+    let controls = problem.price_start(Deadline::default()).unwrap();
+    let guessed = problem.reconstruct(&controls).unwrap();
+    assert!(!guessed.validation.feasible);
+
+    let options = SolveOptions {
+        time_limit: 2.,
+        ..Default::default()
+    };
+    let deadline = Deadline::after(std::time::Instant::now(), options.time_limit);
+    let repaired = problem
+        .refine_until(&controls, None, &options, deadline, &mut |_| {})
+        .unwrap();
+    assert!(repaired.is_verified());
+    assert_eq!(repaired.commitment, guessed.commitment);
+    assert!(repaired.unit_flow[0].last().unwrap() < guessed.unit_flow[0].last().unwrap());
+}
+
 /// The bound and the income of the best schedule found, both on the steps of the
 /// case, if a search of half a second believes that every plan earns 0.2% less.
 /// Only the bound can then tell what the best one earns, so a row that cuts it
